@@ -47,10 +47,10 @@ auto_mtu = false
 # Ping target for the probe. The bottleneck is almost always your own link or VPN.
 mtu_target = "1.1.1.1"
 
-# FastFlags for ClientAppSettings.json. Roblox ignores flags missing from its allowlist;
-# `starlight flags` lists those.
+# FastFlags for ClientAppSettings.json. Only flags on Roblox's allowlist are written (Roblox
+# ignores the rest); `starlight flags` reports any that are skipped. One run: `ff=Name=Value,...`.
 [fflags]
-# FIntTargetRefreshRate = 144
+# DFIntTextureQualityOverride = 3
 
 # Extra environment for the runtime; overrides Starlight's defaults (see `starlight env`).
 [env]
@@ -181,7 +181,7 @@ fn install(config: &Config) -> Result<()> {
             println!("removed old {name}");
         }
     }
-    write_flags(config)
+    write_flags(config, &BTreeMap::new())
 }
 
 /// Roblox's FastFlag allowlist (cached for when roblox.com is unreachable).
@@ -211,20 +211,29 @@ fn flag_string(v: &Value) -> String {
     }
 }
 
-fn write_flags(config: &Config) -> Result<()> {
+/// Writes the config's FastFlags plus `extra` (this run's `ff=`, which win) into the client.
+/// Only allowlisted flags are written: Roblox ignores the others, and Starlight sets nothing else.
+fn write_flags(config: &Config, extra: &BTreeMap<String, String>) -> Result<()> {
     let app = current_app();
     if !app.exists() {
         return Err("Roblox is not installed: run `starlight install`".into());
     }
-    let flags: BTreeMap<String, String> =
+    let mut flags: BTreeMap<String, String> =
         config.fflags.iter().map(|(k, v)| (k.clone(), flag_string(v))).collect();
+    flags.extend(extra.clone());
     match &allowlist() {
-        Some(allowed) => {
-            for name in flags.keys().filter(|n| !allowed.contains(n)) {
-                eprintln!("warning: {name} is not allowlisted; Roblox ignores it");
+        Some(allowed) => flags.retain(|name, _| {
+            let ok = allowed.contains(name);
+            if !ok {
+                eprintln!("warning: {name} is not on Roblox's FastFlag allowlist; skipped (Roblox would ignore it)");
             }
+            ok
+        }),
+        None if !flags.is_empty() => {
+            eprintln!("warning: allowlist unavailable (roblox.com unreachable, no cache); FastFlags skipped");
+            flags.clear();
         }
-        None => eprintln!("warning: allowlist unavailable (roblox.com unreachable); flags not checked"),
+        None => {}
     }
     let path = app.join(FLAGS_IN_APP);
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -282,6 +291,8 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1".into()),
         ("__GL_MaxFramesAllowed", "1".into()),
         ("STARLIGHT_SWAP_INTERVAL", config.swap_interval.to_string()),
+        // A framework call the runtime lacks logs and returns 0 instead of stopping the game.
+        ("STARLIGHT_UNRESOLVED", "log".into()),
         ("STARLIGHT_BLOCK_HOSTS", hosts.join(",")),
     ]
     .into_iter()
@@ -296,21 +307,152 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     env
 }
 
+/// The runtime beside this launcher, else the one `register` recorded (the launcher copy in
+/// ~/.local/bin has none beside it), else `starlight-rt` on PATH.
 fn runtime_binary() -> PathBuf {
     let beside = env::current_exe().ok().and_then(|p| Some(p.parent()?.join("starlight-rt")));
-    beside.filter(|p| p.is_file()).unwrap_or_else(|| "starlight-rt".into())
+    let recorded = fs::read_to_string(data_dir().join("runtime-path")).ok().map(|p| PathBuf::from(p.trim()));
+    beside.into_iter().chain(recorded).find(|p| p.is_file()).unwrap_or_else(|| "starlight-rt".into())
+}
+/// GIO hands opaque links over as `roblox-player:///1+launchmode:…`; Roblox expects `roblox-player:1+…`.
+fn normalize_uri(uri: &str) -> String {
+    match uri.strip_prefix("roblox-player:") {
+        Some(rest) => format!("roblox-player:{}", rest.trim_start_matches('/')),
+        None => uri.to_owned(),
+    }
 }
 
 /// `target`: a place ID, or a roblox:// / roblox-player: URI (browser launch).
-fn launch(config: &Config, target: Option<&str>) -> Result<()> {
-    let url = match target {
-        None => None,
-        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(format!("roblox://experiences/start?placeId={id}"))
-        }
-        Some(uri) if uri.starts_with("roblox://") || uri.starts_with("roblox-player:") => Some(uri.to_owned()),
-        Some(other) => return Err(format!("not a place ID or Roblox URI: {other}")),
+fn is_target(arg: &str) -> bool {
+    (!arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit())) || arg.starts_with("roblox://") || arg.starts_with("roblox-player:")
+}
+/// What the client gets for `target`: a deep link (`roblox://experiences/start?...`), or nothing
+/// (just open the app).
+fn client_url(target: Option<&str>) -> Result<Option<String>> {
+    match target {
+        None => Ok(None),
+        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(format!("roblox://experiences/start?placeId={id}"))),
+        Some(uri) if uri.starts_with("roblox://") => Ok(Some(uri.to_owned())),
+        Some(uri) if uri.starts_with("roblox-player:") => Ok(web_launch(&normalize_uri(uri))),
+        Some(other) => Err(format!("not a place ID or Roblox link: {other}")),
+    }
+}
+/// A website Play link (`roblox-player:1+launchmode:play+placelauncherurl:<PlaceLauncher.ashx
+/// URL>+…`) as a deep link. The macOS client's own web-launch path wants a `gameinfo` login ticket,
+/// which the site leaves out for Linux browsers; a deep link joins with the client's own login.
+/// `launchmode:app` (or no game) opens the app; anything unrecognised is passed through as is.
+fn web_launch(uri: &str) -> Option<String> {
+    let fields: BTreeMap<&str, &str> = uri.strip_prefix("roblox-player:")?.split('+').filter_map(|f| f.split_once(':')).collect();
+    let mode = fields.get("launchmode").copied().unwrap_or("play");
+    let Some(launcher) = fields.get("placelauncherurl").map(|u| percent_decode(u)) else {
+        return (mode != "app").then(|| uri.to_owned());
     };
+    let query: BTreeMap<&str, String> = launcher
+        .split_once('?')
+        .map_or("", |(_, q)| q)
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k, percent_decode(v)))
+        .collect();
+    // PlaceLauncher.ashx parameters -> deep-link parameters.
+    let mapping = [("placeId", "placeId"), ("gameId", "gameInstanceId"), ("linkCode", "linkCode"), ("accessCode", "accessCode"), ("userId", "userId")];
+    let params: Vec<String> = mapping
+        .iter()
+        .filter_map(|(from, to)| query.get(from).filter(|v| !v.is_empty()).map(|v| format!("{to}={v}")))
+        .collect();
+    (!params.is_empty()).then(|| format!("roblox://experiences/start?{}", params.join("&")))
+}
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Per-run options: `ff=Name=Value,...` and `--no-fps-cap`.
+#[derive(Default, Debug, PartialEq)]
+struct RunOptions {
+    flags: BTreeMap<String, String>,
+    no_fps_cap: bool,
+}
+fn parse_options<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, RunOptions)> {
+    let (mut rest, mut opts) = (Vec::new(), RunOptions::default());
+    for &a in args {
+        if let Some(list) = a.strip_prefix("ff=") {
+            for item in list.split(',').filter(|i| !i.trim().is_empty()) {
+                let (name, value) = item.split_once('=').ok_or_else(|| format!("ff: expected Name=Value, got {item:?}"))?;
+                let value = match value.trim() {
+                    v if v.eq_ignore_ascii_case("true") => "True".to_owned(),
+                    v if v.eq_ignore_ascii_case("false") => "False".to_owned(),
+                    v => v.to_owned(),
+                };
+                opts.flags.insert(name.trim().to_owned(), value);
+            }
+        } else if a == "--no-fps-cap" {
+            opts.no_fps_cap = true;
+        } else {
+            rest.push(a);
+        }
+    }
+    Ok((rest, opts))
+}
+
+/// The guest's home (where Roblox keeps its settings), as the runtime will see it.
+fn guest_home(config: &Config) -> PathBuf {
+    config.env.get("STARLIGHT_HOME").map_or_else(|| data_dir().join("home"), PathBuf::from)
+}
+/// Roblox's "Maximum Frame Rate" setting is the only frame cap Starlight may change: no FastFlag on
+/// the allowlist touches frame rate. `--no-fps-cap` raises it for the run and remembers the old
+/// value; the next launch without the option puts it back (Roblox saves the value on exit).
+const UNCAPPED: &str = "9999";
+fn apply_fps_cap(config: &Config, uncap: bool) -> Result<()> {
+    let path = guest_home(config).join("Library/Roblox/GlobalBasicSettings_13.xml");
+    let saved = data_dir().join("framerate-cap-before");
+    let Ok(xml) = fs::read_to_string(&path) else {
+        if uncap {
+            eprintln!("--no-fps-cap: no Roblox settings yet ({}); start Roblox once first", path.display());
+        }
+        return Ok(());
+    };
+    const KEY: &str = r#"<int name="FramerateCap">"#;
+    let Some(start) = xml.find(KEY).map(|i| i + KEY.len()) else { return Ok(()) };
+    let end = start + xml[start..].find('<').unwrap_or(0);
+    let current = xml[start..end].to_owned();
+    let new = if uncap {
+        if !saved.exists() {
+            fs::write(&saved, &current).map_err(|e| e.to_string())?;
+        }
+        UNCAPPED.to_owned()
+    } else {
+        match fs::read_to_string(&saved) {
+            Ok(before) => {
+                let _ = fs::remove_file(&saved);
+                before.trim().to_owned()
+            }
+            Err(_) => return Ok(()),
+        }
+    };
+    if new != current {
+        fs::write(&path, format!("{}{new}{}", &xml[..start], &xml[end..])).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("Roblox frame-rate cap: {current} -> {new}");
+    }
+    Ok(())
+}
+
+fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()> {
+    let url = client_url(target)?;
     if !current_app().exists() {
         install(config)?;
     }
@@ -320,32 +462,147 @@ fn launch(config: &Config, target: Option<&str>) -> Result<()> {
     {
         eprintln!("MTU probe skipped: {e}");
     }
-    write_flags(config)?;
+    write_flags(config, &opts.flags)?;
+    apply_fps_cap(config, opts.no_fps_cap)?;
     let mut cmd = Command::new(runtime_binary());
     cmd.arg(current_app().join(BINARY_IN_APP)).envs(runtime_env(config));
+    if opts.no_fps_cap {
+        // Roblox also paces to the screen refresh it is told about (see the runtime's STARLIGHT_DISPLAY_HZ).
+        cmd.env("STARLIGHT_DISPLAY_HZ", "9999");
+    }
     if let Some(url) = url {
         cmd.args(["--url", &url]);
+    }
+    // A browser starts us with no terminal: keep the output for troubleshooting.
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        let _ = fs::create_dir_all(cache_dir());
+        if let Ok(log) = fs::File::create(cache_dir().join("last-launch.log")) {
+            if let Ok(out) = log.try_clone() {
+                cmd.stdout(out);
+            }
+            cmd.stderr(log);
+        }
     }
     let error = cmd.exec(); // only returns on failure
     Err(format!("exec {:?}: {error}", cmd.get_program()))
 }
 
-const USAGE: &str = "usage: starlight <command>
+// ---- browser launch ---------------------------------------------------------------------------
+
+/// URL schemes Roblox's website opens: `roblox-player:` (Play buttons) and `roblox://` (deep links).
+const SCHEMES: [&str; 2] = ["roblox-player", "roblox"];
+const DESKTOP_FILE: &str = "starlight-roblox.desktop";
+
+fn applications_dir() -> PathBuf {
+    data_dir().parent().map_or_else(|| PathBuf::from("."), |p| p.join("applications"))
+}
+/// Handlers we replaced, as "scheme=desktop-file" lines, so `unregister` can put them back.
+fn previous_handlers_path() -> PathBuf {
+    data_dir().join("previous-url-handlers")
+}
+fn desktop_entry(exe: &std::path::Path) -> String {
+    // Exec quoting (Desktop Entry spec): double quotes, with \ " ` $ escaped inside.
+    let quoted: String = exe.display().to_string().chars().flat_map(|c| if "\\\"`$".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    let mimes: String = SCHEMES.iter().map(|s| format!("x-scheme-handler/{s};")).collect();
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Roblox (Starlight)\nComment=Play Roblox through Starlight\n\
+         Exec=\"{quoted}\" launch %u\nTerminal=false\nNoDisplay=true\nCategories=Game;\nMimeType={mimes}\n"
+    )
+}
+fn handler_of(scheme: &str) -> Option<String> {
+    run(Command::new("xdg-mime").args(["query", "default", &format!("x-scheme-handler/{scheme}")]))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+/// Where `register` puts the launcher a browser runs. AppArmor setups (apparmor.d's
+/// gio-launch-desktop and child-open-any profiles) only let link handlers start programs from
+/// system paths and ~/.local/bin, and they check the real path, so this is a copy, not a link.
+fn user_bin() -> PathBuf {
+    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/bin")
+}
+fn install_launcher_copy() -> Result<PathBuf> {
+    let me = env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
+    let target = user_bin().join("starlight");
+    if me == target {
+        return Ok(target);
+    }
+    let runtime = runtime_binary().canonicalize().map_err(|e| format!("starlight-rt not found beside {}: {e}", me.display()))?;
+    fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+    fs::write(data_dir().join("runtime-path"), runtime.display().to_string()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(user_bin()).map_err(|e| e.to_string())?;
+    let tmp = user_bin().join(".starlight.tmp");
+    fs::copy(&me, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &target).map_err(|e| e.to_string())?; // rename: safe while a copy is running
+    fs::write(data_dir().join("installed-launcher"), target.display().to_string()).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+fn register() -> Result<()> {
+    let exe = install_launcher_copy()?;
+    let apps = applications_dir();
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+    fs::write(apps.join(DESKTOP_FILE), desktop_entry(&exe)).map_err(|e| e.to_string())?;
+    let mut previous = String::new();
+    for scheme in SCHEMES {
+        match handler_of(scheme) {
+            Some(old) if old != DESKTOP_FILE => {
+                println!("{scheme}: was {old}");
+                previous += &format!("{scheme}={old}\n");
+            }
+            _ => {}
+        }
+        run(Command::new("xdg-mime").args(["default", DESKTOP_FILE, &format!("x-scheme-handler/{scheme}")]))?;
+    }
+    if !previous.is_empty() {
+        fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+        fs::write(previous_handlers_path(), previous).map_err(|e| e.to_string())?;
+    }
+    let _ = Command::new("update-desktop-database").arg(&apps).status();
+    println!("Roblox links now open in Starlight ({}); `starlight unregister` restores the previous handlers", apps.join(DESKTOP_FILE).display());
+    Ok(())
+}
+fn unregister() -> Result<()> {
+    let previous = fs::read_to_string(previous_handlers_path()).unwrap_or_default();
+    for (scheme, old) in previous.lines().filter_map(|l| l.split_once('=')) {
+        run(Command::new("xdg-mime").args(["default", old, &format!("x-scheme-handler/{scheme}")]))?;
+        println!("{scheme}: back to {old}");
+    }
+    let apps = applications_dir();
+    let _ = fs::remove_file(apps.join(DESKTOP_FILE));
+    let _ = fs::remove_file(previous_handlers_path());
+    if let Ok(copy) = fs::read_to_string(data_dir().join("installed-launcher")) {
+        let _ = fs::remove_file(copy.trim());
+        let _ = fs::remove_file(data_dir().join("installed-launcher"));
+    }
+    let _ = Command::new("update-desktop-database").arg(&apps).status();
+    println!("Starlight no longer handles Roblox links");
+    Ok(())
+}
+
+const USAGE: &str = "usage: starlight [launch] [PLACE_ID|LINK] [ff=Name=Value,...] [--no-fps-cap]
+       starlight <command>
+  (no command)            start Roblox; with a place ID or roblox:// / roblox-player: link, join it
+    ff=Name=Value,...     FastFlags for this run (allowlisted ones only)
+    --no-fps-cap          lift Roblox's frame-rate cap for this run
   install | update        install or update the macOS Roblox player
-  launch [PLACE_ID|URI]   start Roblox (optionally joining a place)
   flags                   write FastFlags from the config into the client
   mtu [HOST]              probe the path MTU and remember it
   env                     print the runtime environment
-  paths                   print config, data and cache locations";
+  paths                   print config, data and cache locations
+  register                open Roblox links from the browser in Starlight
+  unregister              give Roblox links back to the previous handler";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = load_config().and_then(|config| match args[..] {
+    let result = parse_options(&args).and_then(|(rest, opts)| load_config().map(|c| (rest, opts, c))).and_then(|(rest, opts, config)| match rest[..] {
+        [] | ["launch"] => launch(&config, None, &opts),
+        ["launch", target] => launch(&config, Some(target), &opts),
+        [target] if is_target(target) => launch(&config, Some(target), &opts),
         ["install" | "update"] => install(&config),
-        ["launch"] => launch(&config, None),
-        ["launch", target] => launch(&config, Some(target)),
-        ["flags"] => write_flags(&config),
+        ["flags"] => write_flags(&config, &opts.flags),
+        ["register"] => register(),
+        ["unregister"] => unregister(),
         ["mtu"] => mtu(&config, None).map(drop),
         ["mtu", host] => mtu(&config, Some(host)).map(drop),
         ["env"] => {
@@ -362,6 +619,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("starlight: {e}");
+            // Started by a browser: no terminal shows this, so keep it where the launch log goes.
+            if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                let _ = fs::create_dir_all(cache_dir());
+                let _ = fs::write(cache_dir().join("last-launch.log"), format!("starlight {args:?}: {e}\n"));
+            }
             ExitCode::FAILURE
         }
     }
@@ -378,5 +640,20 @@ mod tests {
         assert_eq!(flag_string(&Value::Bool(true)), "True");
         assert_eq!(flag_string(&serde_json::json!(144)), "144");
         assert_eq!(flag_string(&serde_json::json!("x")), "x");
+        assert_eq!(normalize_uri("roblox-player:///1+launchmode:app"), "roblox-player:1+launchmode:app");
+        let play = "roblox-player:1+launchmode:play+launchtime:1+placelauncherurl:https%3A%2F%2Fwww.roblox.com%2FGame%2FPlaceLauncher.ashx%3Frequest%3DRequestGameJob%26browserTrackerId%3D7%26placeId%3D42%26gameId%3Dabc-123%26isPlayTogetherGame%3Dfalse+browsertrackerid:7";
+        assert_eq!(web_launch(play).as_deref(), Some("roblox://experiences/start?placeId=42&gameInstanceId=abc-123"));
+        assert_eq!(web_launch("roblox-player:1+launchmode:app"), None);
+        let (rest, opts) = parse_options(&["113", "ff=DFIntTextureQualityOverride=3,FFlagDebugSkyGray=TRUE", "--no-fps-cap"]).unwrap();
+        assert_eq!(rest, ["113"]);
+        assert!(opts.no_fps_cap);
+        assert_eq!(opts.flags.get("FFlagDebugSkyGray").map(String::as_str), Some("True"));
+        assert_eq!(opts.flags.get("DFIntTextureQualityOverride").map(String::as_str), Some("3"));
+        assert!(parse_options(&["ff=NoValue"]).is_err());
+        assert_eq!(normalize_uri("roblox-player:1+launchmode:play"), "roblox-player:1+launchmode:play");
+        assert_eq!(normalize_uri("roblox://experiences/start?placeId=1"), "roblox://experiences/start?placeId=1");
+        let entry = desktop_entry(std::path::Path::new("/opt/my \"games\"/starlight"));
+        assert!(entry.contains("Exec=\"/opt/my \\\"games\\\"/starlight\" launch %u\n"), "{entry}");
+        assert!(entry.contains("MimeType=x-scheme-handler/roblox-player;x-scheme-handler/roblox;\n"));
     }
 }

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# starlight-dev: the development build of the `starlight` launcher (release builds install as
+# plain `starlight`). Rebuilds when sources changed, then runs this tree's launcher, which uses
+# this tree's runtime: `starlight-dev`, `starlight-dev 113968295116897`, `starlight-dev ff=... --no-fps-cap`.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+cargo build -q --offline --release --manifest-path "$ROOT/Cargo.toml"
+exec "$ROOT/target/release/starlight" "$@"

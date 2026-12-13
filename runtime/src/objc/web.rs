@@ -720,6 +720,8 @@ pub fn install() {
              "setCookieAcceptPolicy:" => ignore1 },
         m! { "sharedHTTPCookieStorage" => storage_shared },
     );
+    define_class("NSKeyedArchiver", object, 8, &[], m! { "archivedDataWithRootObject:requiringSecureCoding:error:" => archive_nil });
+    define_class("NSKeyedUnarchiver", object, 8, &[], m! { "unarchivedObjectOfClass:fromData:error:" => unarchive_nil });
     define_class("NSPredicate", object, 8, m! { "evaluateWithObject:" => predicate_evaluate }, m! { "predicateWithFormat:" => predicate_with_format, "predicateWithBlock:" => predicate_with_block });
     add_methods(class_named("NSArray").unwrap(), [(sel("filteredArrayUsingPredicate:"), array_filtered as *const () as usize)]);
     define_class("NSRunningApplication", object, 8, &[], m! { "runningApplicationsWithBundleIdentifier:" => empty_array1 });
@@ -780,6 +782,24 @@ pub fn install() {
         (sel("stringByRemovingPercentEncoding"), str_percent_decode as *const () as usize),
     ]);
     define_class("NSWorkspace", object, 8, m! { "openURL:" => workspace_open_url }, m! { "sharedWorkspace" => workspace_shared });
+}
+
+// ---- NSKeyedArchiver / NSKeyedUnarchiver -------------------------------------------------------
+
+/// No keyed archives: archiving yields nil and unarchiving finds nothing, each with a nil error
+/// (Roblox treats both as "nothing stored").
+// ponytail: implement a plist-based archive if a feature ever needs one round-tripped.
+extern "C" fn archive_nil(_cls: Id, _: Sel, _object: Id, _secure: bool, error: *mut Id) -> Id {
+    if !error.is_null() {
+        unsafe { *error = 0 };
+    }
+    0
+}
+extern "C" fn unarchive_nil(_cls: Id, _: Sel, _class: Id, _data: Id, error: *mut Id) -> Id {
+    if !error.is_null() {
+        unsafe { *error = 0 };
+    }
+    0
 }
 
 // ---- Keychain (Security.framework) ----------------------------------------------------------

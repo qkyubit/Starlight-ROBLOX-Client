@@ -1093,8 +1093,14 @@ extern "C" fn screen_description(_this: Id, _: Sel) -> Id {
     release(v_);
     autorelease(d)
 }
-/// The primary display's refresh rate in Hz (SDL_DisplayMode.refresh_rate, at byte 20).
+/// The primary display's refresh rate in Hz (SDL_DisplayMode.refresh_rate, at byte 20), or
+/// STARLIGHT_DISPLAY_HZ. Roblox paces its frames to what NSScreen reports, so the launcher's
+/// --no-fps-cap reports a high rate to lift that pacing (with vsync off, nothing else limits it).
 fn refresh_rate() -> f64 {
+    static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    if let Some(hz) = *OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_DISPLAY_HZ").ok().and_then(|v| v.parse().ok()).filter(|&v: &f64| v > 0.0)) {
+        return hz;
+    }
     let mode = unsafe { sdl::SDL_GetCurrentDisplayMode(sdl::SDL_GetPrimaryDisplay()) };
     let hz = if mode.is_null() { 0.0 } else { f64::from(unsafe { *(mode.add(20) as *const f32) }) };
     if hz > 0.0 { hz } else { 60.0 }

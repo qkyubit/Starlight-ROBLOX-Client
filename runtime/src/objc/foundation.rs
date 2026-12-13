@@ -305,6 +305,32 @@ extern "C" fn str_bool(this: Id, _: Sel) -> bool {
 extern "C" fn str_compare(this: Id, _: Sel, other: Id) -> isize {
     string(this).cmp(&string(other)) as isize
 }
+/// UTF-16 unit range of `this` as a new string (NSString indices count UTF-16 units).
+fn utf16_slice(this: Id, start: usize, end: usize) -> Id {
+    let units: Vec<u16> = string(this).encode_utf16().collect();
+    let (a, b) = (start.min(units.len()), end.min(units.len()));
+    autorelease(nsstring(&String::from_utf16_lossy(&units[a..b.max(a)])))
+}
+extern "C" fn str_substring_from(this: Id, _: Sel, i: usize) -> Id {
+    utf16_slice(this, i, usize::MAX)
+}
+extern "C" fn str_substring_to(this: Id, _: Sel, i: usize) -> Id {
+    utf16_slice(this, 0, i)
+}
+extern "C" fn str_substring_range(this: Id, _: Sel, r: Range) -> Id {
+    utf16_slice(this, r.location, r.location.saturating_add(r.length))
+}
+extern "C" fn str_replacing(this: Id, _: Sel, target: Id, replacement: Id) -> Id {
+    let (text, t) = (string(this), string(target));
+    autorelease(nsstring(&if t.is_empty() { text } else { text.replace(&t, &string(replacement)) }))
+}
+extern "C" fn str_components(this: Id, _: Sel, separator: Id) -> Id {
+    let (text, sep) = (string(this), string(separator));
+    let parts: Vec<Id> = if sep.is_empty() { vec![nsstring(&text)] } else { text.split(sep.as_str()).map(nsstring).collect() };
+    let list = autorelease(super::collections::array(parts.clone()));
+    parts.into_iter().for_each(|p| release(p));
+    list
+}
 extern "C" fn str_compare_nocase(this: Id, _: Sel, other: Id) -> isize {
     string(this).to_lowercase().cmp(&string(other).to_lowercase()) as isize
 }
@@ -579,6 +605,9 @@ pub fn init() {
             "lowercaseString" => str_lower, "uppercaseString" => str_upper, "intValue" => str_int,
             "integerValue" => str_int, "longLongValue" => str_int, "doubleValue" => str_double,
             "floatValue" => str_float, "boolValue" => str_bool, "compare:" => str_compare, "caseInsensitiveCompare:" => str_compare_nocase,
+            "componentsSeparatedByString:" => str_components, "substringFromIndex:" => str_substring_from,
+            "substringToIndex:" => str_substring_to, "substringWithRange:" => str_substring_range,
+            "stringByReplacingOccurrencesOfString:withString:" => str_replacing,
             "stringByAppendingPathComponent:" => str_append_path, "lastPathComponent" => str_last_path,
             "stringByDeletingLastPathComponent" => str_delete_last_path, "pathExtension" => str_path_extension,
             "stringByDeletingPathExtension" => str_delete_extension, "stringByExpandingTildeInPath" => str_expand_tilde,

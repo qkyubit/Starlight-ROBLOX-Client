@@ -458,8 +458,45 @@ static PROCESS_INFO: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn pi_shared(_cls: Id, _: Sel) -> Id {
     singleton(&PROCESS_INFO, "NSProcessInfo")
 }
+/// The guest's argv: our own arguments minus starlight-rt's `--url URL` (delivered as an event).
+pub fn guest_args() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--url" {
+            it.next();
+        } else {
+            out.push(a);
+        }
+    }
+    out
+}
+/// NSArgumentDomain: `-key value` pairs from the command line, as Foundation reads them.
+fn argument_domain(args: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut i = 1; // argv[0] is the executable
+    while i + 1 < args.len() {
+        let a = &args[i];
+        if a.len() > 1 && a.starts_with('-') && !a.starts_with("--") {
+            out.push((a[1..].to_owned(), args[i + 1].clone()));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+fn argument_dictionary() -> Id {
+    let entries: Vec<(Id, Id)> = argument_domain(&guest_args()).iter().map(|(k, v)| (nsstring(k), nsstring(v))).collect();
+    let d = dictionary_from(&entries, "NSDictionary");
+    entries.into_iter().for_each(|(k, v)| {
+        release(k);
+        release(v);
+    });
+    d
+}
 extern "C" fn pi_arguments(_this: Id, _: Sel) -> Id {
-    let args: Vec<Id> = std::env::args().skip(1).map(|a| nsstring(&a)).collect();
+    let args: Vec<Id> = guest_args().iter().map(|a| nsstring(a)).collect();
     let a = autorelease(array(args.clone()));
     args.into_iter().for_each(|o| release(o));
     a
@@ -637,6 +674,11 @@ fn defaults() -> &'static mut Defaults {
     state::<Defaults>(obj).unwrap()
 }
 fn default_get(key: Id) -> Id {
+    static ARGUMENTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let arguments = *ARGUMENTS.get_or_init(argument_dictionary);
+    if let Some(v) = dict(arguments).and_then(|a| a.get(key)) {
+        return v; // NSArgumentDomain outranks every other domain
+    }
     let d = defaults();
     dict(d.values).and_then(|v| v.get(key)).or_else(|| dict(d.registered).and_then(|r| r.get(key))).unwrap_or(0)
 }
@@ -674,8 +716,8 @@ extern "C" fn ud_set_integer(this: Id, s_: Sel, v: isize, key: Id) {
     ud_set(this, s_, n, key);
     release(n);
 }
-extern "C" fn ud_volatile_domain(_this: Id, _: Sel, _name: Id) -> Id {
-    autorelease(dict_empty())
+extern "C" fn ud_volatile_domain(_this: Id, _: Sel, name: Id) -> Id {
+    autorelease(if name != 0 && string(name) == "NSArgumentDomain" { argument_dictionary() } else { dict_empty() })
 }
 fn dict_empty() -> Id {
     super::collections::dictionary_from(&[], "NSDictionary")
@@ -1289,6 +1331,15 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_domain_pairs() {
+        let args: Vec<String> = ["RobloxPlayer", "-protocolString", "roblox-player:1+launchmode:play", "--other", "-flag", "1", "-dangling"].map(String::from).to_vec();
+        assert_eq!(
+            super::argument_domain(&args),
+            vec![("protocolString".to_owned(), "roblox-player:1+launchmode:play".to_owned()), ("flag".to_owned(), "1".to_owned())]
+        );
+    }
 
     #[test]
     fn plists() {

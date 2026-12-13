@@ -1,6 +1,7 @@
 target/
 /dev/*
 !/dev/run.sh
+!/dev/starlight-dev
 !/dev/webview-test.html
 
 # Handoff notes and all Markdown stay local (CLAUDE.md, docs/ROADMAP.md, docs/DESIGN.md, ...)
