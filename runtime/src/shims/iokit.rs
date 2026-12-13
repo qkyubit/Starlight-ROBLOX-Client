@@ -20,6 +20,23 @@ extern "C" fn ignore(_a: usize, _b: usize, _c: usize) {}
 extern "C" fn ok(_a: usize, _b: usize) -> i32 {
     SUCCESS
 }
+/// UCKeyTranslate (CoreServices): without layout data (TISCopyCurrentKeyboardInputSource gives
+/// none) report paramErr and an empty string, so callers fall back to their own key names.
+extern "C" fn uc_key_translate(_layout: usize, _code: u16, _action: u16, _mods: u32, _kbd: u32, _opts: u32, dead: *mut u32, _max: usize, len: *mut usize, _out: *mut u16) -> i32 {
+    unsafe {
+        if !dead.is_null() {
+            *dead = 0;
+        }
+        if !len.is_null() {
+            *len = 0;
+        }
+    }
+    -50
+}
+/// IOServiceGetMatchingService: no service matches (IO_OBJECT_NULL).
+extern "C" fn null2(_a: usize, _b: usize) -> usize {
+    0
+}
 extern "C" fn null(_a: usize) -> usize {
     0
 }
@@ -82,6 +99,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_IOHIDManagerRegisterDeviceRemovalCallback" => ignore, "_IOHIDManagerScheduleWithRunLoop" => ignore,
         "_IOHIDManagerUnscheduleFromRunLoop" => ignore,
         "_IOServiceMatching" => service_matching, "_IOServiceGetMatchingServices" => get_matching_services,
+        "_IOServiceGetMatchingService" => null2, "_UCKeyTranslate" => uc_key_translate,
         "_IOServiceAddMatchingNotification" => add_matching_notification, "_IOIteratorNext" => null,
         "_IOIteratorIsValid" => iterator_is_valid, "_IOObjectRelease" => ok, "_IOObjectRetain" => ok,
         "_IOObjectIsEqualTo" => object_is_equal, "_IONotificationPortCreate" => notification_port_create,

@@ -125,7 +125,7 @@ pub fn data(bytes: Vec<u8>) -> Id {
     set_state(obj, Bytes(bytes));
     obj
 }
-fn bytes_of(obj: Id) -> &'static [u8] {
+pub fn bytes_of(obj: Id) -> &'static [u8] {
     state::<Bytes>(obj).map_or(&[], |b| b.0.as_slice())
 }
 extern "C" fn data_with_bytes(_cls: Id, _: Sel, p: *const u8, n: usize) -> Id {
@@ -174,6 +174,12 @@ extern "C" fn date_compare(this: Id, _: Sel, other: Id) -> isize {
 }
 extern "C" fn date_now(_cls: Id, _: Sel) -> Id {
     date(now())
+}
+extern "C" fn date_adding(this: Id, _: Sel, dt: f64) -> Id {
+    date(date_of(this) + dt)
+}
+extern "C" fn date_since_1970(_cls: Id, _: Sel, t: f64) -> Id {
+    date(t)
 }
 extern "C" fn date_since_now(_cls: Id, _: Sel, dt: f64) -> Id {
     date(now() + dt)
@@ -891,9 +897,9 @@ pub fn install() {
         "NSDate",
         object,
         8,
-        m! { "timeIntervalSince1970" => date_1970, "timeIntervalSinceNow" => date_interval_now, "compare:" => date_compare,
+        m! { "timeIntervalSince1970" => date_1970, "timeIntervalSinceNow" => date_interval_now, "compare:" => date_compare, "dateByAddingTimeInterval:" => date_adding,
              "timeIntervalSinceReferenceDate" => date_interval_ref, "copyWithZone:" => obj_retain_sel },
-        m! { "date" => date_now, "now" => date_now, "dateWithTimeIntervalSinceNow:" => date_since_now,
+        m! { "date" => date_now, "now" => date_now, "dateWithTimeIntervalSinceNow:" => date_since_now, "dateWithTimeIntervalSince1970:" => date_since_1970,
              "distantFuture" => date_future, "distantPast" => date_past,
              "timeIntervalSinceReferenceDate" => date_class_interval_ref },
     );

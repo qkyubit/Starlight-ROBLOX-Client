@@ -782,12 +782,162 @@ pub fn install() {
     define_class("NSWorkspace", object, 8, m! { "openURL:" => workspace_open_url }, m! { "sharedWorkspace" => workspace_shared });
 }
 
+// ---- Keychain (Security.framework) ----------------------------------------------------------
+
+/// Generic-password keychain items, kept in the guest home like the cookie jar (mode 0600: Roblox
+/// stores its login cookie here as "https://www.roblox.com/:SharedROBLOSECURITY"). Items match
+/// on service and account; values are the item's data.
+#[derive(Clone, PartialEq, Debug)]
+struct KeychainItem {
+    service: String,
+    account: String,
+    data: Vec<u8>,
+}
+static KEYCHAIN: Mutex<Option<Vec<KeychainItem>>> = Mutex::new(None);
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+
+fn s(text: &str) -> Id {
+    autorelease(super::foundation::nsstring(text))
+}
+fn keychain_path() -> String {
+    format!("{}/Library/Keychains/starlight-keychain.json", super::system::home())
+}
+fn with_keychain<T>(f: impl FnOnce(&mut Vec<KeychainItem>) -> T) -> T {
+    let mut guard = KEYCHAIN.lock().unwrap();
+    let items = guard.get_or_insert_with(|| {
+        let text = std::fs::read_to_string(keychain_path()).unwrap_or_default();
+        let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
+        list.iter()
+            .filter_map(|v| {
+                let field = |k: &str| v[k].as_str().map(str::to_owned);
+                let hex = field("data")?;
+                let data = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)).collect::<Result<_, _>>().ok()?;
+                Some(KeychainItem { service: field("service")?, account: field("account")?, data })
+            })
+            .collect()
+    });
+    f(items)
+}
+fn save_keychain(items: &[KeychainItem]) {
+    if cfg!(test) {
+        return; // never touch the real guest home from tests
+    }
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = keychain_path();
+    let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap());
+    let tmp = format!("{path}.tmp");
+    let list: Vec<serde_json::Value> = items
+        .iter()
+        .map(|i| serde_json::json!({ "service": i.service, "account": i.account, "data": i.data.iter().map(|b| format!("{b:02x}")).collect::<String>() }))
+        .collect();
+    let text = serde_json::to_string(&list).unwrap_or_default();
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()));
+    if written.is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+/// A query or attribute dictionary's value for a Security key (our kSec... constants hold their own names).
+fn sec_value(attributes: Id, key: &str) -> Id {
+    dict(attributes).and_then(|d| d.get(s(key))).unwrap_or(0)
+}
+fn sec_string(attributes: Id, key: &str) -> Option<String> {
+    let v = sec_value(attributes, key);
+    (v != 0).then(|| string(v))
+}
+fn sec_flag(attributes: Id, key: &str) -> bool {
+    let v = sec_value(attributes, key);
+    v != 0 && msg0(v, sel("boolValue")) & 0xFF != 0
+}
+fn sec_matches(item: &KeychainItem, query: Id) -> bool {
+    sec_string(query, "kSecAttrService").is_none_or(|s| s == item.service) && sec_string(query, "kSecAttrAccount").is_none_or(|a| a == item.account)
+}
+extern "C" fn sec_item_add(attributes: Id, result: *mut Id) -> i32 {
+    if !result.is_null() {
+        unsafe { *result = 0 };
+    }
+    let value = sec_value(attributes, "kSecValueData");
+    let data = if value == 0 {
+        Vec::new()
+    } else {
+        let (p, n) = (msg0(value, sel("bytes")) as *const u8, msg0(value, sel("length")));
+        if p.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(p, n) }.to_vec() }
+    };
+    let item = KeychainItem {
+        service: sec_string(attributes, "kSecAttrService").unwrap_or_default(),
+        account: sec_string(attributes, "kSecAttrAccount").unwrap_or_default(),
+        data,
+    };
+    with_keychain(|items| {
+        if items.iter().any(|i| i.service == item.service && i.account == item.account) {
+            return ERR_SEC_DUPLICATE_ITEM;
+        }
+        items.push(item);
+        save_keychain(items);
+        0
+    })
+}
+/// Returns the first match's data (kSecReturnData) or its attributes (kSecReturnAttributes),
+/// following the Copy rule (+1).
+extern "C" fn sec_item_copy_matching(query: Id, result: *mut Id) -> i32 {
+    if !result.is_null() {
+        unsafe { *result = 0 };
+    }
+    let Some(item) = with_keychain(|items| items.iter().find(|i| sec_matches(i, query)).cloned()) else { return ERR_SEC_ITEM_NOT_FOUND };
+    if !result.is_null() {
+        let value = if sec_flag(query, "kSecReturnData") {
+            super::collections::data(item.data)
+        } else if sec_flag(query, "kSecReturnAttributes") {
+            let entries = [(s("kSecAttrService"), s(&item.service)), (s("kSecAttrAccount"), s(&item.account))];
+            super::collections::dictionary_from(&entries, "NSDictionary")
+        } else {
+            0
+        };
+        unsafe { *result = value };
+    }
+    0
+}
+extern "C" fn sec_item_delete(query: Id) -> i32 {
+    with_keychain(|items| {
+        let before = items.len();
+        items.retain(|i| !sec_matches(i, query));
+        if items.len() == before {
+            return ERR_SEC_ITEM_NOT_FOUND;
+        }
+        save_keychain(items);
+        0
+    })
+}
+extern "C" fn sec_item_update(query: Id, attributes: Id) -> i32 {
+    let value = sec_value(attributes, "kSecValueData");
+    if value == 0 {
+        return 0;
+    }
+    let (p, n) = (msg0(value, sel("bytes")) as *const u8, msg0(value, sel("length")));
+    let data = if p.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(p, n) }.to_vec() };
+    with_keychain(|items| {
+        let mut found = false;
+        for i in items.iter_mut().filter(|i| sec_matches(i, query)) {
+            i.data = data.clone();
+            found = true;
+        }
+        if !found {
+            return ERR_SEC_ITEM_NOT_FOUND;
+        }
+        save_keychain(items);
+        0
+    })
+}
+
 macro_rules! table {
     ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
 }
 
 pub fn symbols() -> Vec<(&'static str, usize)> {
     let mut t = table! {
+        "_SecItemAdd" => sec_item_add, "_SecItemCopyMatching" => sec_item_copy_matching,
+        "_SecItemDelete" => sec_item_delete, "_SecItemUpdate" => sec_item_update,
         "_SCNetworkReachabilityCreateWithAddress" => sc_reachability_create,
         "_SCNetworkReachabilityCreateWithName" => sc_reachability_create,
         "_SCNetworkReachabilityGetFlags" => sc_reachability_flags,
@@ -829,6 +979,26 @@ mod tests {
             *m = (i as u8).is_ascii_alphanumeric() || b"!$&'()*+,-./:;=?@_~".contains(&(i as u8));
         }
         assert_eq!(percent_encode("https://x.com/a b?q=\"é\"", &query), "https://x.com/a%20b?q=%22%C3%A9%22");
+    }
+
+    #[test]
+    fn keychain_round_trip() {
+        super::super::foundation::init();
+        *KEYCHAIN.lock().unwrap() = Some(Vec::new());
+        let item = |extra: &[(&str, Id)]| {
+            let mut e = vec![(s("kSecAttrService"), s("https://www.roblox.com/")), (s("kSecAttrAccount"), s("SharedROBLOSECURITY"))];
+            e.extend(extra.iter().map(|&(k, v)| (s(k), v)));
+            super::super::collections::dictionary_from(&e, "NSDictionary")
+        };
+        let secret = super::super::collections::data(b"cookie".to_vec());
+        assert_eq!(sec_item_add(item(&[("kSecValueData", secret)]), std::ptr::null_mut()), 0);
+        assert_eq!(sec_item_add(item(&[("kSecValueData", secret)]), std::ptr::null_mut()), ERR_SEC_DUPLICATE_ITEM);
+        let yes = msg1(class_named("NSNumber").unwrap() as Id, sel("numberWithBool:"), 1);
+        let mut out = 0;
+        assert_eq!(sec_item_copy_matching(item(&[("kSecReturnData", yes)]), &mut out), 0);
+        assert_eq!(super::super::collections::bytes_of(out), b"cookie");
+        assert_eq!(sec_item_delete(item(&[])), 0);
+        assert_eq!(sec_item_copy_matching(item(&[("kSecReturnData", yes)]), &mut out), ERR_SEC_ITEM_NOT_FOUND);
     }
 
     #[test]

@@ -513,24 +513,6 @@ extern "C" fn availability_version_check(count: u32, versions: *const [u32; 2]) 
     let list = if versions.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(versions, count as usize) } };
     list.iter().find(|v| v[0] == 1).is_some_and(|v| v[1] <= MACOS_VERSION)
 }
-/// Keychain (Security.framework) as a fresh, write-only keychain: adds succeed without storing,
-/// lookups and deletes find nothing (errSecItemNotFound).
-// ponytail: nothing persists; store items in the guest home if Roblox ever needs one back.
-extern "C" fn sec_item_add(_attributes: usize, result: *mut usize) -> i32 {
-    if !result.is_null() {
-        unsafe { *result = 0 };
-    }
-    0
-}
-extern "C" fn sec_item_copy_matching(_query: usize, result: *mut usize) -> i32 {
-    if !result.is_null() {
-        unsafe { *result = 0 };
-    }
-    -25300
-}
-extern "C" fn sec_item_delete(_query: usize) -> i32 {
-    -25300
-}
 /// No stack walking through guest frames: report an empty backtrace.
 extern "C" fn backtrace(_buf: *mut usize, _size: c_int) -> c_int {
     0
@@ -994,7 +976,6 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_madvise" => madvise,
         "_memset_s" => memset_s,
         "__availability_version_check" => availability_version_check,
-        "_SecItemAdd" => sec_item_add, "_SecItemCopyMatching" => sec_item_copy_matching, "_SecItemDelete" => sec_item_delete,
         "_kqueue" => super::kqueue::kqueue,
         "_kevent" => super::kqueue::kevent,
         "_fstatfs" => fstatfs,
