@@ -267,6 +267,14 @@ fn probe_input(e: &sdl::Event) -> bool {
                     script.push((t0, sdl::EVENT_KEY_DOWN, [scan, key], (0.0, 0.0)));
                     script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
                 }
+                // STARLIGHT_POKE_KEYS=<letters>: presses each lowercase letter 0.15 s apart from 20 s
+                // (e.g. "iiiiiiiiii" zooms Roblox's camera into first person).
+                for (k, c) in std::env::var("STARLIGHT_POKE_KEYS").unwrap_or_default().bytes().filter(u8::is_ascii_lowercase).enumerate() {
+                    let t0 = 20.0 + k as f64 * 0.15;
+                    let (scan, key) = (u32::from(c - b'a') + 4, u32::from(c));
+                    script.push((t0, sdl::EVENT_KEY_DOWN, [scan, key], (0.0, 0.0)));
+                    script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
+                }
                 script.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let start = std::time::Instant::now();
                 let mut next = 0;

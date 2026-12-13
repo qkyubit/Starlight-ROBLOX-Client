@@ -1191,6 +1191,12 @@ extern "C" fn ev_remove_monitor(_cls: Id, _: Sel, token: Id) {
 }
 static MONITORS: Mutex<Vec<(Id, u64, Id)>> = Mutex::new(Vec::new());
 static MOUSE: Mutex<Point> = Mutex::new(Point { x: 0.0, y: 0.0 });
+/// While the pointer is disassociated (CGAssociateMouseAndMouseCursorPosition(false)), macOS
+/// freezes the cursor where it is (Roblox warps it to the centre first) and mouse events carry
+/// raw deltas. SDL's relative mode instead walks a virtual position that stops at the window
+/// edges, which would leave Roblox's view (and its mouseMoved: tracking) behind; so while locked,
+/// events report this frozen point (window coordinates, origin bottom left).
+static LOCKED_AT: Mutex<Option<Point>> = Mutex::new(None);
 static MOUSE_BUTTONS: AtomicUsize = AtomicUsize::new(0);
 
 /// SDL_Keymod -> NSEventModifierFlags (CapsLock 1<<16, Shift 1<<17, Control 1<<18,
@@ -1379,7 +1385,7 @@ pub fn handle_sdl_event(e: &sdl::Event) {
         }
         sdl::EVENT_MOUSE_MOTION if window != 0 => {
             let (x, y, dx, dy) = (e.f32(28) as f64, e.f32(32) as f64, e.f32(36) as f64, e.f32(40) as f64);
-            let p = Point { x, y: height - y };
+            let p = LOCKED_AT.lock().unwrap().unwrap_or(Point { x, y: height - y });
             *MOUSE.lock().unwrap() = p;
             let buttons = e.u32(24);
             let kind = if buttons & 1 != 0 { 6 } else if buttons & 4 != 0 { 7 } else if buttons & 2 != 0 { 27 } else { 5 };
@@ -1404,7 +1410,7 @@ pub fn handle_sdl_event(e: &sdl::Event) {
         }
         sdl::EVENT_MOUSE_BUTTON_DOWN | sdl::EVENT_MOUSE_BUTTON_UP if window != 0 => {
             let (button, down, clicks) = (e.0[24], e.0[25] != 0, e.0[26]);
-            let p = Point { x: e.f32(28) as f64, y: height - e.f32(32) as f64 };
+            let p = LOCKED_AT.lock().unwrap().unwrap_or(Point { x: e.f32(28) as f64, y: height - e.f32(32) as f64 });
             // SDL buttons: 1 left, 2 middle, 3 right. AppKit numbers: 0 left, 1 right, 2 middle.
             let (kind, number_) = match button {
                 1 => (if down { 1 } else { 2 }, 0),
@@ -1469,18 +1475,19 @@ extern "C" fn cursor_unhide(_cls: Id, _: Sel) {
 
 // ---- CoreGraphics ---------------------------------------------------------------------------
 
-/// CGAssociateMouseAndMouseCursorPosition(false) is how a Mac game locks the pointer:
-/// relative mouse mode, with raw deltas in the mouse events.
 /// CGDisplayScreenSize: physical size in millimetres, from the bounds at 96 DPI.
 extern "C" fn cg_display_screen_size(display: u32) -> Size {
     let b = cg_display_bounds(display);
     Size { w: b.size.w * 25.4 / 96.0, h: b.size.h * 25.4 / 96.0 }
 }
+/// CGAssociateMouseAndMouseCursorPosition(false) is how a Mac game locks the pointer:
+/// relative mouse mode, with raw deltas in the mouse events.
 extern "C" fn cg_associate_mouse(connected: bool) -> i32 {
     let key = app().key_window;
     if key != 0 {
         unsafe { sdl::SDL_SetWindowRelativeMouseMode(w(key).sdl, !connected) };
     }
+    *LOCKED_AT.lock().unwrap() = (!connected).then(|| *MOUSE.lock().unwrap());
     0
 }
 /// Global display coordinates (origin top left) -> the key window's content.
@@ -1490,7 +1497,14 @@ extern "C" fn cg_warp(p: Point) -> i32 {
         let f = w(key).frame;
         let screen_h = display_bounds(false).size.h;
         let top = screen_h - (f.origin.y + f.size.h);
-        unsafe { sdl::SDL_WarpMouseInWindow(w(key).sdl, (p.x - f.origin.x) as f32, (p.y - top - TITLE_BAR) as f32) };
+        let (x, y) = (p.x - f.origin.x, p.y - top - TITLE_BAR);
+        unsafe { sdl::SDL_WarpMouseInWindow(w(key).sdl, x as f32, y as f32) };
+        // The (hidden) cursor now sits at the warp target, also when the pointer is locked.
+        let at = Point { x: x.clamp(0.0, f.size.w - 1.0), y: (f.size.h - TITLE_BAR - y).clamp(1.0, f.size.h - TITLE_BAR) };
+        *MOUSE.lock().unwrap() = at;
+        if let Some(l) = LOCKED_AT.lock().unwrap().as_mut() {
+            *l = at;
+        }
     }
     0
 }

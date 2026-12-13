@@ -308,6 +308,8 @@ fn frame_hooks(window: *mut sdl::Window) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     static WINDOW_START: std::sync::Mutex<Option<(f64, u64)>> = std::sync::Mutex::new(None);
+    // Frame intervals (ms) of the current 5 s window, and the previous present time.
+    static INTERVALS: std::sync::Mutex<(Vec<f32>, f64)> = std::sync::Mutex::new((Vec::new(), 0.0));
     static FPS: OnceLock<bool> = OnceLock::new();
     static DUMP: OnceLock<Option<u64>> = OnceLock::new();
     static DUMP_AT: OnceLock<Option<f64>> = OnceLock::new();
@@ -321,8 +323,23 @@ fn frame_hooks(window: *mut sdl::Window) {
         let t = super::runloop::now();
         let mut w = WINDOW_START.lock().unwrap();
         let (start, base) = *w.get_or_insert((t, n));
+        let mut iv = INTERVALS.lock().unwrap();
+        if iv.1 > 0.0 {
+            let ms = ((t - iv.1) * 1000.0) as f32;
+            iv.0.push(ms);
+        }
+        iv.1 = t;
         if t - start >= 5.0 {
-            eprintln!("starlight-rt: {:.1} fps", (n - base) as f64 / (t - start));
+            // Average rate, then the frame-time spread: stutters show as p99/max far above median.
+            let v = &mut iv.0;
+            v.sort_by(f32::total_cmp);
+            let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0.0);
+            let long = v.iter().filter(|&&x| x > 2.0 * at(0.5)).count();
+            eprintln!(
+                "starlight-rt: {:.1} fps, frame ms median {:.2} p99 {:.2} max {:.2}, {long} frames over 2x median",
+                (n - base) as f64 / (t - start), at(0.5), at(0.99), at(1.0)
+            );
+            v.clear();
             *w = Some((t, n));
         }
     }

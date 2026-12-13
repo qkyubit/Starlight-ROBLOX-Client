@@ -341,6 +341,47 @@ fn darwin_cmsgs(h: &libc::msghdr, out: *mut u8, cap: usize, truncated: &mut bool
     }
     written
 }
+/// STARLIGHT_DEBUG_NET: every 5 s, for datagrams read with recvmsg (the game connection), how
+/// long they waited between kernel arrival and the client reading them (our runtime's share of
+/// latency) and the gaps between arrivals (the network's and the server's share).
+fn rx_stats(fd: c_int) {
+    let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    if unsafe { libc::ioctl(fd, 0x8906 /* SIOCGSTAMP */, &mut tv) } != 0 {
+        return;
+    }
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
+    let arrived = tv.tv_sec * 1_000_000 + tv.tv_usec;
+    struct Rx {
+        waits: Vec<i64>,
+        gaps: Vec<i64>,
+        last: i64,
+        since: i64,
+    }
+    static RX: std::sync::Mutex<Rx> = std::sync::Mutex::new(Rx { waits: Vec::new(), gaps: Vec::new(), last: 0, since: 0 });
+    let mut rx = RX.lock().unwrap();
+    rx.waits.push(now.tv_sec * 1_000_000 + now.tv_nsec / 1000 - arrived);
+    if rx.last != 0 {
+        let gap = arrived - rx.last;
+        rx.gaps.push(gap);
+    }
+    rx.last = arrived;
+    if rx.since == 0 {
+        rx.since = now.tv_sec;
+    }
+    if now.tv_sec - rx.since >= 5 && !rx.gaps.is_empty() {
+        let pct = |v: &mut Vec<i64>| {
+            v.sort_unstable();
+            let q = |f: f64| v[((v.len() - 1) as f64 * f) as usize];
+            (q(0.5), q(0.99), q(1.0))
+        };
+        let (w, g) = (pct(&mut rx.waits), pct(&mut rx.gaps));
+        eprintln!("starlight-rt: udp fd {fd}: {} packets; read wait us p50 {} p99 {} max {}; arrival gap us p50 {} p99 {} max {}", rx.waits.len(), w.0, w.1, w.2, g.0, g.1, g.2);
+        rx.waits.clear();
+        rx.gaps.clear();
+        rx.since = now.tv_sec;
+    }
+}
 extern "C" fn recvmsg(fd: c_int, m: *mut MacMsgHdr, flags: c_int) -> isize {
     let m = unsafe { &mut *m };
     let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -358,6 +399,9 @@ extern "C" fn recvmsg(fd: c_int, m: *mut MacMsgHdr, flags: c_int) -> isize {
     if r >= 0 {
         if !m.name.is_null() {
             to_mac_addr(&addr, h.msg_namelen, m.name, &mut m.namelen);
+        }
+        if super::posix::debug_net() {
+            rx_stats(fd);
         }
         let mut ctrunc = h.msg_flags & libc::MSG_CTRUNC != 0;
         m.controllen = if h.msg_controllen > 0 { darwin_cmsgs(&h, m.control.cast(), m.controllen as usize, &mut ctrunc) as u32 } else { 0 };
