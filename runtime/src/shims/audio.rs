@@ -116,6 +116,17 @@ fn range(lo: f64, hi: f64) -> Value {
     Value::Bytes([lo.to_le_bytes(), hi.to_le_bytes()].concat())
 }
 
+/// AudioChannelLayout {tag UseChannelDescriptions (0), bitmap 0, 2 descriptions}, each
+/// AudioChannelDescription {label, flags, coordinates[3]}.
+fn stereo_layout() -> Vec<u8> {
+    let mut b = [0u32, 0, 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    for label in [1u32, 2] {
+        b.extend(label.to_le_bytes());
+        b.extend([0u8; 16]);
+    }
+    b
+}
+
 fn property(obj: u32, a: Address, qualifier: *const c_void) -> Option<Value> {
     let out_scope = a.scope == fc(b"outp");
     let in_scope = a.scope == fc(b"inpt");
@@ -139,7 +150,10 @@ fn property(obj: u32, a: Address, qualifier: *const c_void) -> Option<Value> {
             let has = (obj == OUTPUT && !in_scope) || (obj == INPUT && !out_scope);
             Value::Ids(if has { vec![obj + 8] } else { vec![] })
         }
-        (OUTPUT | INPUT, b"srnd") => Value::Ids(vec![1, 2]), // preferred stereo channels
+        (OUTPUT | INPUT, b"dch2") => Value::Ids(vec![1, 2]), // preferred channels for stereo
+        // Preferred channel layout: an AudioChannelLayout with two channel descriptions, left (1)
+        // and right (2). FMOD sizes its output from this (a wrong answer made Roblox mono).
+        (OUTPUT | INPUT, b"srnd") => Value::Bytes(stereo_layout()),
         (OUTPUT | INPUT, b"nsrt") => Value::F64(RATE),
         (OUTPUT | INPUT, b"nsr#") => range(RATE, RATE),
         (OUTPUT | INPUT, b"fsiz") => Value::U32(FRAMES.load(Relaxed)),
@@ -458,6 +472,7 @@ extern "C" fn output_start(u: *mut Unit) -> i32 {
             let f = unit.format;
             let spec = sdl::AudioSpec { format: f.sdl_format().unwrap_or(0x8120), channels: f.channels as c_int, freq: f.rate as c_int };
             unit.stream = sdl::SDL_OpenAudioDeviceStream(sdl::AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, u.cast());
+            log_once(format!("output {} Hz, {} channel(s), {} frames per buffer, format {:?}", f.rate, f.channels, FRAMES.load(Relaxed), f));
             if unit.stream.is_null() {
                 eprintln!("starlight-rt: SDL_OpenAudioDeviceStream: {}", sdl::error());
                 return UNSUPPORTED;
@@ -544,6 +559,9 @@ mod tests {
         let mut n = 0u32;
         assert_eq!(object_get_size(OUTPUT, &slay, 0, std::ptr::null(), &mut n), 0);
         assert_eq!(n, 8); // no input channels on the output device
+        let srnd = Address { selector: fc(b"srnd"), scope: fc(b"outp"), element: 0 };
+        assert_eq!(object_get_size(OUTPUT, &srnd, 0, std::ptr::null(), &mut n), 0);
+        assert_eq!(n, 12 + 2 * 20, "stereo AudioChannelLayout with two descriptions");
         assert_eq!(interleave(&[vec![1, 2], vec![3, 4]], 1, 2), vec![1, 3, 2, 4]);
         assert_eq!(size_of::<TimeStamp>(), 64);
         assert_eq!(size_of::<Asbd>(), 40);

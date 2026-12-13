@@ -10,6 +10,7 @@ pub const PIXELFORMAT_ABGR8888: u32 = 0x1676_2004; // bytes R, G, B, A in memory
 
 pub const INIT_VIDEO: u32 = 0x20;
 pub const INIT_AUDIO: u32 = 0x10;
+pub const INIT_GAMEPAD: u32 = 0x2000;
 pub const AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
 
 #[repr(C)]
@@ -99,6 +100,12 @@ pub struct Rect {
 unsafe extern "C" {
     pub fn SDL_Init(flags: u32) -> bool;
     pub fn SDL_InitSubSystem(flags: u32) -> bool;
+    pub fn SDL_OpenGamepad(id: u32) -> *mut c_void;
+    pub fn SDL_CloseGamepad(gamepad: *mut c_void);
+    pub fn SDL_GetGamepadName(gamepad: *mut c_void) -> *const c_char;
+    pub fn SDL_GetGamepadType(gamepad: *mut c_void) -> c_int;
+    pub fn SDL_GetGamepadButton(gamepad: *mut c_void, button: c_int) -> bool;
+    pub fn SDL_SetGamepadPlayerIndex(gamepad: *mut c_void, index: c_int) -> bool;
     pub fn SDL_OpenAudioDeviceStream(dev: u32, spec: *const AudioSpec, cb: AudioCallback, user: *mut c_void) -> *mut c_void;
     pub fn SDL_ResumeAudioStreamDevice(stream: *mut c_void) -> bool;
     pub fn SDL_PauseAudioStreamDevice(stream: *mut c_void) -> bool;
@@ -119,6 +126,7 @@ unsafe extern "C" {
     pub fn SDL_RaiseWindow(w: *mut Window) -> bool;
     pub fn SDL_SetWindowFullscreen(w: *mut Window, fullscreen: bool) -> bool;
     pub fn SDL_GetPrimaryDisplay() -> u32;
+    pub fn SDL_GetCurrentDisplayMode(display: u32) -> *const u8;
     pub fn SDL_GetDisplayBounds(display: u32, rect: *mut Rect) -> bool;
     pub fn SDL_GetDisplayUsableBounds(display: u32, rect: *mut Rect) -> bool;
     pub fn SDL_GetDisplayContentScale(display: u32) -> f32;

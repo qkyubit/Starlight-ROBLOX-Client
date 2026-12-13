@@ -305,6 +305,9 @@ extern "C" fn str_bool(this: Id, _: Sel) -> bool {
 extern "C" fn str_compare(this: Id, _: Sel, other: Id) -> isize {
     string(this).cmp(&string(other)) as isize
 }
+extern "C" fn str_compare_nocase(this: Id, _: Sel, other: Id) -> isize {
+    string(this).to_lowercase().cmp(&string(other).to_lowercase()) as isize
+}
 extern "C" fn str_append_path(this: Id, _: Sel, other: Id) -> Id {
     let p = std::path::Path::new(&string(this)).join(string(other));
     autorelease(nsstring(&p.to_string_lossy()))
@@ -575,7 +578,7 @@ pub fn init() {
             "containsString:" => str_contains, "stringByAppendingString:" => str_append,
             "lowercaseString" => str_lower, "uppercaseString" => str_upper, "intValue" => str_int,
             "integerValue" => str_int, "longLongValue" => str_int, "doubleValue" => str_double,
-            "floatValue" => str_float, "boolValue" => str_bool, "compare:" => str_compare,
+            "floatValue" => str_float, "boolValue" => str_bool, "compare:" => str_compare, "caseInsensitiveCompare:" => str_compare_nocase,
             "stringByAppendingPathComponent:" => str_append_path, "lastPathComponent" => str_last_path,
             "stringByDeletingLastPathComponent" => str_delete_last_path, "pathExtension" => str_path_extension,
             "stringByDeletingPathExtension" => str_delete_extension, "stringByExpandingTildeInPath" => str_expand_tilde,
@@ -600,7 +603,6 @@ pub fn init() {
         super::collections::install();
         super::system::install();
         super::web::install();
-        crate::shims::iokit::install();
         crate::shims::dispatch::install();
         crate::appkit::install();
     });

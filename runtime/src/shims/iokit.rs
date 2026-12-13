@@ -1,9 +1,7 @@
-//! IOKit and GameController with no devices: HID managers open and match nothing, service
-//! lookups find nothing, registry entries have no properties, and GCController lists no
-//! controllers. Keyboard and mouse come through AppKit events instead.
-// ponytail: no gamepads; map SDL3 gamepads onto GCController (extendedGamepad) when needed.
+//! IOKit with no devices: HID managers open and match nothing, service lookups find nothing,
+//! and registry entries have no properties. Keyboard and mouse come through AppKit events,
+//! gamepads through GameController (`appkit/gamepad.rs`).
 
-use crate::objc::collections::array;
 use crate::objc::*;
 use std::ffi::c_void;
 
@@ -72,27 +70,6 @@ extern "C" fn sc_create(_alloc: usize, _name: usize, _a: usize, _b: usize) -> Id
 extern "C" fn sc_null(_a: usize, _b: usize) -> usize {
     0
 }
-extern "C" fn gc_controllers(_cls: Id, _: Sel) -> Id {
-    autorelease(array(Vec::new()))
-}
-extern "C" fn gc_ignore1(_cls: Id, _: Sel, _a: usize) {}
-extern "C" fn gc_ignore0(_cls: Id, _: Sel) {}
-
-macro_rules! m {
-    ($($name:literal => $f:expr),* $(,)?) => { &[$(($name, $f as *const () as usize)),*] };
-}
-
-pub fn install() {
-    define_class(
-        "GCController",
-        class_named("NSObject"),
-        8,
-        &[],
-        m! { "controllers" => gc_controllers, "startWirelessControllerDiscoveryWithCompletionHandler:" => gc_ignore1,
-             "stopWirelessControllerDiscovery" => gc_ignore0, "setShouldMonitorBackgroundEvents:" => gc_ignore1 },
-    );
-}
-
 macro_rules! table {
     ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
 }

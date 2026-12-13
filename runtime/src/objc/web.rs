@@ -312,10 +312,15 @@ extern "C" fn ignore1(_this: Id, _: Sel, _a: usize) {}
 struct Predicate {
     format: String,
     arg: Id,
+    /// predicateWithBlock:'s BOOL (^)(id object, NSDictionary *bindings), copied.
+    block: Id,
 }
 impl Drop for Predicate {
     fn drop(&mut self) {
         release(self.arg);
+        if self.block != 0 {
+            super::foundation::block_release(self.block);
+        }
     }
 }
 
@@ -324,11 +329,20 @@ extern "C" fn predicate_with_format(_cls: Id, _: Sel, format: Id, arg: Id) -> Id
     let format = string(format);
     let arg = if format.contains("%@") { retain(arg) } else { 0 };
     let p = new_of("NSPredicate");
-    set_state(p, Predicate { format, arg });
+    set_state(p, Predicate { format, arg, block: 0 });
+    autorelease(p)
+}
+extern "C" fn predicate_with_block(_cls: Id, _: Sel, block: Id) -> Id {
+    let p = new_of("NSPredicate");
+    set_state(p, Predicate { format: String::new(), arg: 0, block: super::foundation::block_copy(block) });
     autorelease(p)
 }
 fn evaluate(p: Id, obj: Id) -> bool {
     let Some(p) = state::<Predicate>(p) else { return true };
+    if p.block != 0 {
+        let f: extern "C" fn(Id, Id, Id) -> bool = unsafe { std::mem::transmute(super::foundation::block_invoke(p.block)) };
+        return f(p.block, obj, 0);
+    }
     match p.format.as_str() {
         "SELF CONTAINS %@" => string(obj).contains(&string(p.arg)),
         other => {
@@ -706,7 +720,7 @@ pub fn install() {
              "setCookieAcceptPolicy:" => ignore1 },
         m! { "sharedHTTPCookieStorage" => storage_shared },
     );
-    define_class("NSPredicate", object, 8, m! { "evaluateWithObject:" => predicate_evaluate }, m! { "predicateWithFormat:" => predicate_with_format });
+    define_class("NSPredicate", object, 8, m! { "evaluateWithObject:" => predicate_evaluate }, m! { "predicateWithFormat:" => predicate_with_format, "predicateWithBlock:" => predicate_with_block });
     add_methods(class_named("NSArray").unwrap(), [(sel("filteredArrayUsingPredicate:"), array_filtered as *const () as usize)]);
     define_class("NSRunningApplication", object, 8, &[], m! { "runningApplicationsWithBundleIdentifier:" => empty_array1 });
     define_class(

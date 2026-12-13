@@ -594,6 +594,16 @@ macro_rules! table {
     ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
 }
 
+/// pthread_cpu_number_np (macOS 11): the CPU this thread runs on.
+extern "C" fn cpu_number(out: *mut usize) -> i32 {
+    let cpu = unsafe { libc::sched_getcpu() };
+    if cpu < 0 || out.is_null() {
+        return 22; // EINVAL
+    }
+    unsafe { *out = cpu as usize };
+    0
+}
+
 pub fn symbols() -> Vec<(&'static str, usize)> {
     table! {
         "__tlv_atexit" => tlv_atexit,
@@ -608,7 +618,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_pthread_create" => create,
         "_pthread_join" => join,
         "_pthread_detach" => detach,
-        "_pthread_self" => self_,
+        "_pthread_self" => self_, "_pthread_cpu_number_np" => cpu_number,
         "_pthread_equal" => equal,
         "_pthread_setname_np" => setname_np,
         "_pthread_get_stackaddr_np" => get_stackaddr_np,

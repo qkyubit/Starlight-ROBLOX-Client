@@ -3,6 +3,7 @@
 //! points, origin at the bottom left.
 
 pub mod controls;
+pub mod gamepad;
 pub mod gl;
 pub mod image;
 pub mod runloop;
@@ -95,7 +96,7 @@ fn sdl_init() {
     ONCE.call_once(|| unsafe {
         sdl::SDL_SetHint(c"SDL_APP_ID".as_ptr(), c"com.roblox.RobloxPlayer".as_ptr());
         sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"wayland,x11".as_ptr());
-        if !sdl::SDL_Init(sdl::INIT_VIDEO) {
+        if !sdl::SDL_Init(sdl::INIT_VIDEO | sdl::INIT_GAMEPAD) {
             eprintln!("starlight-rt: SDL_Init: {}", sdl::error());
         }
     });
@@ -735,6 +736,18 @@ extern "C" fn win_close(this: Id, _: Sel) {
     window_notify(this, "NSWindowWillCloseNotification", "windowWillClose:");
 }
 extern "C" fn win_ignore(_this: Id, _: Sel) {}
+extern "C" fn win_zero(_this: Id, _: Sel) -> isize {
+    0
+}
+extern "C" fn win_yes(_this: Id, _: Sel) -> bool {
+    true
+}
+extern "C" fn win_no(_this: Id, _: Sel) -> bool {
+    false
+}
+extern "C" fn win_nil1(_this: Id, _: Sel, _a: usize) -> Id {
+    0
+}
 extern "C" fn win_ignore1(_this: Id, _: Sel, _a: usize) {}
 
 /// The window was resized to `f` (points): update frames, resize autoresizing views, notify.
@@ -1080,8 +1093,18 @@ extern "C" fn screen_description(_this: Id, _: Sel) -> Id {
     release(v_);
     autorelease(d)
 }
+/// The primary display's refresh rate in Hz (SDL_DisplayMode.refresh_rate, at byte 20).
+fn refresh_rate() -> f64 {
+    let mode = unsafe { sdl::SDL_GetCurrentDisplayMode(sdl::SDL_GetPrimaryDisplay()) };
+    let hz = if mode.is_null() { 0.0 } else { f64::from(unsafe { *(mode.add(20) as *const f32) }) };
+    if hz > 0.0 { hz } else { 60.0 }
+}
 extern "C" fn screen_max_fps(_this: Id, _: Sel) -> isize {
-    60
+    refresh_rate().round() as isize
+}
+/// Fixed refresh (no VRR): the shortest and longest frame intervals are the same.
+extern "C" fn screen_refresh_interval(_this: Id, _: Sel) -> f64 {
+    1.0 / refresh_rate()
 }
 extern "C" fn screen_name(_this: Id, _: Sel) -> Id {
     s("Display")
@@ -1329,6 +1352,9 @@ fn sync_size(window: Id) -> f64 {
 
 /// Translates one SDL event into AppKit (called by the main run loop).
 pub fn handle_sdl_event(e: &sdl::Event) {
+    if (gamepad::EVENT_FIRST..=gamepad::EVENT_LAST).contains(&e.kind()) {
+        return gamepad::handle(e);
+    }
     let window = window_for_sdl(e.u32(16));
     let mods = modifier_flags(unsafe { sdl::SDL_GetModState() });
     let height = if window != 0 { sync_size(window) } else { 0.0 };
@@ -1611,6 +1637,8 @@ pub fn install() {
             "convertRectFromBacking:" => win_convert_rect_from_backing, "convertRectToScreen:" => win_identity_rect,
             "convertRectFromScreen:" => win_identity_rect, "mouseLocationOutsideOfEventStream" => win_mouse_location,
             "close" => win_close, "performClose:" => win_close, "sendEvent:" => win_send_event,
+            "level" => win_zero, "setLevel:" => win_ignore1, "setMovable:" => win_ignore1, "isMovable" => win_yes,
+            "isZoomed" => win_no, "isMiniaturized" => win_no, "standardWindowButton:" => win_nil1,
             "center" => win_ignore, "display" => win_ignore, "displayIfNeeded" => win_ignore, "update" => win_ignore,
             "setReleasedWhenClosed:" => win_ignore1, "setRestorable:" => win_ignore1, "setFrameAutosaveName:" => win_ignore1,
             "setCollectionBehavior:" => win_ignore1, "setLevel:" => win_ignore1, "setOpaque:" => win_ignore1,
@@ -1650,12 +1678,15 @@ pub fn install() {
         &[],
     );
     textview::install();
+    gamepad::install();
     define_class(
         "NSScreen",
         object,
         8,
         m! { "frame" => screen_frame, "visibleFrame" => screen_visible_frame, "backingScaleFactor" => screen_scale,
              "deviceDescription" => screen_description, "maximumFramesPerSecond" => screen_max_fps,
+             "minimumRefreshInterval" => screen_refresh_interval, "maximumRefreshInterval" => screen_refresh_interval,
+             "displayUpdateGranularity" => screen_refresh_interval,
              "localizedName" => screen_name },
         m! { "mainScreen" => screen_main, "screens" => screen_screens, "deepestScreen" => screen_main },
     );

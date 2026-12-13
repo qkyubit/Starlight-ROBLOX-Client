@@ -289,7 +289,13 @@ pub fn load(main: &str, dylibs: &[&str], lookup: Lookup, fallback: Lookup) -> Re
             let weak_dylib = matches!(b.ordinal, Ordinal::Dylib(n) if image.dylibs.get((n as usize).wrapping_sub(1)).is_some_and(|d| d.weak));
             let target = resolved.entry((b.ordinal, &b.symbol)).or_insert_with(|| match resolve(me, library, &b.symbol) {
                 Some(addr) => Target::Host(addr),
-                None if b.weak_import || weak_dylib => Target::Null,
+                // A missing weak import is NULL, except framework constants (newer notification
+                // names, keys) the fallback can supply: code checks @available, not the pointer.
+                // Weak classes stay NULL (e.g. CAMetalLayer: Roblox picks GL when it is nil).
+                None if b.weak_import || weak_dylib => match fallback(library, &b.symbol) {
+                    Some(addr) if !b.symbol.starts_with("_OBJC_") => Target::Host(addr),
+                    _ => Target::Null,
+                },
                 None => match fallback(library, &b.symbol) {
                     Some(addr) => Target::Host(addr),
                     None => Target::Poison(poison.slot(format!("{library} {}", b.symbol))),

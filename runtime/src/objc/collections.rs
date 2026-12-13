@@ -168,6 +168,10 @@ pub fn date(t: f64) -> Id {
 pub fn date_of(obj: Id) -> f64 {
     state::<Date>(obj).map_or(0.0, |d| d.0)
 }
+/// NSComparisonResult: -1 ascending, 0 same, 1 descending.
+extern "C" fn date_compare(this: Id, _: Sel, other: Id) -> isize {
+    date_of(this).total_cmp(&date_of(other)) as isize
+}
 extern "C" fn date_now(_cls: Id, _: Sel) -> Id {
     date(now())
 }
@@ -887,7 +891,7 @@ pub fn install() {
         "NSDate",
         object,
         8,
-        m! { "timeIntervalSince1970" => date_1970, "timeIntervalSinceNow" => date_interval_now,
+        m! { "timeIntervalSince1970" => date_1970, "timeIntervalSinceNow" => date_interval_now, "compare:" => date_compare,
              "timeIntervalSinceReferenceDate" => date_interval_ref, "copyWithZone:" => obj_retain_sel },
         m! { "date" => date_now, "now" => date_now, "dateWithTimeIntervalSinceNow:" => date_since_now,
              "distantFuture" => date_future, "distantPast" => date_past,

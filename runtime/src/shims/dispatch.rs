@@ -193,6 +193,10 @@ fn seconds_until(when: u64) -> Option<f64> {
     (when != FOREVER).then(|| when.saturating_sub(now_ns()) as f64 * 1e-9)
 }
 
+extern "C" fn dispatch_after(when: u64, q: Id, block: Id) {
+    let (ctx, f) = block_work(block);
+    dispatch_after_f(when, q, ctx, f);
+}
 extern "C" fn dispatch_after_f(when: u64, q: Id, ctx: usize, f: extern "C" fn(usize)) {
     let delay = seconds_until(when).unwrap_or(f64::MAX);
     if queue(q).main {
@@ -339,7 +343,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
     let mut t = table! {
         "_dispatch_async" => dispatch_async, "_dispatch_async_f" => dispatch_async_f,
         "_dispatch_sync" => dispatch_sync, "_dispatch_sync_f" => dispatch_sync_f,
-        "_dispatch_after_f" => dispatch_after_f, "_dispatch_time" => dispatch_time,
+        "_dispatch_after_f" => dispatch_after_f, "_dispatch_after" => dispatch_after, "_dispatch_time" => dispatch_time,
         "_dispatch_get_global_queue" => dispatch_get_global_queue, "_dispatch_queue_create" => dispatch_queue_create,
         "_dispatch_queue_create_with_target$V2" => dispatch_queue_create_with_target,
         "_dispatch_queue_get_label" => dispatch_queue_get_label, "_dispatch_set_context" => dispatch_set_context,

@@ -504,6 +504,33 @@ extern "C" fn memset_s(s: *mut u8, smax: usize, c: c_int, n: usize) -> c_int {
     unsafe { std::ptr::write_bytes(s, c as u8, n.min(smax)) };
     if n > smax { 84 } else { 0 } // Darwin EOVERFLOW when n exceeds the buffer
 }
+/// The macOS version we claim (kern.osproductversion 15.0), as dyld packs it: major << 16 | minor << 8.
+const MACOS_VERSION: u32 = 15 << 16;
+/// _availability_version_check: what `@available(macOS N, *)` compiles to. Each entry is
+/// {platform, version}; true when the macOS entry (platform 1) is at or below our version.
+/// Without it (a weak import bound to NULL) every @available check failed.
+extern "C" fn availability_version_check(count: u32, versions: *const [u32; 2]) -> bool {
+    let list = if versions.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(versions, count as usize) } };
+    list.iter().find(|v| v[0] == 1).is_some_and(|v| v[1] <= MACOS_VERSION)
+}
+/// Keychain (Security.framework) as a fresh, write-only keychain: adds succeed without storing,
+/// lookups and deletes find nothing (errSecItemNotFound).
+// ponytail: nothing persists; store items in the guest home if Roblox ever needs one back.
+extern "C" fn sec_item_add(_attributes: usize, result: *mut usize) -> i32 {
+    if !result.is_null() {
+        unsafe { *result = 0 };
+    }
+    0
+}
+extern "C" fn sec_item_copy_matching(_query: usize, result: *mut usize) -> i32 {
+    if !result.is_null() {
+        unsafe { *result = 0 };
+    }
+    -25300
+}
+extern "C" fn sec_item_delete(_query: usize) -> i32 {
+    -25300
+}
 /// No stack walking through guest frames: report an empty backtrace.
 extern "C" fn backtrace(_buf: *mut usize, _size: c_int) -> c_int {
     0
@@ -966,6 +993,8 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "__NSGetEnviron" => ns_get_environ,
         "_madvise" => madvise,
         "_memset_s" => memset_s,
+        "__availability_version_check" => availability_version_check,
+        "_SecItemAdd" => sec_item_add, "_SecItemCopyMatching" => sec_item_copy_matching, "_SecItemDelete" => sec_item_delete,
         "_kqueue" => super::kqueue::kqueue,
         "_kevent" => super::kqueue::kevent,
         "_fstatfs" => fstatfs,
@@ -1016,5 +1045,7 @@ mod tests {
         assert_eq!(super::sockopt(6, 0x10), Some((libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)), "Darwin TCP_KEEPALIVE");
         assert_eq!(super::sockopt(0, 3), Some((0, libc::IP_TOS)), "Darwin IP_TOS is 3, Linux 1");
         assert_eq!(super::sockopt(0xffff, 0x1022), None, "SO_NOSIGPIPE");
+        assert!(super::availability_version_check(1, [[1, 11 << 16]].as_ptr()), "@available(macOS 11)");
+        assert!(!super::availability_version_check(1, [[1, 26 << 16]].as_ptr()), "@available(macOS 26)");
     }
 }

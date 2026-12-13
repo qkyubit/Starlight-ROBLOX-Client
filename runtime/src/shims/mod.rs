@@ -303,6 +303,9 @@ fn constant(symbol: &str) -> Option<usize> {
     {
         return Some(&ZEROS as *const _ as usize);
     }
+    if let Some(value) = crate::appkit::gamepad::apple_constant(name) {
+        return Some(crate::objc::foundation::string_constant(value));
+    }
     const SUFFIXES: [&str; 6] = ["Key", "Notification", "Domain", "Type", "Mode", "Name"];
     let looks_constant = name.starts_with('k') && name.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase())
         || SUFFIXES.iter().any(|s| name.ends_with(s))
