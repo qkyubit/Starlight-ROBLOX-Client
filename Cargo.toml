@@ -1,0 +1,13 @@
+[workspace]
+members = ["launcher", "runtime"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[profile.release]
+debug = "line-tables-only"  # file:line in crash reports; no runtime cost
+lto = "fat"
+codegen-units = 1
+panic = "abort"

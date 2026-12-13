@@ -1,0 +1,837 @@
+//! What the login screen touches outside Foundation proper: NSHTTPCookie and its storage
+//! (cookies the native side shares with the engine), NSPredicate (only the one format Roblox
+//! uses), and empty answers for running applications, capture devices and WebKit preferences.
+
+use super::collections::{array, dict, items};
+use super::foundation::{string, string_constant};
+use super::*;
+use std::sync::Mutex;
+
+macro_rules! m {
+    ($($name:literal => $f:expr),* $(,)?) => { &[$(($name, $f as *const () as usize)),*] };
+}
+
+fn new_of(class: &str) -> Id {
+    create_instance(class_named(class).unwrap())
+}
+
+// ---- NSHTTPCookie ---------------------------------------------------------------------------
+
+/// The cookie's properties dictionary (retained), keyed by the NSHTTPCookie* constants.
+struct Cookie(Id);
+impl Drop for Cookie {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
+fn prop(cookie: Id, key: &str) -> Id {
+    state::<Cookie>(cookie).and_then(|c| dict(c.0)).and_then(|d| d.get(super::foundation::nsstring(key))).unwrap_or(0)
+}
+extern "C" fn cookie_with_properties(_cls: Id, _: Sel, props: Id) -> Id {
+    if dict(props).is_none() {
+        return 0;
+    }
+    let c = new_of("NSHTTPCookie");
+    set_state(c, Cookie(retain(props)));
+    autorelease(c)
+}
+extern "C" fn cookie_name(this: Id, _: Sel) -> Id {
+    prop(this, "Name")
+}
+extern "C" fn cookie_value(this: Id, _: Sel) -> Id {
+    prop(this, "Value")
+}
+extern "C" fn cookie_domain(this: Id, _: Sel) -> Id {
+    prop(this, "Domain")
+}
+extern "C" fn cookie_path(this: Id, _: Sel) -> Id {
+    prop(this, "Path")
+}
+extern "C" fn cookie_expires(this: Id, _: Sel) -> Id {
+    prop(this, "Expires")
+}
+extern "C" fn cookie_properties(this: Id, _: Sel) -> Id {
+    state::<Cookie>(this).map_or(0, |c| c.0)
+}
+extern "C" fn cookie_secure(this: Id, _: Sel) -> bool {
+    let v = prop(this, "Secure");
+    v != 0 && !matches!(string(v).to_ascii_lowercase().as_str(), "" | "false" | "0" | "no")
+}
+extern "C" fn cookie_session_only(this: Id, _: Sel) -> bool {
+    prop(this, "Expires") == 0
+}
+
+// ---- NSHTTPCookieStorage --------------------------------------------------------------------
+
+// The jar persists cookies that carry an expiry (as macOS does) in the guest home, so a login
+// survives a restart. Session cookies stay in memory.
+static JAR: Mutex<Vec<Id>> = Mutex::new(Vec::new());
+
+fn same_cookie(a: Id, b: Id) -> bool {
+    ["Name", "Domain", "Path"].iter().all(|k| string(prop(a, k)) == string(prop(b, k)))
+}
+/// RFC 6265 domain match: exact host, or a subdomain of the cookie's domain.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    let (host, domain) = (host.to_ascii_lowercase(), domain.trim_start_matches('.').to_ascii_lowercase());
+    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+}
+fn path_matches(request: &str, cookie: &str) -> bool {
+    let request = if request.is_empty() { "/" } else { request };
+    request == cookie || (request.starts_with(cookie) && (cookie.ends_with('/') || request[cookie.len()..].starts_with('/')))
+}
+fn expires(cookie: Id) -> Option<f64> {
+    let d = prop(cookie, "Expires");
+    (d != 0).then(|| super::collections::date_of(d))
+}
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// One parsed Set-Cookie line.
+#[derive(Debug, PartialEq)]
+struct Parsed {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    expires: Option<f64>,
+    secure: bool,
+}
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+/// "Wed, 21 Oct 2015 07:28:00 GMT" (also with dashes or a two-digit year) as Unix time.
+fn parse_http_date(s: &str) -> Option<f64> {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let (mut day, mut month, mut year, mut time) = (None, None, None, None);
+    for tok in s.split([' ', ',', '-']).filter(|t| !t.is_empty()) {
+        let lower = tok.to_ascii_lowercase();
+        if let Some(m) = MONTHS.iter().position(|m| lower.starts_with(m)) {
+            month = Some(m as i64 + 1);
+        } else if tok.contains(':') {
+            let hms: Vec<i64> = tok.split(':').filter_map(|p| p.parse().ok()).collect();
+            if hms.len() == 3 {
+                time = Some(hms[0] * 3600 + hms[1] * 60 + hms[2]);
+            }
+        } else if let Ok(n) = tok.parse::<i64>() {
+            if day.is_none() && tok.len() <= 2 && month.is_none() {
+                day = Some(n);
+            } else {
+                year = Some(if n < 70 { n + 2000 } else if n < 100 { n + 1900 } else { n });
+            }
+        }
+    }
+    Some((days_from_civil(year?, month?, day?) * 86_400 + time?) as f64)
+}
+
+/// Splits a folded header ("a=1; Expires=Wed, 21 Oct 2015 ..., b=2") at the commas that
+/// start a new cookie, not the ones inside a date.
+fn split_cookies(header: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, _) in header.match_indices(',') {
+        let next = &header[i + 1..];
+        let head = next.split(';').next().unwrap_or("");
+        if head.contains('=') && !next.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+            out.push(&header[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(&header[start..]);
+    out.into_iter().map(str::trim).filter(|c| !c.is_empty()).collect()
+}
+fn parse_set_cookie(header: &str, host: &str, at: f64) -> Vec<Parsed> {
+    split_cookies(header)
+        .into_iter()
+        .filter_map(|line| {
+            let mut parts = line.split(';');
+            let (name, value) = parts.next()?.split_once('=')?;
+            let mut c = Parsed { name: name.trim().into(), value: value.trim().into(), domain: host.into(), path: "/".into(), expires: None, secure: false };
+            let mut max_age = None;
+            for attr in parts {
+                let (k, v) = attr.split_once('=').map_or((attr.trim(), ""), |(k, v)| (k.trim(), v.trim()));
+                match k.to_ascii_lowercase().as_str() {
+                    "domain" if !v.is_empty() => c.domain = format!(".{}", v.trim_start_matches('.')),
+                    "path" if v.starts_with('/') => c.path = v.into(),
+                    "expires" => c.expires = parse_http_date(v),
+                    "max-age" => max_age = v.parse::<f64>().ok().map(|n| at + n),
+                    "secure" => c.secure = true,
+                    _ => {}
+                }
+            }
+            c.expires = max_age.or(c.expires);
+            (!c.name.is_empty()).then_some(c)
+        })
+        .collect()
+}
+fn make_cookie(p: &Parsed) -> Id {
+    let ns = super::foundation::nsstring;
+    let mut entries = vec![
+        (ns("Name"), ns(&p.name)),
+        (ns("Value"), ns(&p.value)),
+        (ns("Domain"), ns(&p.domain)),
+        (ns("Path"), ns(&p.path)),
+    ];
+    if let Some(t) = p.expires {
+        entries.push((ns("Expires"), retain(super::collections::date(t))));
+    }
+    if p.secure {
+        entries.push((ns("Secure"), ns("TRUE")));
+    }
+    let props = super::collections::dictionary_from(&entries, "NSDictionary");
+    entries.iter().for_each(|&(k, v)| {
+        release(k);
+        release(v);
+    });
+    let c = new_of("NSHTTPCookie");
+    set_state(c, Cookie(props));
+    c
+}
+
+fn jar_path() -> String {
+    format!("{}/Library/Cookies/starlight-cookies.tsv", super::system::home())
+}
+fn load_jar() {
+    let Ok(text) = std::fs::read_to_string(jar_path()) else { return };
+    let mut jar = JAR.lock().unwrap();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if let [name, value, domain, path, expires, secure] = f[..] {
+            let p = Parsed { name: name.into(), value: value.into(), domain: domain.into(), path: path.into(), expires: expires.parse().ok(), secure: secure == "1" };
+            if p.expires.is_some_and(|t| t > now()) {
+                jar.push(make_cookie(&p));
+            }
+        }
+    }
+}
+/// Rewrites the file (mode 0600: it holds login tokens) with every unexpired persistent cookie.
+fn save_jar(jar: &[Id]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut text = String::new();
+    for &c in jar {
+        let Some(t) = expires(c).filter(|&t| t > now()) else { continue };
+        let fields = ["Name", "Value", "Domain", "Path"].map(|k| string(prop(c, k)));
+        if fields.iter().any(|f| f.contains(['\t', '\n'])) {
+            continue;
+        }
+        text += &format!("{}\t{}\t{}\t{}\t{t}\t{}\n", fields[0], fields[1], fields[2], fields[3], cookie_secure(c, sel("isSecure")) as u8);
+    }
+    let path = jar_path();
+    let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap());
+    let tmp = format!("{path}.tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()));
+    if written.is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+extern "C" fn storage_shared(_cls: Id, _: Sel) -> Id {
+    static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| {
+        load_jar();
+        let s = new_of("NSHTTPCookieStorage");
+        unsafe { (*header(s)).refs.store(isize::MAX / 2, Relaxed) };
+        s
+    })
+}
+extern "C" fn storage_cookies(_this: Id, _: Sel) -> Id {
+    autorelease(array(JAR.lock().unwrap().clone()))
+}
+extern "C" fn storage_cookies_for_url(_this: Id, _: Sel, url: Id) -> Id {
+    let host = string(msg0(url, sel!("host")));
+    let path = string(msg0(url, sel!("path")));
+    let https = string(msg0(url, sel!("scheme"))).eq_ignore_ascii_case("https");
+    let t = now();
+    let jar = JAR.lock().unwrap();
+    let hits = jar.iter().copied().filter(|&c| {
+        domain_matches(&host, &string(prop(c, "Domain")))
+            && path_matches(&path, &string(prop(c, "Path")))
+            && (https || !cookie_secure(c, sel("isSecure")))
+            && expires(c).is_none_or(|e| e > t)
+    });
+    autorelease(array(hits.collect()))
+}
+/// Stores a cookie, replacing one with the same name, domain and path. An expired cookie
+/// deletes its match (how servers log a session out).
+extern "C" fn storage_set_cookie(_this: Id, _: Sel, cookie: Id) {
+    if cookie == 0 {
+        return;
+    }
+    let mut jar = JAR.lock().unwrap();
+    if let Some(i) = jar.iter().position(|&c| same_cookie(c, cookie)) {
+        release(jar.remove(i));
+    }
+    if expires(cookie).is_none_or(|e| e > now()) {
+        jar.push(retain(cookie));
+    }
+    save_jar(&jar);
+}
+extern "C" fn storage_delete_cookie(_this: Id, _: Sel, cookie: Id) {
+    let mut jar = JAR.lock().unwrap();
+    if let Some(i) = jar.iter().position(|&c| c == cookie || same_cookie(c, cookie)) {
+        release(jar.remove(i));
+    }
+    save_jar(&jar);
+}
+extern "C" fn storage_set_cookies(this: Id, sel: Sel, cookies: Id, _url: Id, _main: Id) {
+    for &c in items(cookies).clone().iter() {
+        storage_set_cookie(this, sel, c);
+    }
+}
+extern "C" fn cookies_from_headers(_cls: Id, _: Sel, headers: Id, url: Id) -> Id {
+    let host = string(msg0(url, sel!("host")));
+    let Some(d) = dict(headers) else { return autorelease(array(Vec::new())) };
+    let ns = super::foundation::nsstring;
+    let header = ["Set-Cookie", "set-cookie", "SET-COOKIE"].iter().find_map(|k| d.get(ns(k))).map(string).unwrap_or_default();
+    let cookies: Vec<Id> = parse_set_cookie(&header, &host, now()).iter().map(make_cookie).collect();
+    let out = array(cookies.clone());
+    cookies.into_iter().for_each(|c| release(c));
+    autorelease(out)
+}
+extern "C" fn header_fields_with_cookies(_cls: Id, _: Sel, cookies: Id) -> Id {
+    let line = items(cookies).iter().map(|&c| format!("{}={}", string(prop(c, "Name")), string(prop(c, "Value")))).collect::<Vec<_>>().join("; ");
+    let ns = super::foundation::nsstring;
+    let (k, v) = (ns("Cookie"), ns(&line));
+    let d = super::collections::dictionary_from(&[(k, v)], "NSDictionary");
+    release(k);
+    release(v);
+    autorelease(d)
+}
+extern "C" fn ignore1(_this: Id, _: Sel, _a: usize) {}
+
+// ---- NSPredicate ----------------------------------------------------------------------------
+
+struct Predicate {
+    format: String,
+    arg: Id,
+}
+impl Drop for Predicate {
+    fn drop(&mut self) {
+        release(self.arg);
+    }
+}
+
+/// Variadic: the first argument after the format arrives in the next integer register.
+extern "C" fn predicate_with_format(_cls: Id, _: Sel, format: Id, arg: Id) -> Id {
+    let format = string(format);
+    let arg = if format.contains("%@") { retain(arg) } else { 0 };
+    let p = new_of("NSPredicate");
+    set_state(p, Predicate { format, arg });
+    autorelease(p)
+}
+fn evaluate(p: Id, obj: Id) -> bool {
+    let Some(p) = state::<Predicate>(p) else { return true };
+    match p.format.as_str() {
+        "SELF CONTAINS %@" => string(obj).contains(&string(p.arg)),
+        other => {
+            eprintln!("starlight-rt: NSPredicate format not supported (matches everything): {other}");
+            true
+        }
+    }
+}
+extern "C" fn predicate_evaluate(this: Id, _: Sel, obj: Id) -> bool {
+    evaluate(this, obj)
+}
+extern "C" fn array_filtered(this: Id, _: Sel, predicate: Id) -> Id {
+    autorelease(array(items(this).iter().copied().filter(|&o| evaluate(predicate, o)).collect()))
+}
+
+// ---- NSURLRequest ---------------------------------------------------------------------------
+
+/// A request: URL (retained), method and header fields. Mutable and immutable share it.
+pub struct Request {
+    pub url: Id,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        release(self.url);
+    }
+}
+pub fn request(obj: Id) -> Option<&'static mut Request> {
+    state::<Request>(obj)
+}
+fn new_request(class: &str, url: Id) -> Id {
+    let r = new_of(class);
+    set_state(r, Request { url: retain(url), method: "GET".into(), headers: Vec::new() });
+    r
+}
+extern "C" fn request_with_url(cls: Id, _: Sel, url: Id) -> Id {
+    autorelease(new_request(&class_name(cls as *mut Class), url))
+}
+extern "C" fn request_with_url_policy(cls: Id, s: Sel, url: Id, _policy: usize, _timeout: f64) -> Id {
+    request_with_url(cls, s, url)
+}
+extern "C" fn request_init_url(this: Id, _: Sel, url: Id) -> Id {
+    set_state(this, Request { url: retain(url), method: "GET".into(), headers: Vec::new() });
+    this
+}
+extern "C" fn request_url(this: Id, _: Sel) -> Id {
+    request(this).map_or(0, |r| r.url)
+}
+extern "C" fn request_method(this: Id, _: Sel) -> Id {
+    autorelease(super::foundation::nsstring(request(this).map_or("GET", |r| r.method.as_str())))
+}
+extern "C" fn request_set_method(this: Id, _: Sel, m: Id) {
+    if let Some(r) = request(this) {
+        r.method = string(m);
+    }
+}
+extern "C" fn request_set_url(this: Id, _: Sel, url: Id) {
+    if let Some(r) = request(this) {
+        release(std::mem::replace(&mut r.url, retain(url)));
+    }
+}
+extern "C" fn request_set_header(this: Id, _: Sel, value: Id, field: Id) {
+    let Some(r) = request(this) else { return };
+    let field = string(field);
+    r.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&field));
+    if value != 0 {
+        r.headers.push((field, string(value)));
+    }
+}
+extern "C" fn request_header(this: Id, _: Sel, field: Id) -> Id {
+    let field = string(field);
+    request(this).and_then(|r| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&field))).map_or(0, |(_, v)| autorelease(super::foundation::nsstring(v)))
+}
+extern "C" fn request_headers(this: Id, _: Sel) -> Id {
+    let ns = super::foundation::nsstring;
+    let pairs: Vec<(Id, Id)> = request(this).map_or(Vec::new(), |r| r.headers.iter().map(|(k, v)| (ns(k), ns(v))).collect());
+    let d = super::collections::dictionary_from(&pairs, "NSDictionary");
+    pairs.iter().for_each(|&(k, v)| {
+        release(k);
+        release(v);
+    });
+    autorelease(d)
+}
+fn copy_request(this: Id, class: &str) -> Id {
+    let Some(r) = request(this) else { return new_of(class) };
+    let c = new_request(class, r.url);
+    let copy = request(c).unwrap();
+    copy.method = r.method.clone();
+    copy.headers = r.headers.clone();
+    c
+}
+extern "C" fn request_copy(this: Id, _: Sel) -> Id {
+    copy_request(this, "NSURLRequest")
+}
+extern "C" fn request_mutable_copy(this: Id, _: Sel) -> Id {
+    copy_request(this, "NSMutableURLRequest")
+}
+
+// ---- NSJSONSerialization --------------------------------------------------------------------
+
+/// A JSON value as Foundation objects (retained): NSDictionary, NSArray, NSString, NSNumber, NSNull.
+pub fn from_json(v: &serde_json::Value, mutable: bool) -> Id {
+    use super::collections::{Num, number};
+    use serde_json::Value as V;
+    match v {
+        V::Null => retain(null_object()),
+        V::Bool(b) => number(Num::Bool(*b)),
+        V::Number(n) => number(n.as_i64().map_or_else(|| Num::Float(n.as_f64().unwrap_or(0.0)), Num::Int)),
+        V::String(s) => super::foundation::nsstring(s),
+        V::Array(a) => {
+            let list: Vec<Id> = a.iter().map(|x| from_json(x, mutable)).collect();
+            let out = super::collections::array_from(list.clone(), if mutable { "NSMutableArray" } else { "NSArray" });
+            list.into_iter().for_each(|x| release(x));
+            out
+        }
+        V::Object(m) => {
+            let pairs: Vec<(Id, Id)> = m.iter().map(|(k, x)| (super::foundation::nsstring(k), from_json(x, mutable))).collect();
+            let out = super::collections::dictionary_from(&pairs, if mutable { "NSMutableDictionary" } else { "NSDictionary" });
+            pairs.into_iter().for_each(|(k, x)| {
+                release(k);
+                release(x);
+            });
+            out
+        }
+    }
+}
+/// Foundation objects as JSON; None for anything JSON cannot hold.
+pub fn to_json(obj: Id) -> Option<serde_json::Value> {
+    use super::collections::{List, Num};
+    use serde_json::Value as V;
+    if obj == 0 {
+        return None;
+    }
+    if obj == null_object() {
+        return Some(V::Null);
+    }
+    if let Some(d) = dict(obj) {
+        let mut m = serde_json::Map::new();
+        for &(k, v) in &d.entries {
+            m.insert(string(k), to_json(v)?);
+        }
+        return Some(V::Object(m));
+    }
+    if state::<List>(obj).is_some() {
+        return items(obj).iter().map(|&x| to_json(x)).collect::<Option<Vec<_>>>().map(V::Array);
+    }
+    if let Some(n) = state::<Num>(obj) {
+        return Some(match *n {
+            Num::Bool(b) => V::Bool(b),
+            Num::Int(i) => V::from(i),
+            Num::Float(f) => serde_json::Number::from_f64(f).map_or(V::Null, V::Number),
+        });
+    }
+    responds(isa(obj), sel("UTF8String")).then(|| V::String(string(obj)))
+}
+extern "C" fn json_object_with_data(_cls: Id, _: Sel, data: Id, options: usize, error: *mut Id) -> Id {
+    let bytes = state::<super::collections::Bytes>(data).map_or(&[][..], |b| b.0.as_slice());
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(v) => autorelease(from_json(&v, options & 1 != 0)),
+        Err(e) => {
+            if !error.is_null() {
+                unsafe { *error = 0 };
+            }
+            eprintln!("starlight-rt: JSONObjectWithData: {e}");
+            0
+        }
+    }
+}
+extern "C" fn json_data_with_object(_cls: Id, _: Sel, obj: Id, options: usize, error: *mut Id) -> Id {
+    let Some(v) = to_json(obj) else {
+        if !error.is_null() {
+            unsafe { *error = 0 };
+        }
+        return 0;
+    };
+    let text = if options & 1 != 0 { serde_json::to_vec_pretty(&v) } else { serde_json::to_vec(&v) };
+    autorelease(super::collections::data(text.unwrap_or_default()))
+}
+extern "C" fn json_is_valid(_cls: Id, _: Sel, obj: Id) -> bool {
+    to_json(obj).is_some()
+}
+
+// ---- NSCharacterSet and percent encoding --------------------------------------------------
+
+/// The ASCII members of a character set (non-ASCII characters are never members).
+struct CharSet([bool; 128]);
+
+fn charset(extra: &str, alnum: bool) -> Id {
+    let mut set = [false; 128];
+    for (i, m) in set.iter_mut().enumerate() {
+        *m = (alnum && (i as u8).is_ascii_alphanumeric()) || extra.as_bytes().contains(&(i as u8));
+    }
+    let c = new_of("NSCharacterSet");
+    set_state(c, CharSet(set));
+    autorelease(c)
+}
+// Apple's URL component sets.
+extern "C" fn cs_query(_cls: Id, _: Sel) -> Id {
+    charset("!$&'()*+,-./:;=?@_~", true)
+}
+extern "C" fn cs_path(_cls: Id, _: Sel) -> Id {
+    charset("!$&'()*+,-./:=@_~", true)
+}
+extern "C" fn cs_host(_cls: Id, _: Sel) -> Id {
+    charset("!$&'()*+,-.:;=@[]_~", true)
+}
+extern "C" fn cs_user(_cls: Id, _: Sel) -> Id {
+    charset("!$&'()*+,-.;=_~", true)
+}
+extern "C" fn cs_alnum(_cls: Id, _: Sel) -> Id {
+    charset("", true)
+}
+extern "C" fn cs_whitespace(_cls: Id, _: Sel) -> Id {
+    charset(" \t", false)
+}
+extern "C" fn cs_whitespace_newline(_cls: Id, _: Sel) -> Id {
+    charset(" \t\n\r", false)
+}
+extern "C" fn cs_member(this: Id, _: Sel, ch: u16) -> bool {
+    state::<CharSet>(this).is_some_and(|c| (ch as usize) < 128 && c.0[ch as usize])
+}
+fn percent_encode(text: &str, allowed: &[bool; 128]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if (b as usize) < 128 && allowed[b as usize] {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+extern "C" fn str_percent_encode(this: Id, _: Sel, set: Id) -> Id {
+    let Some(c) = state::<CharSet>(set) else { return 0 };
+    autorelease(super::foundation::nsstring(&percent_encode(&string(this), &c.0)))
+}
+extern "C" fn str_percent_decode(this: Id, _: Sel) -> Id {
+    let text = string(this);
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b'%', ..) => return 0,
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_or(0, |t| autorelease(super::foundation::nsstring(&t)))
+}
+
+// ---- NSNull, NSWorkspace --------------------------------------------------------------------
+
+pub fn null_object() -> Id {
+    static NULL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NULL.get_or_init(|| {
+        let n = new_of("NSNull");
+        unsafe { (*header(n)).refs.store(isize::MAX / 2, Relaxed) };
+        n
+    })
+}
+extern "C" fn null_null(_cls: Id, _: Sel) -> Id {
+    null_object()
+}
+extern "C" fn workspace_shared(_cls: Id, _: Sel) -> Id {
+    static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| {
+        let w = new_of("NSWorkspace");
+        unsafe { (*header(w)).refs.store(isize::MAX / 2, Relaxed) };
+        w
+    })
+}
+/// Web links open in the user's browser (xdg-open); other schemes are refused.
+extern "C" fn workspace_open_url(_this: Id, _: Sel, url: Id) -> bool {
+    let text = string(msg0(url, sel!("absoluteString")));
+    let lower = text.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        eprintln!("starlight-rt: not opening {text}");
+        return false;
+    }
+    std::process::Command::new("xdg-open").arg(&text).spawn().is_ok()
+}
+
+// ---- NSOperationQueue ------------------------------------------------------------------------
+
+/// Operation queues as dispatch queues: the main queue runs blocks on the main run loop,
+/// any other queue on the dispatch worker pool.
+struct OpQueue {
+    main: bool,
+}
+extern "C" fn opq_main(_cls: Id, _: Sel) -> Id {
+    static MAIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAIN.get_or_init(|| {
+        let q = new_of("NSOperationQueue");
+        set_state(q, OpQueue { main: true });
+        unsafe { (*header(q)).refs.store(isize::MAX / 2, Relaxed) };
+        q
+    })
+}
+extern "C" fn opq_current(cls: Id, s: Sel) -> Id {
+    if super::system::is_main_thread() { opq_main(cls, s) } else { 0 }
+}
+extern "C" fn opq_add_block(this: Id, _: Sel, block: Id) {
+    let main = state::<OpQueue>(this).is_some_and(|q| q.main);
+    crate::shims::dispatch::async_block(main, block);
+}
+extern "C" fn opq_zero(_this: Id, _: Sel) -> usize {
+    0
+}
+
+// ---- SystemConfiguration: the network is always reachable, with no proxies ----------------
+
+extern "C" fn sc_reachability_create(_alloc: usize, _target: usize) -> Id {
+    new_of("NSObject")
+}
+/// kSCNetworkReachabilityFlagsReachable.
+extern "C" fn sc_reachability_flags(_target: Id, flags: *mut u32) -> u8 {
+    if !flags.is_null() {
+        unsafe { *flags = 2 };
+    }
+    1
+}
+extern "C" fn sc_reachability_true(_target: Id, _a: usize, _b: usize) -> u8 {
+    1
+}
+extern "C" fn sc_key_global(_alloc: usize, domain: Id, entity: Id) -> Id {
+    super::foundation::nsstring(&format!("{}/Network/Global/{}", string(domain), string(entity)))
+}
+extern "C" fn sc_copy_proxies(_store: usize) -> Id {
+    super::collections::dictionary_from(&[], "NSDictionary")
+}
+
+// ---- empty answers --------------------------------------------------------------------------
+
+extern "C" fn empty_array1(_cls: Id, _: Sel, _a: Id) -> Id {
+    autorelease(array(Vec::new()))
+}
+extern "C" fn nil0(_cls: Id, _: Sel) -> Id {
+    0
+}
+extern "C" fn nil1(_cls: Id, _: Sel, _a: Id) -> Id {
+    0
+}
+/// AVAuthorizationStatusDenied: no camera or microphone behind AVFoundation.
+extern "C" fn denied1(_cls: Id, _: Sel, _a: Id) -> isize {
+    2
+}
+
+pub fn install() {
+    let object = class_named("NSObject");
+    define_class(
+        "NSHTTPCookie",
+        object,
+        8,
+        m! { "name" => cookie_name, "value" => cookie_value, "domain" => cookie_domain, "path" => cookie_path,
+             "expiresDate" => cookie_expires, "properties" => cookie_properties, "isSecure" => cookie_secure,
+             "isSessionOnly" => cookie_session_only },
+        m! { "cookieWithProperties:" => cookie_with_properties, "cookiesWithResponseHeaderFields:forURL:" => cookies_from_headers,
+             "requestHeaderFieldsWithCookies:" => header_fields_with_cookies },
+    );
+    define_class(
+        "NSHTTPCookieStorage",
+        object,
+        8,
+        m! { "cookies" => storage_cookies, "cookiesForURL:" => storage_cookies_for_url, "setCookie:" => storage_set_cookie,
+             "deleteCookie:" => storage_delete_cookie, "setCookies:forURL:mainDocumentURL:" => storage_set_cookies,
+             "setCookieAcceptPolicy:" => ignore1 },
+        m! { "sharedHTTPCookieStorage" => storage_shared },
+    );
+    define_class("NSPredicate", object, 8, m! { "evaluateWithObject:" => predicate_evaluate }, m! { "predicateWithFormat:" => predicate_with_format });
+    add_methods(class_named("NSArray").unwrap(), [(sel("filteredArrayUsingPredicate:"), array_filtered as *const () as usize)]);
+    define_class("NSRunningApplication", object, 8, &[], m! { "runningApplicationsWithBundleIdentifier:" => empty_array1 });
+    define_class(
+        "AVCaptureDevice",
+        object,
+        8,
+        &[],
+        m! { "devicesWithMediaType:" => empty_array1, "defaultDeviceWithMediaType:" => nil1,
+             "authorizationStatusForMediaType:" => denied1 },
+    );
+    define_class("WebPreferences", object, 8, &[], m! { "standardPreferences" => nil0 });
+    define_class(
+        "NSOperationQueue",
+        object,
+        8,
+        m! { "addOperationWithBlock:" => opq_add_block, "operationCount" => opq_zero, "setMaxConcurrentOperationCount:" => ignore1,
+             "setName:" => ignore1, "setQualityOfService:" => ignore1, "cancelAllOperations" => opq_zero },
+        m! { "mainQueue" => opq_main, "currentQueue" => opq_current },
+    );
+    let request_methods = m! {
+        "initWithURL:" => request_init_url, "URL" => request_url, "HTTPMethod" => request_method,
+        "valueForHTTPHeaderField:" => request_header, "allHTTPHeaderFields" => request_headers,
+        "copy" => request_copy, "mutableCopy" => request_mutable_copy,
+    };
+    let request_class_methods = m! { "requestWithURL:" => request_with_url, "requestWithURL:cachePolicy:timeoutInterval:" => request_with_url_policy };
+    let req = define_class("NSURLRequest", object, 8, request_methods, request_class_methods);
+    define_class(
+        "NSMutableURLRequest",
+        Some(req),
+        8,
+        m! { "setHTTPMethod:" => request_set_method, "setValue:forHTTPHeaderField:" => request_set_header, "setURL:" => request_set_url,
+             "setHTTPBodyStream:" => ignore1, "setHTTPBody:" => ignore1, "setTimeoutInterval:" => ignore1, "setCachePolicy:" => ignore1 },
+        &[],
+    );
+    define_class(
+        "NSJSONSerialization",
+        object,
+        8,
+        &[],
+        m! { "JSONObjectWithData:options:error:" => json_object_with_data, "dataWithJSONObject:options:error:" => json_data_with_object,
+             "isValidJSONObject:" => json_is_valid },
+    );
+    define_class("NSNull", object, 8, &[], m! { "null" => null_null });
+    define_class(
+        "NSCharacterSet",
+        object,
+        8,
+        m! { "characterIsMember:" => cs_member },
+        m! { "URLQueryAllowedCharacterSet" => cs_query, "URLFragmentAllowedCharacterSet" => cs_query,
+             "URLPathAllowedCharacterSet" => cs_path, "URLHostAllowedCharacterSet" => cs_host,
+             "URLUserAllowedCharacterSet" => cs_user, "URLPasswordAllowedCharacterSet" => cs_user,
+             "alphanumericCharacterSet" => cs_alnum, "whitespaceCharacterSet" => cs_whitespace,
+             "whitespaceAndNewlineCharacterSet" => cs_whitespace_newline },
+    );
+    add_methods(class_named("NSString").unwrap(), [
+        (sel("stringByAddingPercentEncodingWithAllowedCharacters:"), str_percent_encode as *const () as usize),
+        (sel("stringByRemovingPercentEncoding"), str_percent_decode as *const () as usize),
+    ]);
+    define_class("NSWorkspace", object, 8, m! { "openURL:" => workspace_open_url }, m! { "sharedWorkspace" => workspace_shared });
+}
+
+macro_rules! table {
+    ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
+}
+
+pub fn symbols() -> Vec<(&'static str, usize)> {
+    let mut t = table! {
+        "_SCNetworkReachabilityCreateWithAddress" => sc_reachability_create,
+        "_SCNetworkReachabilityCreateWithName" => sc_reachability_create,
+        "_SCNetworkReachabilityGetFlags" => sc_reachability_flags,
+        "_SCNetworkReachabilitySetCallback" => sc_reachability_true,
+        "_SCNetworkReachabilityScheduleWithRunLoop" => sc_reachability_true,
+        "_SCNetworkReachabilityUnscheduleFromRunLoop" => sc_reachability_true,
+        "_SCNetworkReachabilitySetDispatchQueue" => sc_reachability_true,
+        "_SCDynamicStoreCopyProxies" => sc_copy_proxies,
+        "_SCDynamicStoreKeyCreateNetworkGlobalEntity" => sc_key_global,
+    };
+    t.extend(cookie_keys());
+    t
+}
+
+fn cookie_keys() -> Vec<(&'static str, usize)> {
+    ["Name", "Value", "Domain", "Path", "Expires", "Secure", "Version"]
+        .iter()
+        .map(|&k| (&*Box::leak(format!("_NSHTTPCookie{k}").into_boxed_str()), string_constant(k)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_domains() {
+        assert!(domain_matches("www.roblox.com", ".roblox.com"));
+        assert!(domain_matches("roblox.com", "roblox.com"));
+        assert!(!domain_matches("evilroblox.com", ".roblox.com"));
+        assert!(!domain_matches("roblox.com", ""));
+        assert!(path_matches("/v1/x", "/v1") && path_matches("/", "/") && !path_matches("/v10", "/v1"));
+    }
+
+    #[test]
+    fn percent_encoding() {
+        let mut query = [false; 128];
+        for (i, m) in query.iter_mut().enumerate() {
+            *m = (i as u8).is_ascii_alphanumeric() || b"!$&'()*+,-./:;=?@_~".contains(&(i as u8));
+        }
+        assert_eq!(percent_encode("https://x.com/a b?q=\"é\"", &query), "https://x.com/a%20b?q=%22%C3%A9%22");
+    }
+
+    #[test]
+    fn json_round_trip() {
+        super::super::foundation::init();
+        let v: serde_json::Value = serde_json::from_str(r#"{"a":[1,2.5,true,null,"x"],"b":{"c":"d"}}"#).unwrap();
+        assert_eq!(to_json(from_json(&v, false)), Some(v));
+    }
+
+    #[test]
+    fn set_cookie_parsing() {
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480.0));
+        assert_eq!(parse_http_date("Thu, 01-Jan-70 00:00:01 GMT"), Some(1.0));
+        let h = "A=1; domain=roblox.com; path=/; expires=Wed, 21 Oct 2015 07:28:00 GMT; secure; HttpOnly, B=x=y; Max-Age=10";
+        let c = parse_set_cookie(h, "auth.roblox.com", 100.0);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0], Parsed { name: "A".into(), value: "1".into(), domain: ".roblox.com".into(), path: "/".into(), expires: Some(1_445_412_480.0), secure: true });
+        assert_eq!((c[1].value.as_str(), c[1].domain.as_str(), c[1].expires), ("x=y", "auth.roblox.com", Some(110.0)));
+    }
+}

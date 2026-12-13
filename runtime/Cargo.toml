@@ -1,0 +1,9 @@
+[package]
+name = "starlight-rt"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

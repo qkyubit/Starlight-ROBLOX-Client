@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html><head><title>Starlight web view test</title></head>
+<body style="font: 20px sans-serif; padding: 2em">
+<p>Starlight WKWebView test. User agent:</p><pre id="ua"></pre>
+<script>
+document.getElementById('ua').textContent = navigator.userAgent;
+// Like Roblox's hybrid pages: post a JSON object to a named native handler.
+setTimeout(() => window.webkit.messageHandlers.test.postMessage({ hello: 'world', n: 1, ua: navigator.userAgent }), 1500);
+</script>
+</body></html>

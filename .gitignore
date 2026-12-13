@@ -1,0 +1,9 @@
+target/
+/dev/*
+!/dev/run.sh
+!/dev/webview-test.html
+
+# Handoff notes and all Markdown stay local (CLAUDE.md, docs/ROADMAP.md, docs/DESIGN.md, ...)
+*.md
+/docs/
+/.claude/
