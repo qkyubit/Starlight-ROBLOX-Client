@@ -504,23 +504,6 @@ extern "C" fn memset_s(s: *mut u8, smax: usize, c: c_int, n: usize) -> c_int {
     unsafe { std::ptr::write_bytes(s, c as u8, n.min(smax)) };
     if n > smax { 84 } else { 0 } // Darwin EOVERFLOW when n exceeds the buffer
 }
-/// kqueue/kevent without events: a real descriptor (so close works), registrations accepted,
-/// and waits that just sleep for their timeout (forever without one).
-// ponytail: no event delivery; map onto epoll/inotify if Roblox comes to depend on it.
-extern "C" fn kqueue() -> c_int {
-    check(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) })
-}
-extern "C" fn kevent(_kq: c_int, _changes: *const c_void, _nchanges: c_int, _events: *mut c_void, nevents: c_int, timeout: *const libc::timespec) -> c_int {
-    if nevents > 0 {
-        if timeout.is_null() {
-            loop {
-                unsafe { libc::pause() };
-            }
-        }
-        unsafe { libc::nanosleep(timeout, std::ptr::null_mut()) };
-    }
-    0
-}
 /// No stack walking through guest frames: report an empty backtrace.
 extern "C" fn backtrace(_buf: *mut usize, _size: c_int) -> c_int {
     0
@@ -740,34 +723,84 @@ extern "C" fn spawn_set(_obj: *mut usize, _v: c_int) -> c_int {
     0
 }
 
-/// Darwin socket levels/options: SOL_SOCKET 0xffff; SO_REUSEADDR 4, KEEPALIVE 8, BROADCAST 0x20,
-/// LINGER 0x80, REUSEPORT 0x200, SNDBUF 0x1001, RCVBUF 0x1002, SNDTIMEO 0x1005, RCVTIMEO 0x1006,
-/// ERROR 0x1007, TYPE 0x1008, NOSIGPIPE 0x1022 (no Linux equivalent: dropped).
+/// Darwin socket option -> Linux (level, name). None: no Linux counterpart, so set is a no-op
+/// and get reads 0. Only SOL_SOCKET, IPPROTO_TCP and IPPROTO_IP/IPV6 option numbers differ.
 pub fn sockopt(level: c_int, name: c_int) -> Option<(c_int, c_int)> {
-    if level != 0xffff {
-        return Some((level, name)); // IPPROTO_TCP/IP/IPV6 option numbers mostly match
-    }
-    let n = match name {
-        4 => libc::SO_REUSEADDR,
-        8 => libc::SO_KEEPALIVE,
-        0x20 => libc::SO_BROADCAST,
-        0x80 => libc::SO_LINGER,
-        0x200 => libc::SO_REUSEPORT,
-        0x1001 => libc::SO_SNDBUF,
-        0x1002 => libc::SO_RCVBUF,
-        0x1005 => libc::SO_SNDTIMEO,
-        0x1006 => libc::SO_RCVTIMEO,
-        0x1007 => libc::SO_ERROR,
-        0x1008 => libc::SO_TYPE,
+    let n = match (level, name) {
+        (0xffff, 4) => libc::SO_REUSEADDR,
+        (0xffff, 8) => libc::SO_KEEPALIVE,
+        (0xffff, 0x20) => libc::SO_BROADCAST,
+        (0xffff, 0x80) => libc::SO_LINGER,
+        (0xffff, 0x200) => libc::SO_REUSEPORT,
+        (0xffff, 0x400) => libc::SO_TIMESTAMP, // recvmsg translates the SCM_TIMESTAMP it brings
+        (0xffff, 0x1001) => libc::SO_SNDBUF,
+        (0xffff, 0x1002) => libc::SO_RCVBUF,
+        (0xffff, 0x1005) => libc::SO_SNDTIMEO,
+        (0xffff, 0x1006) => libc::SO_RCVTIMEO,
+        (0xffff, 0x1007) => libc::SO_ERROR,
+        (0xffff, 0x1008) => libc::SO_TYPE,
+        // SO_NOSIGPIPE (0x1022) has no Linux option: sends pass MSG_NOSIGNAL instead.
+        (0xffff, _) => return None,
+        (6, 1) => libc::TCP_NODELAY,
+        (6, 2) => libc::TCP_MAXSEG,
+        (6, 0x10) => libc::TCP_KEEPIDLE, // Darwin TCP_KEEPALIVE: idle seconds before probes
+        (6, 0x101) => libc::TCP_KEEPINTVL,
+        (6, 0x102) => libc::TCP_KEEPCNT,
+        (6, 0x105) => libc::TCP_FASTOPEN,
+        (6, 0x201) => libc::TCP_NOTSENT_LOWAT,
+        (0, 1) => libc::IP_OPTIONS,
+        (0, 2) => libc::IP_HDRINCL,
+        (0, 3) => libc::IP_TOS,
+        (0, 4) => libc::IP_TTL,
+        (0, 5) => libc::IP_RECVOPTS,
+        (0, 6) => libc::IP_RETOPTS,
+        (0, 9) => libc::IP_MULTICAST_IF,
+        (0, 10) => libc::IP_MULTICAST_TTL,
+        (0, 11) => libc::IP_MULTICAST_LOOP,
+        (0, 12) => libc::IP_ADD_MEMBERSHIP,
+        (0, 13) => libc::IP_DROP_MEMBERSHIP,
+        (0, 24) => libc::IP_RECVTTL,
+        (0, 26) => libc::IP_PKTINFO,
+        (0, 27) => libc::IP_RECVTOS,
+        (0, 28) => libc::IP_MTU_DISCOVER, // IP_DONTFRAG; the value is translated in setsockopt
+        (41, 4) => libc::IPV6_UNICAST_HOPS,
+        (41, 9) => libc::IPV6_MULTICAST_IF,
+        (41, 10) => libc::IPV6_MULTICAST_HOPS,
+        (41, 11) => libc::IPV6_MULTICAST_LOOP,
+        (41, 12) => libc::IPV6_ADD_MEMBERSHIP,
+        (41, 13) => libc::IPV6_DROP_MEMBERSHIP,
+        (41, 27) => libc::IPV6_V6ONLY,
+        (41, 35) => libc::IPV6_RECVTCLASS,
+        (41, 36) => libc::IPV6_TCLASS,
+        (41, 37) => libc::IPV6_RECVHOPLIMIT,
+        (41, 46) => libc::IPV6_PKTINFO,
+        (41, 47) => libc::IPV6_HOPLIMIT,
+        (41, 61) => libc::IPV6_RECVPKTINFO,
+        (41, 62) => libc::IPV6_DONTFRAG,
         _ => return None,
     };
-    Some((libc::SOL_SOCKET, n))
+    Some((if level == 0xffff { libc::SOL_SOCKET } else { level }, n))
 }
 extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int {
-    match sockopt(level, name) {
+    let r = match sockopt(level, name) {
+        // IP_DONTFRAG on/off is Linux's path-MTU-discovery mode DO/DONT.
+        Some((l, n)) if n == libc::IP_MTU_DISCOVER && l == 0 && len >= 4 => {
+            let v: c_int = if unsafe { *(value as *const c_int) } != 0 { libc::IP_PMTUDISC_DO } else { libc::IP_PMTUDISC_DONT };
+            check(unsafe { libc::setsockopt(fd, l, n, (&raw const v).cast(), 4) })
+        }
         Some((l, n)) => check(unsafe { libc::setsockopt(fd, l, n, value, len) }),
         None => 0,
+    };
+    if debug_net() {
+        let v = if len >= 4 && !value.is_null() { unsafe { *(value as *const c_int) } } else { -1 };
+        eprintln!("starlight-rt: setsockopt fd {fd} level {level:#x} name {name:#x} len {len} value {v} -> {r} (host {:?})", sockopt(level, name));
     }
+    r
+}
+/// STARLIGHT_DEBUG_NET=1: log socket options as the client sets and reads them.
+pub fn debug_net() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STARLIGHT_DEBUG_NET").is_some())
 }
 /// Darwin AF_INET6 is 30.
 pub fn family(f: c_int) -> c_int {
@@ -933,8 +966,8 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "__NSGetEnviron" => ns_get_environ,
         "_madvise" => madvise,
         "_memset_s" => memset_s,
-        "_kqueue" => kqueue,
-        "_kevent" => kevent,
+        "_kqueue" => super::kqueue::kqueue,
+        "_kevent" => super::kqueue::kevent,
         "_fstatfs" => fstatfs,
         "_backtrace" => backtrace,
         "_pthread_set_qos_class_self_np" => zero_ok,
@@ -980,5 +1013,8 @@ mod tests {
         assert_eq!(super::open_flags(0x0602 | 0x1000000), libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC);
         assert_eq!(std::mem::size_of::<super::Stat>(), 144, "Darwin struct stat (64-bit inodes)");
         assert_eq!(std::mem::offset_of!(super::Stat, size), 96);
+        assert_eq!(super::sockopt(6, 0x10), Some((libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)), "Darwin TCP_KEEPALIVE");
+        assert_eq!(super::sockopt(0, 3), Some((0, libc::IP_TOS)), "Darwin IP_TOS is 3, Linux 1");
+        assert_eq!(super::sockopt(0xffff, 0x1022), None, "SO_NOSIGPIPE");
     }
 }

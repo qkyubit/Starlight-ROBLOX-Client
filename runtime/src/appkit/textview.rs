@@ -163,6 +163,14 @@ extern "C" fn tv_string(this: Id, _: Sel) -> Id {
 extern "C" fn tv_set_string(this: Id, _: Sel, value: Id) {
     t(this).chars = string(value).chars().collect();
 }
+/// -replaceCharactersInRange:withString: (NSText): a programmatic edit, so no delegate calls.
+/// InputMethodHandler empties the buffer with it after committing text to the engine.
+extern "C" fn tv_replace_chars(this: Id, _: Sel, range: NsRange, value: Id) {
+    let chars = &mut t(this).chars;
+    let start = range.location.min(chars.len());
+    let end = start.saturating_add(range.length).min(chars.len());
+    chars.splice(start..end, string(value).chars());
+}
 extern "C" fn tv_delegate(this: Id, _: Sel) -> Id {
     t(this).delegate
 }
@@ -211,6 +219,7 @@ pub fn install() {
             "dealloc" => tv_dealloc, "keyDown:" => tv_key_down, "interpretKeyEvents:" => tv_interpret, "insertText:" => tv_insert,
             "insertText:replacementRange:" => tv_insert_range, "doCommandBySelector:" => tv_do_command,
             "deleteBackward:" => tv_delete_backward, "string" => tv_string, "setString:" => tv_set_string,
+            "replaceCharactersInRange:withString:" => tv_replace_chars,
             "delegate" => tv_delegate, "setDelegate:" => tv_set_delegate, "selectedRange" => tv_selected_range,
             "markedRange" => tv_marked_range, "hasMarkedText" => tv_no, "unmarkText" => tv_ignore,
             "validAttributesForMarkedText" => tv_no_attributes, "acceptsFirstResponder" => tv_yes,

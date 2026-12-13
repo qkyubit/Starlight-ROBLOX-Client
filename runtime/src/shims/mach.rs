@@ -40,22 +40,48 @@ extern "C" fn nothing() {}
 fn proc_kb(field: &str) -> u64 {
     std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find(|l| l.starts_with(field)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok())).unwrap_or(0)
 }
+/// This process's memory from /proc/self/status, in bytes: (virtual, resident, resident peak,
+/// footprint). macOS's phys_footprint is roughly anonymous resident memory plus swapped pages.
+fn self_memory() -> (u64, u64, u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |field: &str| status.lines().find(|l| l.starts_with(field)).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) * 1024;
+    (kb("VmSize:"), kb("VmRSS:"), kb("VmHWM:"), kb("RssAnon:") + kb("VmSwap:"))
+}
 /// MACH_TASK_BASIC_INFO (20): virtual, resident, resident max (bytes), user and system time
 /// ({sec, usec} pairs), policy, suspend count; 12 natural_t words.
+/// TASK_VM_INFO (22): task_vm_info (rev 2 and earlier fields): sizes, then phys_footprint at
+/// byte 144, which is what macOS apps (and Roblox's "Mem" stat) read as memory use.
 extern "C" fn task_info(_task: u32, flavor: i32, info: *mut u8, count: *mut u32) -> c_int {
+    let (virt, res, peak, footprint) = self_memory();
+    if flavor == 22 {
+        let words = unsafe { *count } as usize;
+        let mut v = [0u8; 168]; // through rev 2 (min/max address)
+        let mut put = |off: usize, x: u64| v[off..off + 8].copy_from_slice(&x.to_le_bytes());
+        put(0, virt);
+        put(16, res);
+        put(24, peak);
+        put(48, footprint); // internal
+        put(56, footprint); // internal peak (no better figure)
+        put(144, footprint);
+        v[12..16].copy_from_slice(&4096u32.to_le_bytes()); // page_size
+        let n = (words * 4).min(v.len());
+        unsafe {
+            std::ptr::write_bytes(info, 0, words * 4);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), info, n);
+            *count = (n / 4) as u32;
+        }
+        return KERN_SUCCESS;
+    }
     if flavor != 20 || unsafe { *count } < 12 {
         return KERN_INVALID_ARGUMENT;
     }
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-    let pages: Vec<u64> = statm.split_whitespace().filter_map(|v| v.parse().ok()).collect();
-    let (virt, res) = (pages.first().copied().unwrap_or(0) * 4096, pages.get(1).copied().unwrap_or(0) * 4096);
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe {
         libc::getrusage(libc::RUSAGE_SELF, &mut ru);
         let p = info as *mut u64;
         *p = virt;
         *p.add(1) = res;
-        *p.add(2) = ru.ru_maxrss as u64 * 1024;
+        *p.add(2) = peak;
         let t = info.add(24) as *mut i32;
         *t = ru.ru_utime.tv_sec as i32;
         *t.add(1) = ru.ru_utime.tv_usec as i32;
@@ -66,6 +92,41 @@ extern "C" fn task_info(_task: u32, flavor: i32, info: *mut u8, count: *mut u32)
         *count = 12;
     }
     KERN_SUCCESS
+}
+/// getrusage: Darwin reports ru_maxrss in bytes, Linux in kilobytes (same struct layout).
+extern "C" fn getrusage(who: c_int, ru: *mut libc::rusage) -> c_int {
+    let r = unsafe { libc::getrusage(who, ru) };
+    if r == 0 {
+        unsafe { (*ru).ru_maxrss *= 1024 };
+    }
+    r
+}
+/// proc_pidinfo: PROC_PIDLISTFDS (1) only, for this process: one 8-byte proc_fdinfo
+/// {fd, type} per open descriptor (types: vnode 1, socket 2, kqueue 5, pipe 6). Roblox counts them.
+extern "C" fn proc_pidinfo(pid: c_int, flavor: c_int, _arg: u64, buf: *mut [i32; 2], size: c_int) -> c_int {
+    if flavor != 1 || pid != unsafe { libc::getpid() } {
+        unsafe { *libc::__errno_location() = libc::ESRCH };
+        return 0;
+    }
+    let fds: Vec<[i32; 2]> = std::fs::read_dir("/proc/self/fd")
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let fd = e.file_name().to_str()?.parse().ok()?;
+                    let target = std::fs::read_link(e.path()).ok()?;
+                    let t = target.to_string_lossy();
+                    let kind = if t.starts_with("socket:") { 2 } else if t.starts_with("pipe:") { 6 } else if t.contains("eventpoll") { 5 } else { 1 };
+                    Some([fd, kind])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if buf.is_null() {
+        return (fds.len() * 8) as c_int; // size query
+    }
+    let n = fds.len().min(size.max(0) as usize / 8);
+    unsafe { std::ptr::copy_nonoverlapping(fds.as_ptr(), buf, n) };
+    (n * 8) as c_int
 }
 /// HOST_VM_INFO (2): page counts (free, active, inactive, wire, ...); HOST_CPU_LOAD_INFO (3):
 /// user/system/idle/nice ticks.
@@ -515,7 +576,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_mach_port_request_notification" => port_request_notification,
         "_bootstrap_look_up" => bootstrap_look_up,
         "_mach_msg" => mach_msg,
-        "_task_info" => task_info,
+        "_task_info" => task_info, "_getrusage" => getrusage, "_proc_pidinfo" => proc_pidinfo,
         "_host_statistics" => host_statistics,
         "_mach_msg_destroy" => nothing,
         "_mig_get_reply_port" => mig_get_reply_port,
@@ -570,6 +631,19 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_figures() {
+        let mut info = [0u64; 23];
+        let mut count = 46u32;
+        assert_eq!(task_info(0, 22, info.as_mut_ptr().cast(), &mut count), KERN_SUCCESS);
+        assert_eq!(count, 42);
+        assert!(info[18] > 0 && info[2] > info[18] / 2, "phys_footprint at byte 144, resident at 16");
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        getrusage(libc::RUSAGE_SELF, &mut ru);
+        assert!(ru.ru_maxrss > 1 << 20, "bytes, not kilobytes");
+        assert!(proc_pidinfo(unsafe { libc::getpid() }, 1, 0, std::ptr::null_mut(), 0) >= 24, "stdin/out/err at least");
+    }
 
     #[test]
     fn semaphore_and_once() {

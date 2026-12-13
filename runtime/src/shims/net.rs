@@ -306,21 +306,62 @@ extern "C" fn sendmsg(fd: c_int, m: *const MacMsgHdr, flags: c_int) -> isize {
     h.msg_iovlen = m.iovlen.max(0) as _;
     check_size(unsafe { libc::sendmsg(fd, &h, msg_flags(flags)) })
 }
+/// Linux control messages (SCM_TIMESTAMP, IP_TOS, IP_PKTINFO, ...) rewritten as Darwin ones:
+/// a 12-byte cmsghdr with 4-byte alignment and Darwin type numbers. Returns the bytes written;
+/// sets `truncated` when the guest's buffer was too small or a message has no Darwin form.
+fn darwin_cmsgs(h: &libc::msghdr, out: *mut u8, cap: usize, truncated: &mut bool) -> usize {
+    let mut written = 0;
+    let mut c = unsafe { libc::CMSG_FIRSTHDR(h) };
+    while !c.is_null() {
+        let (level, kind, len) = unsafe { ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) };
+        let data = unsafe { libc::CMSG_DATA(c) };
+        let n = len - (data as usize - c as usize);
+        // (Darwin level, Darwin type, bytes to copy): Darwin's IP_RECVTOS/IP_RECVTTL carry one byte.
+        let mapped = match (level, kind) {
+            (libc::SOL_SOCKET, libc::SCM_TIMESTAMP) => Some((0xffff, 2, n)),
+            (libc::IPPROTO_IP, libc::IP_TOS) => Some((0, 27, 1)),
+            (libc::IPPROTO_IP, libc::IP_TTL) => Some((0, 24, 1)),
+            (libc::IPPROTO_IP, libc::IP_PKTINFO) => Some((0, 26, n)),
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => Some((41, 46, n)),
+            (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => Some((41, 47, n)),
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => Some((41, 36, n)),
+            _ => None,
+        };
+        match mapped {
+            Some((dl, dt, dn)) if written + 12 + dn.div_ceil(4) * 4 <= cap => unsafe {
+                let hdr = out.add(written);
+                (hdr as *mut [u32; 3]).write_unaligned([(12 + dn) as u32, dl as u32, dt as u32]);
+                // TTL arrives as a Linux int; little-endian, so its first byte is the value.
+                std::ptr::copy_nonoverlapping(data, hdr.add(12), dn.min(n));
+                written += 12 + dn.div_ceil(4) * 4;
+            },
+            _ => *truncated = true,
+        }
+        c = unsafe { libc::CMSG_NXTHDR(h, c) };
+    }
+    written
+}
 extern "C" fn recvmsg(fd: c_int, m: *mut MacMsgHdr, flags: c_int) -> isize {
     let m = unsafe { &mut *m };
     let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut control = [0u64; 64];
     let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
     h.msg_name = (&raw mut addr).cast();
     h.msg_namelen = size_of::<libc::sockaddr_storage>() as u32;
     h.msg_iov = m.iov;
     h.msg_iovlen = m.iovlen.max(0) as _;
+    if !m.control.is_null() && m.controllen > 0 {
+        h.msg_control = control.as_mut_ptr().cast();
+        h.msg_controllen = size_of_val(&control);
+    }
     let r = check_size(unsafe { libc::recvmsg(fd, &mut h, msg_flags(flags) & !libc::MSG_NOSIGNAL) });
     if r >= 0 {
         if !m.name.is_null() {
             to_mac_addr(&addr, h.msg_namelen, m.name, &mut m.namelen);
         }
-        m.controllen = 0;
-        m.flags = (if h.msg_flags & libc::MSG_TRUNC != 0 { 0x10 } else { 0 }) | (if h.msg_flags & libc::MSG_CTRUNC != 0 { 0x20 } else { 0 });
+        let mut ctrunc = h.msg_flags & libc::MSG_CTRUNC != 0;
+        m.controllen = if h.msg_controllen > 0 { darwin_cmsgs(&h, m.control.cast(), m.controllen as usize, &mut ctrunc) as u32 } else { 0 };
+        m.flags = (if h.msg_flags & libc::MSG_TRUNC != 0 { 0x10 } else { 0 }) | (if ctrunc { 0x20 } else { 0 });
     }
     r
 }
@@ -343,6 +384,9 @@ extern "C" fn getpeername(fd: c_int, addr: *mut u8, len: *mut u32) -> c_int {
     r
 }
 extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int {
+    if super::posix::debug_net() {
+        eprintln!("starlight-rt: getsockopt fd {fd} level {level:#x} name {name:#x} (host {:?})", sockopt(level, name));
+    }
     let Some((l, n)) = sockopt(level, name) else {
         unsafe { *(value as *mut c_int) = 0 };
         return 0;
@@ -461,6 +505,25 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_cmsg_becomes_darwin() {
+        let mut p = [0; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, p.as_mut_ptr()) }, 0);
+        let on: c_int = 1;
+        assert_eq!(crate::shims::posix::sockopt(0xffff, 0x400), Some((libc::SOL_SOCKET, libc::SO_TIMESTAMP)));
+        unsafe { libc::setsockopt(p[0], libc::SOL_SOCKET, libc::SO_TIMESTAMP, (&raw const on).cast(), 4) };
+        unsafe { libc::send(p[1], b"hi".as_ptr().cast(), 2, 0) };
+        let mut buf = [0u8; 8];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: 8 };
+        let mut ctl = [0u32; 16];
+        let mut m = MacMsgHdr { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, control: ctl.as_mut_ptr().cast(), controllen: 64, flags: 0 };
+        assert_eq!(recvmsg(p[0], &mut m, 0), 2);
+        assert_eq!(m.controllen, 28, "12-byte header + 16-byte timeval");
+        assert_eq!(&ctl[..3], &[28, 0xffff, 2], "Darwin SOL_SOCKET / SCM_TIMESTAMP");
+        assert!(ctl[3] > 0, "tv_sec filled");
+        unsafe { libc::close(p[0]); libc::close(p[1]) };
+    }
 
     #[test]
     fn sockaddr_round_trip() {

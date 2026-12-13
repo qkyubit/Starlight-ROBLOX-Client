@@ -149,7 +149,7 @@ static CACHE_LOCK: Mutex<()> = Mutex::new(());
 fn register(cls: *mut Class, name: &str, meta: bool, size: usize, methods: HashMap<Sel, usize>, protocols: Vec<String>) {
     // STARLIGHT_DEBUG_CLASS=Name: list a class's methods as it registers (debug aid).
     if std::env::var("STARLIGHT_DEBUG_CLASS").is_ok_and(|v| v == name) {
-        let mut names: Vec<String> = methods.keys().map(|&m| sel_name(m)).collect();
+        let mut names: Vec<String> = methods.iter().map(|(&m, &imp)| format!("{}@{imp:#x}", sel_name(m))).collect();
         names.sort();
         eprintln!("starlight-rt: {}{name} protocols {protocols:?}: {}", if meta { "+" } else { "-" }, names.join(" "));
     }

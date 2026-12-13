@@ -210,8 +210,16 @@ extern "C" fn app_send_event(_this: Id, _: Sel, event: Id) {
     }
 }
 
-/// Delivers a URL the way a browser launch reaches a Mac app: a kAEGetURL Apple event.
+/// Delivers a URL the way a browser launch reaches a Mac app: the delegate's
+/// application:openURLs: (0.750 and macOS 10.13+), else a kAEGetURL Apple event handler (0.588).
 fn deliver_url(url: &str) {
+    let delegate = app().delegate;
+    if delegate != 0 && responds(isa(delegate), sel("application:openURLs:")) {
+        let ns_url = msg1(class_named("NSURL").unwrap() as Id, sel("URLWithString:"), s(url));
+        let urls = autorelease(crate::objc::collections::array(vec![ns_url]));
+        msg_n(delegate, sel("application:openURLs:"), &[shared_application(), urls]);
+        return;
+    }
     const GURL: u32 = u32::from_be_bytes(*b"GURL");
     let handler = crate::objc::system::EVENT_HANDLERS.lock().unwrap().iter().find(|h| h.0 == GURL && h.1 == GURL).map(|h| (h.2, h.3));
     let Some((target, selector)) = handler else {
