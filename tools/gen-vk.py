@@ -35,6 +35,7 @@ vkCmdSetPolygonModeEXT vkCmdBindVertexBuffers vkCmdBindIndexBuffer vkCmdDraw vkC
 vkCmdPushDescriptorSetKHR vkCmdPipelineBarrier2 vkCmdCopyBuffer vkCmdCopyBufferToImage vkCmdCopyImageToBuffer
 vkCmdCopyImage vkCmdBlitImage vkCmdFillBuffer vkCmdBeginQuery vkCmdEndQuery vkCmdResetQueryPool
 vkCmdCopyQueryPoolResults vkCmdClearColorImage
+vkCreateDescriptorPool vkResetDescriptorPool vkAllocateDescriptorSets vkUpdateDescriptorSets vkCmdBindDescriptorSets
 '''.split()
 
 EXTRA_STRUCTS = '''

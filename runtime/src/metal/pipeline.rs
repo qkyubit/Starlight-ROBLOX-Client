@@ -1,5 +1,5 @@
-//! Render and compute pipeline states. Each pipeline gets one push-descriptor set layout covering the
-//! bindings its shaders use (air2spv numbers them per stage: buffers base+i, textures base+32+i, samplers
+//! Render and compute pipeline states. Each pipeline gets one descriptor set layout covering the
+//! bindings its shaders use (a push-descriptor layout unless it needs more than 32 descriptors) (air2spv numbers them per stage: buffers base+i, textures base+32+i, samplers
 //! base+64+i; base 0 vertex/compute, 96 fragment). Everything Metal sets per encoder is dynamic state.
 
 use super::format;
@@ -15,7 +15,12 @@ pub struct Layout {
     pub layout: u64,
     /// (binding, VkDescriptorType)
     pub bindings: Vec<(u32, u32)>,
+    /// Push descriptors; false when the layout exceeds the push limit (sets come from the command buffer's pools).
+    pub push: bool,
 }
+
+/// maxPushDescriptors: 32 is the spec minimum and what NVIDIA reports.
+const MAX_PUSH_DESCRIPTORS: usize = 32;
 impl Drop for Layout {
     fn drop(&mut self) {
         let (s, l) = (self.set_layout, self.layout);
@@ -35,13 +40,14 @@ fn make_layout(g: &Gpu, fns: &[(&Function, u32)]) -> Layout {
             infos.push(DescriptorSetLayoutBinding { binding: b, descriptor_type: ty, descriptor_count: 1, stage_flags, ..Default::default() });
         }
     }
-    let ci = DescriptorSetLayoutCreateInfo { flags: 1, binding_count: infos.len() as u32, p_bindings: infos.as_ptr(), ..Default::default() };
+    let push = infos.len() <= MAX_PUSH_DESCRIPTORS;
+    let ci = DescriptorSetLayoutCreateInfo { flags: push as u32, binding_count: infos.len() as u32, p_bindings: infos.as_ptr(), ..Default::default() };
     let mut set_layout = 0;
     gpu::check("vkCreateDescriptorSetLayout", call!(g.f, create_descriptor_set_layout(g.device, &ci, gpu::null(), &mut set_layout))).unwrap();
     let pci = PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: &set_layout, ..Default::default() };
     let mut layout = 0;
     gpu::check("vkCreatePipelineLayout", call!(g.f, create_pipeline_layout(g.device, &pci, gpu::null(), &mut layout))).unwrap();
-    Layout { set_layout, layout, bindings }
+    Layout { set_layout, layout, bindings, push }
 }
 
 fn module(g: &Gpu, words: &[u32]) -> u64 {

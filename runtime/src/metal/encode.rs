@@ -141,6 +141,8 @@ pub struct CmdBuf {
     pub presents: Vec<Id>,
     /// Acquire semaphores of the drawables it renders into.
     pub waits: Vec<u64>,
+    /// Descriptor pools for layouts too big for push descriptors (reset and reused after completion).
+    pub desc_pools: Vec<u64>,
     pub status: u64,
     pub value: u64,
     /// Transient resources (setBytes copies, attachment views) freed after completion.
@@ -159,7 +161,7 @@ extern "C" fn queue_command_buffer(this: Id, _: Sel) -> Id {
     begin(g, pool.1);
     let obj = new_of("StarlightMTLCommandBuffer");
     g.open_command_buffer(obj);
-    set_state(obj, CmdBuf { pool, cmd: pool.1, completed: Vec::new(), scheduled: Vec::new(), presents: Vec::new(), waits: Vec::new(), status: 1, value: 0,
+    set_state(obj, CmdBuf { pool, cmd: pool.1, completed: Vec::new(), scheduled: Vec::new(), presents: Vec::new(), waits: Vec::new(), desc_pools: Vec::new(), status: 1, value: 0,
                             transient: Vec::new(), queue: this });
     autorelease(obj)
 }
@@ -224,6 +226,10 @@ extern "C" fn cb_commit(this: Id, _: Sel) {
             f(g);
         }
         give_pool(g, c.pool);
+        for p in c.desc_pools.drain(..) {
+            call!(g.f, reset_descriptor_pool(g.device, p, 0));
+            FREE_DESC_POOLS.lock().unwrap().push(p);
+        }
         g.close_command_buffer(obj);
         let completed = std::mem::take(&mut c.completed);
         call_handlers(obj, &completed);
@@ -627,7 +633,7 @@ extern "C" fn re_visibility(this: Id, _: Sel, mode: u64, offset: u64) {
 
 /// Pushes descriptors and binds vertex buffers for the current pipeline when anything changed.
 fn flush(g: &Gpu, e: &mut Encoder) {
-    let (layout, bindings, bind_point) = if e.kind == b'r' {
+    let (layout, bindings, bind_point, push, set_layout) = if e.kind == b'r' {
         let Some(p) = state::<RenderPipeline>(e.render_pipeline) else { return };
         if e.vertex_dirty {
             for &vb in &p.vertex_buffers {
@@ -638,10 +644,10 @@ fn flush(g: &Gpu, e: &mut Encoder) {
             }
             e.vertex_dirty = false;
         }
-        (p.layout.layout, &p.layout.bindings, 0)
+        (p.layout.layout, &p.layout.bindings, 0, p.layout.push, p.layout.set_layout)
     } else {
         let Some(p) = state::<ComputePipeline>(e.compute_pipeline) else { return };
-        (p.layout.layout, &p.layout.bindings, 1)
+        (p.layout.layout, &p.layout.bindings, 1, p.layout.push, p.layout.set_layout)
     };
     if !e.b.dirty || bindings.is_empty() {
         return;
@@ -678,7 +684,9 @@ fn flush(g: &Gpu, e: &mut Encoder) {
         }
         writes.push((binding, ty, matches!(ty, 6 | 7), if matches!(ty, 6 | 7) { bufs.len() - 1 } else { imgs.len() - 1 }));
     }
+    let set = if push { 0 } else { descriptor_set(g, cb(e.cmdbuf), set_layout) };
     let w: Vec<WriteDescriptorSet> = writes.iter().map(|&(binding, ty, is_buf, i)| WriteDescriptorSet {
+        dst_set: set,
         dst_binding: binding,
         descriptor_count: 1,
         descriptor_type: ty,
@@ -686,10 +694,39 @@ fn flush(g: &Gpu, e: &mut Encoder) {
         p_image_info: if is_buf { gpu::null() } else { &imgs[i] },
         ..Default::default()
     }).collect();
-    if !w.is_empty() {
+    if !push {
+        call!(g.f, update_descriptor_sets(g.device, w.len() as u32, w.as_ptr(), 0, gpu::null()));
+        call!(g.f, cmd_bind_descriptor_sets(e.cmd, bind_point, layout, 0, 1, &set, 0, gpu::null()));
+    } else if !w.is_empty() {
         call!(g.f, cmd_push_descriptor_set_khr(e.cmd, bind_point, layout, 0, w.len() as u32, w.as_ptr()));
     }
     e.b.dirty = false;
+}
+
+static FREE_DESC_POOLS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// A descriptor set for a layout above the push limit, from the command buffer's current pool (a new one when full).
+fn descriptor_set(g: &Gpu, c: &mut CmdBuf, set_layout: u64) -> u64 {
+    for _ in 0..2 {
+        if let Some(&pool) = c.desc_pools.last() {
+            let ai = DescriptorSetAllocateInfo { descriptor_pool: pool, descriptor_set_count: 1, p_set_layouts: &set_layout, ..Default::default() };
+            let mut set = 0;
+            if call!(g.f, allocate_descriptor_sets(g.device, &ai, &mut set)) == 0 {
+                return set;
+            }
+        }
+        let pool = FREE_DESC_POOLS.lock().unwrap().pop().unwrap_or_else(|| {
+            // 64 sets of up to 31 buffers + 32 textures + 16 samplers per stage, two stages.
+            let sizes = [(6, 64 * 62), (7, 64 * 62), (2, 64 * 64), (3, 64 * 16), (0, 64 * 32)]
+                .map(|(ty, n)| DescriptorPoolSize { ty, descriptor_count: n });
+            let ci = DescriptorPoolCreateInfo { max_sets: 64, pool_size_count: sizes.len() as u32, p_pool_sizes: sizes.as_ptr(), ..Default::default() };
+            let mut p = 0;
+            gpu::check("vkCreateDescriptorPool", call!(g.f, create_descriptor_pool(g.device, &ci, gpu::null(), &mut p))).unwrap();
+            p
+        });
+        c.desc_pools.push(pool);
+    }
+    panic!("starlight-rt: vkAllocateDescriptorSets fails on a fresh pool");
 }
 
 extern "C" fn re_draw(this: Id, _: Sel, prim: u64, start: u64, count: u64, instances: u64) {

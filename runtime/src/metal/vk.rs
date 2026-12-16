@@ -1215,6 +1215,52 @@ impl Default for ImageBlit { fn default() -> Self { unsafe { std::mem::zeroed() 
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct DescriptorPoolSize {
+    pub ty: u32,
+    pub descriptor_count: u32,
+}
+impl Default for DescriptorPoolSize { fn default() -> Self { unsafe { std::mem::zeroed() } } }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DescriptorPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub max_sets: u32,
+    pub pool_size_count: u32,
+    pub p_pool_sizes: *const DescriptorPoolSize,
+}
+impl Default for DescriptorPoolCreateInfo { fn default() -> Self { let mut s: Self = unsafe { std::mem::zeroed() }; s.s_type = 33; s } }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DescriptorSetAllocateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub descriptor_pool: u64,
+    pub descriptor_set_count: u32,
+    pub p_set_layouts: *const u64,
+}
+impl Default for DescriptorSetAllocateInfo { fn default() -> Self { let mut s: Self = unsafe { std::mem::zeroed() }; s.s_type = 34; s } }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CopyDescriptorSet {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub src_set: u64,
+    pub src_binding: u32,
+    pub src_array_element: u32,
+    pub dst_set: u64,
+    pub dst_binding: u32,
+    pub dst_array_element: u32,
+    pub descriptor_count: u32,
+}
+impl Default for CopyDescriptorSet { fn default() -> Self { let mut s: Self = unsafe { std::mem::zeroed() }; s.s_type = 36; s } }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PhysicalDeviceVulkan11Features {
     pub s_type: u32,
     pub p_next: *mut c_void,
@@ -1533,9 +1579,14 @@ pub struct Fns {
     pub cmd_reset_query_pool: Option<unsafe extern "C" fn(usize, u64, u32, u32)>,
     pub cmd_copy_query_pool_results: Option<unsafe extern "C" fn(usize, u64, u32, u32, u64, u64, u64, u32)>,
     pub cmd_clear_color_image: Option<unsafe extern "C" fn(usize, u64, u32, *const ClearColorValue, u32, *const ImageSubresourceRange)>,
+    pub create_descriptor_pool: Option<unsafe extern "C" fn(usize, *const DescriptorPoolCreateInfo, *const AllocationCallbacks, *mut u64) -> u32>,
+    pub reset_descriptor_pool: Option<unsafe extern "C" fn(usize, u64, u32) -> u32>,
+    pub allocate_descriptor_sets: Option<unsafe extern "C" fn(usize, *const DescriptorSetAllocateInfo, *mut u64) -> u32>,
+    pub update_descriptor_sets: Option<unsafe extern "C" fn(usize, u32, *const WriteDescriptorSet, u32, *const CopyDescriptorSet)>,
+    pub cmd_bind_descriptor_sets: Option<unsafe extern "C" fn(usize, u32, u64, u32, u32, *const u64, u32, *const u32)>,
 }
 
-pub const NAMES: &[&str] = &["vkCreateInstance\0", "vkEnumeratePhysicalDevices\0", "vkGetPhysicalDeviceProperties\0", "vkGetPhysicalDeviceQueueFamilyProperties\0", "vkGetPhysicalDeviceMemoryProperties\0", "vkGetPhysicalDeviceFeatures2\0", "vkGetPhysicalDeviceFormatProperties\0", "vkCreateDevice\0", "vkEnumerateDeviceExtensionProperties\0", "vkGetDeviceProcAddr\0", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0", "vkGetPhysicalDeviceSurfaceFormatsKHR\0", "vkGetPhysicalDeviceSurfacePresentModesKHR\0", "vkGetPhysicalDeviceSurfaceSupportKHR\0", "vkDestroySurfaceKHR\0", "vkGetDeviceQueue\0", "vkQueueSubmit2\0", "vkQueueWaitIdle\0", "vkDeviceWaitIdle\0", "vkCreateCommandPool\0", "vkResetCommandPool\0", "vkDestroyCommandPool\0", "vkAllocateCommandBuffers\0", "vkBeginCommandBuffer\0", "vkEndCommandBuffer\0", "vkAllocateMemory\0", "vkFreeMemory\0", "vkMapMemory\0", "vkCreateBuffer\0", "vkDestroyBuffer\0", "vkGetBufferMemoryRequirements\0", "vkBindBufferMemory\0", "vkCreateImage\0", "vkDestroyImage\0", "vkGetImageMemoryRequirements\0", "vkBindImageMemory\0", "vkCreateImageView\0", "vkDestroyImageView\0", "vkCreateSampler\0", "vkDestroySampler\0", "vkCreateShaderModule\0", "vkDestroyShaderModule\0", "vkCreateDescriptorSetLayout\0", "vkDestroyDescriptorSetLayout\0", "vkCreatePipelineLayout\0", "vkDestroyPipelineLayout\0", "vkCreateGraphicsPipelines\0", "vkCreateComputePipelines\0", "vkDestroyPipeline\0", "vkCreateSemaphore\0", "vkDestroySemaphore\0", "vkWaitSemaphores\0", "vkGetSemaphoreCounterValue\0", "vkCreateQueryPool\0", "vkDestroyQueryPool\0", "vkCreateSwapchainKHR\0", "vkDestroySwapchainKHR\0", "vkGetSwapchainImagesKHR\0", "vkAcquireNextImageKHR\0", "vkQueuePresentKHR\0", "vkCopyMemoryToImageEXT\0", "vkTransitionImageLayoutEXT\0", "vkCmdBeginRendering\0", "vkCmdEndRendering\0", "vkCmdBindPipeline\0", "vkCmdSetViewport\0", "vkCmdSetScissor\0", "vkCmdSetCullMode\0", "vkCmdSetFrontFace\0", "vkCmdSetPrimitiveTopology\0", "vkCmdSetDepthTestEnable\0", "vkCmdSetDepthWriteEnable\0", "vkCmdSetDepthCompareOp\0", "vkCmdSetStencilTestEnable\0", "vkCmdSetStencilOp\0", "vkCmdSetStencilCompareMask\0", "vkCmdSetStencilWriteMask\0", "vkCmdSetStencilReference\0", "vkCmdSetDepthBias\0", "vkCmdSetDepthBiasEnable\0", "vkCmdSetDepthClampEnableEXT\0", "vkCmdSetPolygonModeEXT\0", "vkCmdBindVertexBuffers\0", "vkCmdBindIndexBuffer\0", "vkCmdDraw\0", "vkCmdDrawIndexed\0", "vkCmdDispatch\0", "vkCmdPushDescriptorSetKHR\0", "vkCmdPipelineBarrier2\0", "vkCmdCopyBuffer\0", "vkCmdCopyBufferToImage\0", "vkCmdCopyImageToBuffer\0", "vkCmdCopyImage\0", "vkCmdBlitImage\0", "vkCmdFillBuffer\0", "vkCmdBeginQuery\0", "vkCmdEndQuery\0", "vkCmdResetQueryPool\0", "vkCmdCopyQueryPoolResults\0", "vkCmdClearColorImage\0"];
+pub const NAMES: &[&str] = &["vkCreateInstance\0", "vkEnumeratePhysicalDevices\0", "vkGetPhysicalDeviceProperties\0", "vkGetPhysicalDeviceQueueFamilyProperties\0", "vkGetPhysicalDeviceMemoryProperties\0", "vkGetPhysicalDeviceFeatures2\0", "vkGetPhysicalDeviceFormatProperties\0", "vkCreateDevice\0", "vkEnumerateDeviceExtensionProperties\0", "vkGetDeviceProcAddr\0", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0", "vkGetPhysicalDeviceSurfaceFormatsKHR\0", "vkGetPhysicalDeviceSurfacePresentModesKHR\0", "vkGetPhysicalDeviceSurfaceSupportKHR\0", "vkDestroySurfaceKHR\0", "vkGetDeviceQueue\0", "vkQueueSubmit2\0", "vkQueueWaitIdle\0", "vkDeviceWaitIdle\0", "vkCreateCommandPool\0", "vkResetCommandPool\0", "vkDestroyCommandPool\0", "vkAllocateCommandBuffers\0", "vkBeginCommandBuffer\0", "vkEndCommandBuffer\0", "vkAllocateMemory\0", "vkFreeMemory\0", "vkMapMemory\0", "vkCreateBuffer\0", "vkDestroyBuffer\0", "vkGetBufferMemoryRequirements\0", "vkBindBufferMemory\0", "vkCreateImage\0", "vkDestroyImage\0", "vkGetImageMemoryRequirements\0", "vkBindImageMemory\0", "vkCreateImageView\0", "vkDestroyImageView\0", "vkCreateSampler\0", "vkDestroySampler\0", "vkCreateShaderModule\0", "vkDestroyShaderModule\0", "vkCreateDescriptorSetLayout\0", "vkDestroyDescriptorSetLayout\0", "vkCreatePipelineLayout\0", "vkDestroyPipelineLayout\0", "vkCreateGraphicsPipelines\0", "vkCreateComputePipelines\0", "vkDestroyPipeline\0", "vkCreateSemaphore\0", "vkDestroySemaphore\0", "vkWaitSemaphores\0", "vkGetSemaphoreCounterValue\0", "vkCreateQueryPool\0", "vkDestroyQueryPool\0", "vkCreateSwapchainKHR\0", "vkDestroySwapchainKHR\0", "vkGetSwapchainImagesKHR\0", "vkAcquireNextImageKHR\0", "vkQueuePresentKHR\0", "vkCopyMemoryToImageEXT\0", "vkTransitionImageLayoutEXT\0", "vkCmdBeginRendering\0", "vkCmdEndRendering\0", "vkCmdBindPipeline\0", "vkCmdSetViewport\0", "vkCmdSetScissor\0", "vkCmdSetCullMode\0", "vkCmdSetFrontFace\0", "vkCmdSetPrimitiveTopology\0", "vkCmdSetDepthTestEnable\0", "vkCmdSetDepthWriteEnable\0", "vkCmdSetDepthCompareOp\0", "vkCmdSetStencilTestEnable\0", "vkCmdSetStencilOp\0", "vkCmdSetStencilCompareMask\0", "vkCmdSetStencilWriteMask\0", "vkCmdSetStencilReference\0", "vkCmdSetDepthBias\0", "vkCmdSetDepthBiasEnable\0", "vkCmdSetDepthClampEnableEXT\0", "vkCmdSetPolygonModeEXT\0", "vkCmdBindVertexBuffers\0", "vkCmdBindIndexBuffer\0", "vkCmdDraw\0", "vkCmdDrawIndexed\0", "vkCmdDispatch\0", "vkCmdPushDescriptorSetKHR\0", "vkCmdPipelineBarrier2\0", "vkCmdCopyBuffer\0", "vkCmdCopyBufferToImage\0", "vkCmdCopyImageToBuffer\0", "vkCmdCopyImage\0", "vkCmdBlitImage\0", "vkCmdFillBuffer\0", "vkCmdBeginQuery\0", "vkCmdEndQuery\0", "vkCmdResetQueryPool\0", "vkCmdCopyQueryPoolResults\0", "vkCmdClearColorImage\0", "vkCreateDescriptorPool\0", "vkResetDescriptorPool\0", "vkAllocateDescriptorSets\0", "vkUpdateDescriptorSets\0", "vkCmdBindDescriptorSets\0"];
 
 impl Fns {
     /// Loads every function: `get(name)` returns the address or 0 (e.g. vkGetDeviceProcAddr per device).
@@ -1635,6 +1686,10 @@ fn layouts_match_c() {
     assert_eq!((std::mem::size_of::<BufferImageCopy>(), std::mem::align_of::<BufferImageCopy>()), (56, 8), "VkBufferImageCopy");
     assert_eq!((std::mem::size_of::<ImageCopy>(), std::mem::align_of::<ImageCopy>()), (68, 4), "VkImageCopy");
     assert_eq!((std::mem::size_of::<ImageBlit>(), std::mem::align_of::<ImageBlit>()), (80, 4), "VkImageBlit");
+    assert_eq!((std::mem::size_of::<DescriptorPoolSize>(), std::mem::align_of::<DescriptorPoolSize>()), (8, 4), "VkDescriptorPoolSize");
+    assert_eq!((std::mem::size_of::<DescriptorPoolCreateInfo>(), std::mem::align_of::<DescriptorPoolCreateInfo>()), (40, 8), "VkDescriptorPoolCreateInfo");
+    assert_eq!((std::mem::size_of::<DescriptorSetAllocateInfo>(), std::mem::align_of::<DescriptorSetAllocateInfo>()), (40, 8), "VkDescriptorSetAllocateInfo");
+    assert_eq!((std::mem::size_of::<CopyDescriptorSet>(), std::mem::align_of::<CopyDescriptorSet>()), (56, 8), "VkCopyDescriptorSet");
     assert_eq!((std::mem::size_of::<PhysicalDeviceVulkan11Features>(), std::mem::align_of::<PhysicalDeviceVulkan11Features>()), (64, 8), "VkPhysicalDeviceVulkan11Features");
     assert_eq!((std::mem::size_of::<PhysicalDeviceVulkan12Features>(), std::mem::align_of::<PhysicalDeviceVulkan12Features>()), (208, 8), "VkPhysicalDeviceVulkan12Features");
     assert_eq!((std::mem::size_of::<PhysicalDeviceVulkan13Features>(), std::mem::align_of::<PhysicalDeviceVulkan13Features>()), (80, 8), "VkPhysicalDeviceVulkan13Features");
