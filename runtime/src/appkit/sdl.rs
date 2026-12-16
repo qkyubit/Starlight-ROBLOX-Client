@@ -21,6 +21,7 @@ pub struct AudioSpec {
 }
 pub type AudioCallback = extern "C" fn(user: *mut c_void, stream: *mut c_void, additional: c_int, total: c_int);
 pub const WINDOW_OPENGL: u64 = 0x2;
+pub const WINDOW_VULKAN: u64 = 0x1000_0000;
 pub const WINDOW_HIDDEN: u64 = 0x8;
 pub const WINDOW_RESIZABLE: u64 = 0x20;
 pub const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000;

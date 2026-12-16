@@ -1,0 +1,69 @@
+//! Metal on Vulkan (milestone 7). Off unless `STARLIGHT_METAL=1`: without a device Roblox stays on its GL path.
+//! Shaders come pre-translated by `air2spv` (shaders.rs); see docs/ROADMAP.md "Resume here".
+
+mod encode;
+mod format;
+mod gpu;
+mod layer;
+mod objects;
+mod pipeline;
+mod shaders;
+mod vk;
+
+use crate::objc::*;
+
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STARLIGHT_METAL").is_ok_and(|v| v == "1"))
+}
+
+static DEVICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub fn device() -> Id {
+    *DEVICE.get_or_init(|| {
+        gpu::gpu();
+        create_instance(class_named("StarlightMTLDevice").unwrap())
+    })
+}
+extern "C" fn device_imp(_: Id, _: Sel) -> Id {
+    device()
+}
+
+extern "C" fn mtl_create_system_default_device() -> Id {
+    if !enabled() {
+        return 0;
+    }
+    retain(device())
+}
+
+extern "C" fn mtl_copy_all_devices() -> Id {
+    let list: Vec<Id> = if enabled() { vec![device()] } else { Vec::new() };
+    retain(crate::objc::collections::array(list))
+}
+
+pub fn install() {
+    if !enabled() {
+        return;
+    }
+    let object = class_named("NSObject");
+    objects::register_classes();
+    pipeline::register_classes();
+    encode::register_classes();
+    layer::register_classes(object);
+    layer::register_display_link(object);
+}
+
+/// NSView setLayer: hands us the view a CAMetalLayer belongs to (its drawables present into that view's window).
+pub fn layer_attached(layer: Id, view: Id) {
+    if enabled() && layer != 0 && class_name(isa(layer)) == "CAMetalLayer" {
+        layer::attach(layer, view);
+    }
+}
+
+pub fn symbols() -> Vec<(&'static str, usize)> {
+    vec![
+        ("_MTLCreateSystemDefaultDevice", mtl_create_system_default_device as *const () as usize),
+        ("_MTLCopyAllDevices", mtl_copy_all_devices as *const () as usize),
+        ("_CAFrameRateRangeMake", layer::ca_frame_rate_range_make as *const () as usize),
+    ]
+}

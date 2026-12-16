@@ -46,6 +46,7 @@ mod objc;
 mod shims;
 #[allow(dead_code)] // some parsed fields are not consumed yet
 mod macho;
+mod metal;
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;

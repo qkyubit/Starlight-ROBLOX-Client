@@ -1,0 +1,332 @@
+//! The Vulkan side shared by all Metal objects: instance, device, queue, memory, submission and completion.
+//! One graphics+compute queue (vkQueueSubmit is serialized by a mutex). Every submission signals the next value
+//! of one timeline semaphore; a completion thread waits for values and runs what was waiting on them (Metal
+//! completed handlers, deferred frees of objects Roblox released while the GPU may still use them).
+
+use super::vk::{self, *};
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+pub struct Gpu {
+    pub f: Fns,
+    pub instance: usize,
+    pub phys: usize,
+    pub device: usize,
+    pub queue: usize,
+    pub family: u32,
+    pub props: PhysicalDeviceProperties,
+    pub mem: PhysicalDeviceMemoryProperties,
+    pub host_image_copy: bool,
+    pub eds3: bool,
+    queue_lock: Mutex<()>,
+    timeline: u64,
+    /// Last value handed to a submission.
+    submitted: AtomicU64,
+    waiting: Mutex<BTreeMap<u64, Vec<Box<dyn FnOnce() + Send>>>>,
+    wake: Condvar,
+    /// Command buffers being recorded (not yet committed): objects released meanwhile wait for them too.
+    open: Mutex<std::collections::HashMap<usize, Vec<std::sync::Arc<Deferred>>>>,
+}
+
+/// A free that runs when the last holder (the timeline, or an open command buffer) lets go.
+pub struct Deferred(Mutex<Option<Box<dyn FnOnce(&Gpu) + Send>>>);
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.lock().unwrap().take() {
+            f(gpu());
+        }
+    }
+}
+
+static GPU: OnceLock<Gpu> = OnceLock::new();
+
+pub fn gpu() -> &'static Gpu {
+    GPU.get_or_init(|| {
+        let g = unsafe { Gpu::new() }.unwrap_or_else(|e| panic!("starlight-rt: Vulkan: {e}"));
+        std::thread::Builder::new().name("vk-complete".into()).spawn(completion_thread).unwrap();
+        g
+    })
+}
+
+pub fn check(what: &str, r: u32) -> Result<(), String> {
+    if r == 0 { Ok(()) } else { Err(format!("{what} failed ({})", r as i32)) }
+}
+
+macro_rules! call {
+    ($fns:expr, $f:ident($($a:expr),* $(,)?)) => { unsafe { ($fns.$f.expect(stringify!($f)))($($a),*) } };
+}
+pub(crate) use call;
+
+unsafe extern "C" {
+    fn SDL_Vulkan_GetInstanceExtensions(count: *mut u32) -> *const *const c_char;
+}
+
+impl Gpu {
+    unsafe fn new() -> Result<Gpu, String> {
+        let lib = unsafe { libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        if lib.is_null() {
+            return Err("libvulkan.so.1 not found".into());
+        }
+        let gipa: unsafe extern "C" fn(usize, *const c_char) -> usize =
+            unsafe { std::mem::transmute(libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr())) };
+        let pre = Fns::load(|n| unsafe { gipa(0, n.as_ptr().cast()) });
+
+        // Instance: SDL's surface extensions (+ the validation layer when asked).
+        let mut n = 0;
+        let exts = unsafe { SDL_Vulkan_GetInstanceExtensions(&mut n) };
+        if exts.is_null() {
+            return Err(format!("SDL_Vulkan_GetInstanceExtensions: {}", crate::appkit::sdl_error()));
+        }
+        let app = ApplicationInfo { api_version: (1 << 22) | (3 << 12), p_application_name: c"Roblox".as_ptr(), ..Default::default() };
+        let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let validate = std::env::var("STARLIGHT_VK_VALIDATE").is_ok_and(|v| v == "1");
+        let ici = InstanceCreateInfo {
+            p_application_info: &app,
+            enabled_extension_count: n,
+            pp_enabled_extension_names: exts as *mut *const c_char,
+            enabled_layer_count: validate as u32,
+            pp_enabled_layer_names: layers.as_ptr() as *mut *const c_char,
+            ..Default::default()
+        };
+        let mut instance = 0;
+        check("vkCreateInstance", call!(pre, create_instance(&ici, std::ptr::null(), &mut instance)))?;
+        let inst = Fns::load(|n| unsafe { gipa(instance, n.as_ptr().cast()) });
+
+        // Physical device: the first discrete GPU, else the first one.
+        let mut count = 0;
+        call!(inst, enumerate_physical_devices(instance, &mut count, std::ptr::null_mut()));
+        let mut devs = vec![0usize; count as usize];
+        call!(inst, enumerate_physical_devices(instance, &mut count, devs.as_mut_ptr()));
+        let props_of = |d: usize| {
+            let mut p: PhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+            call!(inst, get_physical_device_properties(d, &mut p));
+            p
+        };
+        let phys = *devs.iter().find(|&&d| props_of(d).device_type == 2).or(devs.first()).ok_or("no Vulkan device")?;
+        let props = props_of(phys);
+        let mut mem: PhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+        call!(inst, get_physical_device_memory_properties(phys, &mut mem));
+
+        let mut qn = 0;
+        call!(inst, get_physical_device_queue_family_properties(phys, &mut qn, std::ptr::null_mut()));
+        let mut qf = vec![unsafe { std::mem::zeroed::<QueueFamilyProperties>() }; qn as usize];
+        call!(inst, get_physical_device_queue_family_properties(phys, &mut qn, qf.as_mut_ptr()));
+        let family = qf.iter().position(|q| q.queue_flags & 3 == 3).ok_or("no graphics+compute queue")? as u32;
+
+        // Extensions: required swapchain + push descriptors; optional host image copy and dynamic state 3.
+        let mut en = 0;
+        call!(inst, enumerate_device_extension_properties(phys, std::ptr::null(), &mut en, std::ptr::null_mut()));
+        let mut avail = vec![unsafe { std::mem::zeroed::<ExtensionProperties>() }; en as usize];
+        call!(inst, enumerate_device_extension_properties(phys, std::ptr::null(), &mut en, avail.as_mut_ptr()));
+        let has = |name: &CStr| avail.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == name);
+        let mut ext: Vec<*const c_char> = vec![c"VK_KHR_swapchain".as_ptr(), c"VK_KHR_push_descriptor".as_ptr()];
+        let host_image_copy = has(c"VK_EXT_host_image_copy") && std::env::var("STARLIGHT_VK_NO_HOST_COPY").is_err();
+        let eds3 = has(c"VK_EXT_extended_dynamic_state3");
+        if host_image_copy {
+            ext.push(c"VK_EXT_host_image_copy".as_ptr());
+        }
+        if eds3 {
+            ext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
+        }
+
+        // Features: ask for what Roblox's Metal tier uses, where the device has it.
+        let mut hic = PhysicalDeviceHostImageCopyFeatures::default();
+        let mut e3 = PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        let mut v13 = PhysicalDeviceVulkan13Features::default();
+        let mut v12 = PhysicalDeviceVulkan12Features::default();
+        let mut f2 = PhysicalDeviceFeatures2::default();
+        v12.p_next = (&mut v13 as *mut PhysicalDeviceVulkan13Features).cast();
+        v13.p_next = if eds3 { (&mut e3 as *mut PhysicalDeviceExtendedDynamicState3FeaturesEXT).cast() } else { std::ptr::null_mut() };
+        if host_image_copy {
+            hic.p_next = v13.p_next;
+            v13.p_next = (&mut hic as *mut PhysicalDeviceHostImageCopyFeatures).cast();
+        }
+        f2.p_next = (&mut v12 as *mut PhysicalDeviceVulkan12Features).cast();
+        call!(inst, get_physical_device_features2(phys, &mut f2));
+        if v13.dynamic_rendering == 0 || v13.synchronization2 == 0 || v12.timeline_semaphore == 0 {
+            return Err("device lacks Vulkan 1.3 dynamic rendering, synchronization2 or timeline semaphores".into());
+        }
+        let have = f2.features;
+        let mut want: PhysicalDeviceFeatures = unsafe { std::mem::zeroed() };
+        macro_rules! opt { ($($f:ident),*) => { $( want.$f = have.$f; )* } }
+        opt!(sampler_anisotropy, depth_clamp, fill_mode_non_solid, independent_blend, texture_compression_bc,
+             image_cube_array, shader_storage_image_write_without_format, shader_storage_image_read_without_format,
+             depth_bias_clamp, fragment_stores_and_atomics, vertex_pipeline_stores_and_atomics, full_draw_index_uint32,
+             occlusion_query_precise, sample_rate_shading, dual_src_blend);
+        f2.features = want;
+        let host_image_copy = host_image_copy && hic.host_image_copy != 0;
+        if !host_image_copy {
+            v13.p_next = if eds3 { (&mut e3 as *mut PhysicalDeviceExtendedDynamicState3FeaturesEXT).cast() } else { std::ptr::null_mut() };
+        }
+
+        let prio = 1.0f32;
+        let qci = DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: &prio, ..Default::default() };
+        let dci = DeviceCreateInfo {
+            p_next: (&f2 as *const PhysicalDeviceFeatures2).cast(),
+            queue_create_info_count: 1,
+            p_queue_create_infos: &qci,
+            enabled_extension_count: ext.len() as u32,
+            pp_enabled_extension_names: ext.as_ptr() as *mut *const c_char,
+            ..Default::default()
+        };
+        let mut device = 0;
+        check("vkCreateDevice", call!(inst, create_device(phys, &dci, std::ptr::null(), &mut device)))?;
+        let gdpa = inst.get_device_proc_addr.unwrap();
+        let f = Fns::load(|n| {
+            let p = unsafe { gdpa(device, n.as_ptr().cast()) };
+            if p != 0 { p } else { unsafe { gipa(instance, n.as_ptr().cast()) } }
+        });
+        let mut queue = 0;
+        call!(f, get_device_queue(device, family, 0, &mut queue));
+
+        let ty = SemaphoreTypeCreateInfo { semaphore_type: 1, initial_value: 0, ..Default::default() };
+        let sci = SemaphoreCreateInfo { p_next: (&ty as *const SemaphoreTypeCreateInfo).cast(), ..Default::default() };
+        let mut timeline = 0;
+        check("vkCreateSemaphore", call!(f, create_semaphore(device, &sci, std::ptr::null(), &mut timeline)))?;
+
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        eprintln!("starlight-rt: Metal on Vulkan: {name} (host image copy {host_image_copy}, dynamic state 3 {eds3}{})",
+                  if validate { ", validation on" } else { "" });
+        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, queue_lock: Mutex::new(()),
+                 timeline, submitted: AtomicU64::new(0), waiting: Mutex::new(BTreeMap::new()), wake: Condvar::new(),
+                 open: Mutex::new(std::collections::HashMap::new()) })
+    }
+
+    pub fn device_name(&self) -> String {
+        unsafe { CStr::from_ptr(self.props.device_name.as_ptr()) }.to_string_lossy().into_owned()
+    }
+
+    /// A memory type with `want` properties (falls back to `fallback`) among `bits`.
+    pub fn memory_type(&self, bits: u32, want: u32, fallback: u32) -> u32 {
+        let find = |flags: u32| (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags & flags == flags);
+        find(want).or_else(|| find(fallback)).expect("no suitable Vulkan memory type")
+    }
+
+    pub fn allocate(&self, req: &MemoryRequirements, want: u32, fallback: u32) -> u64 {
+        let ai = MemoryAllocateInfo { allocation_size: req.size, memory_type_index: self.memory_type(req.memory_type_bits, want, fallback), ..Default::default() };
+        let mut mem = 0;
+        let r = call!(self.f, allocate_memory(self.device, &ai, std::ptr::null(), &mut mem));
+        if r != 0 {
+            panic!("starlight-rt: vkAllocateMemory({} bytes) failed ({})", req.size, r as i32);
+        }
+        mem
+    }
+
+    pub fn is_host_visible(&self, bits: u32, want: u32, fallback: u32) -> bool {
+        self.mem.memory_types[self.memory_type(bits, want, fallback) as usize].property_flags & MEMORY_HOST_VISIBLE != 0
+    }
+
+    /// Submits command buffers (with optional binary semaphores to wait on / signal) and returns the timeline value
+    /// this submission signals when done.
+    pub fn submit(&self, cmds: &[usize], wait: &[(u64, u64)], signal: &[u64]) -> u64 {
+        let _q = self.queue_lock.lock().unwrap();
+        let value = self.submitted.fetch_add(1, AcqRel) + 1;
+        let cbs: Vec<CommandBufferSubmitInfo> = cmds.iter().map(|&c| CommandBufferSubmitInfo { command_buffer: c, ..Default::default() }).collect();
+        let waits: Vec<SemaphoreSubmitInfo> = wait.iter().map(|&(s, stage)| SemaphoreSubmitInfo { semaphore: s, stage_mask: stage, ..Default::default() }).collect();
+        let mut sigs: Vec<SemaphoreSubmitInfo> = signal.iter().map(|&s| SemaphoreSubmitInfo { semaphore: s, stage_mask: STAGE_ALL_COMMANDS, ..Default::default() }).collect();
+        sigs.push(SemaphoreSubmitInfo { semaphore: self.timeline, value, stage_mask: STAGE_ALL_COMMANDS, ..Default::default() });
+        let si = SubmitInfo2 {
+            wait_semaphore_info_count: waits.len() as u32,
+            p_wait_semaphore_infos: waits.as_ptr(),
+            command_buffer_info_count: cbs.len() as u32,
+            p_command_buffer_infos: cbs.as_ptr(),
+            signal_semaphore_info_count: sigs.len() as u32,
+            p_signal_semaphore_infos: sigs.as_ptr(),
+            ..Default::default()
+        };
+        let r = call!(self.f, queue_submit2(self.queue, 1, &si, 0));
+        if r != 0 {
+            panic!("starlight-rt: vkQueueSubmit2 failed ({}) — device lost?", r as i32);
+        }
+        drop(_q);
+        self.wake.notify_all();
+        value
+    }
+
+    /// Runs `f` with the queue lock held (vkQueuePresentKHR shares the queue).
+    pub fn with_queue<R>(&self, f: impl FnOnce(usize) -> R) -> R {
+        let _q = self.queue_lock.lock().unwrap();
+        f(self.queue)
+    }
+
+    pub fn completed(&self) -> u64 {
+        let mut v = 0;
+        call!(self.f, get_semaphore_counter_value(self.device, self.timeline, &mut v));
+        v
+    }
+
+    pub fn wait(&self, value: u64) {
+        let wi = SemaphoreWaitInfo { semaphore_count: 1, p_semaphores: &self.timeline, p_values: &value, ..Default::default() };
+        call!(self.f, wait_semaphores(self.device, &wi, u64::MAX));
+    }
+
+    /// Runs `f` on the completion thread once `value` has completed.
+    pub fn after(&self, value: u64, f: Box<dyn FnOnce() + Send>) {
+        self.waiting.lock().unwrap().entry(value).or_default().push(f);
+        self.wake.notify_all();
+    }
+
+    /// Frees a Vulkan object Roblox released, once everything submitted so far has completed and every command
+    /// buffer still being recorded (it may reference the object) has completed too.
+    pub fn retire(&self, f: impl FnOnce(&Gpu) + Send + 'static) {
+        let d = std::sync::Arc::new(Deferred(Mutex::new(Some(Box::new(f)))));
+        for holders in self.open.lock().unwrap().values_mut() {
+            holders.push(d.clone());
+        }
+        let value = self.submitted.load(Acquire);
+        self.after(value, Box::new(move || drop(d)));
+    }
+
+    pub fn open_command_buffer(&self, id: usize) {
+        self.open.lock().unwrap().insert(id, Vec::new());
+    }
+    /// At the command buffer's completion: releases what it was holding back.
+    pub fn close_command_buffer(&self, id: usize) {
+        let held = self.open.lock().unwrap().remove(&id);
+        drop(held);
+    }
+}
+
+fn completion_thread() {
+    // Completed handlers are guest blocks: this host thread needs guest thread state (%gs).
+    crate::shims::pthread::adopt_current();
+    let g = gpu();
+    loop {
+        let next = {
+            let mut w = g.waiting.lock().unwrap();
+            loop {
+                match w.keys().next().copied() {
+                    Some(v) if v <= g.submitted.load(Acquire) => break v,
+                    _ => w = g.wake.wait(w).unwrap(),
+                }
+            }
+        };
+        g.wait(next);
+        let done = g.completed();
+        let ready: Vec<Box<dyn FnOnce() + Send>> = {
+            let mut w = g.waiting.lock().unwrap();
+            let later = w.split_off(&(done + 1));
+            std::mem::replace(&mut *w, later).into_values().flatten().collect()
+        };
+        for f in ready {
+            f();
+        }
+    }
+}
+
+pub const MEMORY_DEVICE_LOCAL: u32 = 1;
+pub const MEMORY_HOST_VISIBLE: u32 = 2;
+pub const MEMORY_HOST_COHERENT: u32 = 4;
+pub const STAGE_ALL_COMMANDS: u64 = 0x10000;
+pub const ACCESS_MEMORY_READ: u64 = 0x8000;
+pub const ACCESS_MEMORY_WRITE: u64 = 0x10000;
+
+pub fn null<T>() -> *const T {
+    std::ptr::null()
+}
+pub fn void<T>(p: &T) -> *const c_void {
+    (p as *const T).cast()
+}
+pub use vk::Fns as _Fns;

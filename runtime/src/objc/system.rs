@@ -372,6 +372,18 @@ pub fn file_url(path: &str) -> Id {
 fn url_text(this: Id) -> String {
     state::<Url>(this).map_or(String::new(), |u| u.text.clone())
 }
+/// +[NSString stringWithContentsOfURL:encoding:error:] for file URLs (Roblox reads builtins.shaders this way).
+extern "C" fn str_with_contents_of_url(_cls: Id, _: Sel, url: Id, _enc: usize, error: *mut Id) -> Id {
+    match std::fs::read_to_string(url_path(url)) {
+        Ok(text) => autorelease(nsstring(&text)),
+        Err(_) => {
+            if !error.is_null() {
+                unsafe { *error = 0 };
+            }
+            0
+        }
+    }
+}
 fn url_path(this: Id) -> String {
     let t = url_text(this);
     let rest = t.split_once("://").map_or(t.as_str(), |(_, r)| r);
@@ -652,6 +664,15 @@ extern "C" fn fm_urls_for(_this: Id, _: Sel, directory: usize, _domain: usize) -
     urls.into_iter().for_each(|o| release(o));
     a
 }
+/// Like macOS (a per-user directory with a trailing slash): $TMPDIR, else /tmp/.
+extern "C" fn ns_temporary_directory() -> Id {
+    let mut dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    if !dir.ends_with('/') {
+        dir.push('/');
+    }
+    autorelease(nsstring(&dir))
+}
+
 extern "C" fn ns_search_path(directory: usize, _domain: usize, _expand: bool) -> Id {
     let paths: Vec<Id> = search_path(directory).into_iter().map(|p| nsstring(&p)).collect();
     let a = autorelease(array(paths.clone()));
@@ -1142,6 +1163,9 @@ extern "C" fn fm_string_from_fs(_this: Id, _: Sel, bytes: *const u8, len: usize)
 }
 
 pub fn install() {
+    if let Some(s) = class_named("NSString") {
+        add_methods(unsafe { (*s).isa }, [(sel("stringWithContentsOfURL:encoding:error:"), str_with_contents_of_url as *const () as usize)]);
+    }
     let object = class_named("NSObject");
     define_class(
         "NSBundle",
@@ -1316,7 +1340,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_CFNotificationCenterAddObserver" => cf_ignore, "_CFNotificationCenterRemoveEveryObserver" => cf_ignore,
         "_CFPreferencesCopyAppValue" => cf_prefs_copy, "_CFPreferencesGetAppBooleanValue" => cf_prefs_bool,
         "_CFUserNotificationDisplayAlert" => cf_user_notification,
-        "_NSSearchPathForDirectoriesInDomains" => ns_search_path, "_NSSelectorFromString" => ns_selector_from_string,
+        "_NSSearchPathForDirectoriesInDomains" => ns_search_path, "_NSTemporaryDirectory" => ns_temporary_directory, "_NSSelectorFromString" => ns_selector_from_string,
         "_NSPointInRect" => ns_point_in_rect,
     };
     t.extend([

@@ -497,7 +497,8 @@ const TITLE_BAR: f64 = 0.0;
 
 extern "C" fn win_init(this: Id, _: Sel, content: Rect, style: usize, _backing: usize, _defer: bool) -> Id {
     let title = c"Roblox";
-    let flags = sdl::WINDOW_OPENGL | sdl::WINDOW_HIDDEN | sdl::WINDOW_HIGH_PIXEL_DENSITY | if style & 8 != 0 { sdl::WINDOW_RESIZABLE } else { 0 };
+    let api = if crate::metal::enabled() { sdl::WINDOW_VULKAN } else { sdl::WINDOW_OPENGL };
+    let flags = api | sdl::WINDOW_HIDDEN | sdl::WINDOW_HIGH_PIXEL_DENSITY | if style & 8 != 0 { sdl::WINDOW_RESIZABLE } else { 0 };
     let win = unsafe { sdl::SDL_CreateWindow(title.as_ptr(), content.size.w as i32, content.size.h as i32, flags) };
     if win.is_null() {
         eprintln!("starlight-rt: SDL_CreateWindow: {}", sdl::error());
@@ -819,6 +820,8 @@ pub struct View {
     autoresizing: usize,
     best_resolution: bool,
     wants_layer: bool,
+    /// Set by setLayer: (Roblox's Metal path gives its view a CAMetalLayer).
+    layer: Id,
     tracking: Vec<Id>,
 }
 
@@ -844,7 +847,7 @@ pub fn view_state(v: Id) -> Option<&'static mut View> {
 }
 fn v(this: Id) -> &'static mut View {
     if view_state(this).is_none() {
-        set_state(this, View { frame: Rect::default(), superview: 0, window: 0, subviews: Vec::new(), hidden: false, autoresizing: 0, best_resolution: false, wants_layer: false, tracking: Vec::new() });
+        set_state(this, View { frame: Rect::default(), superview: 0, window: 0, subviews: Vec::new(), hidden: false, autoresizing: 0, best_resolution: false, wants_layer: false, layer: 0, tracking: Vec::new() });
     }
     view_state(this).unwrap()
 }
@@ -979,6 +982,25 @@ extern "C" fn view_best_resolution(this: Id, _: Sel) -> bool {
 extern "C" fn view_set_best_resolution(this: Id, _: Sel, yes: bool) {
     v(this).best_resolution = yes;
 }
+pub fn sdl_error() -> String {
+    sdl::error()
+}
+/// The SDL window showing `view`, and the view's size in pixels.
+pub fn sdl_window_for_view(view: Id) -> (*mut sdl::Window, u32, u32) {
+    let window = view_state(view).map_or(0, |v| v.window);
+    let size = view_state(view).map_or(Size::default(), |v| v.frame.size);
+    let scale = if window != 0 { backing_scale(window) } else { 1.0 };
+    let sdl = window_state(window).map_or(std::ptr::null_mut(), |w| w.sdl);
+    (sdl, (size.w * scale).round() as u32, (size.h * scale).round() as u32)
+}
+extern "C" fn view_layer(this: Id, _: Sel) -> Id {
+    v(this).layer
+}
+extern "C" fn view_set_layer(this: Id, _: Sel, layer: Id) {
+    let old = std::mem::replace(&mut v(this).layer, retain(layer));
+    release(old);
+    crate::metal::layer_attached(layer, this);
+}
 extern "C" fn view_wants_layer(this: Id, _: Sel) -> bool {
     v(this).wants_layer
 }
@@ -1096,7 +1118,7 @@ extern "C" fn screen_description(_this: Id, _: Sel) -> Id {
 /// The primary display's refresh rate in Hz (SDL_DisplayMode.refresh_rate, at byte 20), or
 /// STARLIGHT_DISPLAY_HZ. Roblox paces its frames to what NSScreen reports, so the launcher's
 /// --no-fps-cap reports a high rate to lift that pacing (with vsync off, nothing else limits it).
-fn refresh_rate() -> f64 {
+pub fn refresh_rate() -> f64 {
     static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     if let Some(hz) = *OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_DISPLAY_HZ").ok().and_then(|v| v.parse().ok()).filter(|&v: &f64| v > 0.0)) {
         return hz;
@@ -1560,8 +1582,13 @@ extern "C" fn cg_online_displays(max: u32, out: *mut u32, count: *mut u32) -> i3
 extern "C" fn cg_display_gl_mask(_display: u32) -> u32 {
     1
 }
+/// CGDisplayIOServicePort: the framebuffer service, whose IOFBMemorySize is the VRAM size.
+extern "C" fn ns_inset_rect(r: Rect, dx: f64, dy: f64) -> Rect {
+    Rect::new(r.origin.x + dx, r.origin.y + dy, r.size.w - 2.0 * dx, r.size.h - 2.0 * dy)
+}
+
 extern "C" fn cg_display_service(_display: u32) -> u32 {
-    0
+    crate::shims::iokit::DISPLAY_SERVICE
 }
 extern "C" fn cg_key_state(_source: i32, _key: u16) -> bool {
     false
@@ -1676,7 +1703,7 @@ pub fn install() {
             "trackingAreas" => view_tracking_areas, "hitTest:" => view_hit_test, "mouse:inRect:" => view_mouse_in_rect,
             "isFlipped" => resp_no, "isOpaque" => resp_yes, "setAllowedTouchTypes:" => win_ignore1, "setNeedsDisplay:" => win_ignore1, "display" => win_ignore,
             "updateTrackingAreas" => win_ignore, "setAutoresizesSubviews:" => win_ignore1,
-            "setPostsFrameChangedNotifications:" => win_ignore1, "setLayer:" => win_ignore1, "layer" => app_zero,
+            "setPostsFrameChangedNotifications:" => win_ignore1, "setLayer:" => view_set_layer, "layer" => view_layer,
             "lockFocus" => win_ignore, "unlockFocus" => win_ignore, "viewDidMoveToWindow" => win_ignore,
             "setTranslatesAutoresizingMaskIntoConstraints:" => win_ignore1,
             "setPostsBoundsChangedNotifications:" => win_ignore1,
@@ -1723,7 +1750,7 @@ pub fn install() {
         "CALayer",
         object,
         8,
-        m! { "setContentsScale:" => win_ignore1, "setBackgroundColor:" => win_ignore1, "setFrame:" => layer_set_frame,
+        m! { "setContentsScale:" => win_ignore1, "contentsScale" => layer_contents_scale, "setBackgroundColor:" => win_ignore1, "setFrame:" => layer_set_frame,
              "addSublayer:" => win_ignore1, "setOpaque:" => win_ignore1, "setContents:" => win_ignore1,
              "setNeedsDisplay" => win_ignore, "removeFromSuperlayer" => win_ignore, "setHidden:" => win_ignore1 },
         m! { "layer" => layer_new },
@@ -1733,6 +1760,7 @@ pub fn install() {
     controls::install();
     webview::install();
     runloop::install();
+    crate::metal::install();
 
     let mut strings = STRINGS.lock().unwrap();
     for (sym, text) in [
@@ -1754,6 +1782,11 @@ extern "C" fn layer_new(cls: Id, _: Sel) -> Id {
     autorelease(create_instance(cls as *mut Class))
 }
 extern "C" fn layer_set_frame(_this: Id, _: Sel, _r: Rect) {}
+/// The main window's backing scale (layers here are not tied to a window).
+extern "C" fn layer_contents_scale(_this: Id, _: Sel) -> f64 {
+    let w = WINDOWS_BY_SDL.lock().unwrap().first().map_or(0, |w| w.1);
+    if w != 0 { backing_scale(w) } else { 1.0 }
+}
 
 // ---- Carbon keyboard layout -----------------------------------------------------------------
 
@@ -1862,7 +1895,7 @@ macro_rules! table {
 pub fn symbols() -> Vec<(&'static str, usize)> {
     crate::objc::foundation::init();
     let mut t = table! {
-        "_NSApplicationMain" => ns_application_main, "_NSRectFill" => ns_rect_fill,
+        "_NSApplicationMain" => ns_application_main, "_NSRectFill" => ns_rect_fill, "_NSInsetRect" => ns_inset_rect,
         "_CGAssociateMouseAndMouseCursorPosition" => cg_associate_mouse, "_CGWarpMouseCursorPosition" => cg_warp,
         "_CGMainDisplayID" => cg_main_display, "_CGDisplayBounds" => cg_display_bounds,
         "_CGDisplayScreenSize" => cg_display_screen_size,

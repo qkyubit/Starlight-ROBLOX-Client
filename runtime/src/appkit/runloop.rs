@@ -482,6 +482,17 @@ macro_rules! m {
 }
 
 pub fn install() {
+    // NSRunLoop: a shared main run loop object (display links and timers are added to it; we run one loop).
+    static MAIN_RUN_LOOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    extern "C" fn run_loop_main(_: Id, _: Sel) -> Id {
+        *MAIN_RUN_LOOP.get_or_init(|| create_instance(class_named("NSRunLoop").unwrap()))
+    }
+    if class_named("NSRunLoop").is_none() {
+        define_class("NSRunLoop", class_named("NSObject"), 8, &[], &[
+            ("mainRunLoop", run_loop_main as *const () as usize),
+            ("currentRunLoop", run_loop_main as *const () as usize),
+        ]);
+    }
     define_class(
         "NSTimer",
         class_named("NSObject"),

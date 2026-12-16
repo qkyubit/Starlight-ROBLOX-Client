@@ -270,6 +270,7 @@ fn build() -> HashMap<&'static str, usize> {
     t.extend(mach::symbols());
     t.extend(audio::symbols());
     t.extend(iokit::symbols());
+    t.extend(crate::metal::symbols());
     t
 }
 
@@ -311,6 +312,7 @@ fn constant(symbol: &str) -> Option<usize> {
         || SUFFIXES.iter().any(|s| name.ends_with(s))
         || name.starts_with("AVMediaType")
         // AppKit/Foundation string constants: NSRunLoopCommonModes, NSDeviceSize, NSAppearanceNameAqua, ...
+        // (NS functions such as NSTemporaryDirectory or NSInsetRect must be implemented, not land here.)
         || name.starts_with("NS") && name.chars().nth(2).is_some_and(|c| c.is_ascii_uppercase());
     looks_constant.then(|| crate::objc::foundation::string_constant(name))
 }

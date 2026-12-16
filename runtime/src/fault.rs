@@ -207,14 +207,14 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
             let mut found = 0;
             for i in 0..2048 {
                 let at = rsp + i * 8;
-                // Stop at the end of the stack mapping (mincore fails on unmapped pages).
-                if at.is_multiple_of(4096) || i == 0 {
-                    let mut v = 0u8;
-                    if libc::mincore((at & !4095) as *mut libc::c_void, 4096, &mut v) != 0 {
-                        break;
-                    }
+                // Stop at the end of readable stack: process_vm_readv fails (EFAULT) on unmapped and
+                // PROT_NONE guard pages, where a plain read would fault inside this handler.
+                let mut word = 0usize;
+                let local = libc::iovec { iov_base: (&mut word as *mut usize).cast(), iov_len: 8 };
+                let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: 8 };
+                if libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) != 8 {
+                    break;
                 }
-                let word = *(at as *const usize);
                 // __TEXT of RobloxPlayer: link addresses 0x1_0000_0000..0x1_02a0_0000.
                 let text = (0x1_0000_1000 + g.slide as usize)..(0x1_02a0_0000 + g.slide as usize);
                 if (g.lo..g.hi).contains(&word) && text.contains(&word) && found < 16 {

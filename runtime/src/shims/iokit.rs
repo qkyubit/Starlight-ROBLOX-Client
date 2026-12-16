@@ -64,7 +64,60 @@ extern "C" fn notification_port_create(_port: u32) -> usize {
     static PORT: u64 = 0;
     &PORT as *const u64 as usize
 }
-extern "C" fn registry_properties(_entry: u32, props: *mut usize, _alloc: usize, _options: u32) -> i32 {
+/// The display's framebuffer service (what CGDisplayIOServicePort returns). Its one property,
+/// IOFBMemorySize, is how Roblox learns the video memory size: without it Roblox assumed
+/// 64 MB, which cut its texture budget and graphics features on a 16 GB GPU.
+pub const DISPLAY_SERVICE: u32 = 0x5354_4c44;
+
+/// Video memory in bytes: STARLIGHT_VRAM_MB, else what the driver reports (NVIDIA's
+/// GL_NVX_gpu_memory_info on the current context; amdgpu's sysfs total), else 4 GiB.
+pub fn vram_bytes() -> i64 {
+    static FOUND: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    if let Some(&v) = FOUND.get() {
+        return v;
+    }
+    if let Some(mb) = std::env::var("STARLIGHT_VRAM_MB").ok().and_then(|v| v.parse::<i64>().ok()).filter(|&v| v > 0) {
+        return *FOUND.get_or_init(|| mb << 20);
+    }
+    // GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, in KiB; needs a current context (Roblox asks
+    // right after creating its own). glGetError clears the error if the extension is absent.
+    if let (Some(get), Some(err)) = (crate::appkit::gl::gl_symbol("glGetIntegerv"), crate::appkit::gl::gl_symbol("glGetError")) {
+        let get: extern "C" fn(u32, *mut i32) = unsafe { std::mem::transmute(get) };
+        let err: extern "C" fn() -> u32 = unsafe { std::mem::transmute(err) };
+        let mut kib = 0;
+        get(0x9047, &mut kib);
+        if err() == 0 && kib > 0 {
+            return *FOUND.get_or_init(|| i64::from(kib) << 10);
+        }
+    }
+    let sysfs = std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().find_map(|e| {
+        std::fs::read_to_string(e.path().join("device/mem_info_vram_total")).ok()?.trim().parse::<i64>().ok().filter(|&v| v > 0)
+    });
+    match sysfs {
+        Some(v) => *FOUND.get_or_init(|| v),
+        None => 4 << 30, // not cached: a later call with a GL context may do better
+    }
+}
+fn registry_value(entry: u32, key: &str) -> Option<Id> {
+    (entry == DISPLAY_SERVICE && key == "IOFBMemorySize").then(|| crate::objc::collections::number(crate::objc::collections::Num::Int(vram_bytes())))
+}
+/// IORegistryEntryCreateCFProperty: a +1 CFTypeRef, or NULL.
+extern "C" fn registry_property(entry: u32, key: Id, _alloc: usize, _options: u32) -> Id {
+    if key == 0 {
+        return 0;
+    }
+    registry_value(entry, &crate::objc::foundation::string(key)).unwrap_or(0)
+}
+extern "C" fn registry_properties(entry: u32, props: *mut usize, _alloc: usize, _options: u32) -> i32 {
+    if entry == DISPLAY_SERVICE {
+        let size = registry_value(entry, "IOFBMemorySize").unwrap_or(0);
+        let key = crate::objc::foundation::nsstring("IOFBMemorySize");
+        let d = crate::objc::collections::dictionary_from(&[(key, size)], "NSMutableDictionary");
+        release(key);
+        release(size);
+        unsafe { *props = d };
+        return SUCCESS;
+    }
     unsafe { *props = 0 };
     NOT_FOUND
 }
@@ -105,11 +158,27 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_IOObjectIsEqualTo" => object_is_equal, "_IONotificationPortCreate" => notification_port_create,
         "_IONotificationPortDestroy" => ignore, "_IONotificationPortGetMachPort" => null,
         "_IODispatchCalloutFromMessage" => ignore, "_IORegistryEntryCreateCFProperties" => registry_properties,
+        "_IORegistryEntryCreateCFProperty" => registry_property,
         "_IORegistryEntryGetParentEntry" => registry_parent,
         "_IOPSCopyPowerSourcesInfo" => ps_null, "_IOPSCopyPowerSourcesList" => ps_null,
         "_IOPSNotificationCreateRunLoopSource" => ps_null, "_IOPSGetTimeRemainingEstimate" => ps_time_remaining,
         "_SCPreferencesCreate" => sc_create, "_SCPreferencesGetValue" => sc_null,
         "_SCDynamicStoreCreate" => sc_create, "_SCDynamicStoreCopyValue" => sc_null,
         "_MTLCreateSystemDefaultDevice" => ps_null, "_MTLCopyAllDevices" => ps_null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn display_reports_video_memory() {
+        crate::objc::foundation::init();
+        // SAFETY of the env change: only this test reads STARLIGHT_VRAM_MB.
+        unsafe { std::env::set_var("STARLIGHT_VRAM_MB", "16384") };
+        let key = crate::objc::foundation::nsstring("IOFBMemorySize");
+        let n = super::registry_property(super::DISPLAY_SERVICE, key, 0, 0);
+        assert_ne!(n, 0);
+        assert_eq!(crate::objc::collections::num(n).into_f64() as i64, 16384 << 20);
+        assert_eq!(super::registry_property(1, key, 0, 0), 0, "other services have no properties");
     }
 }
