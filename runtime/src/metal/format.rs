@@ -25,6 +25,10 @@ pub fn pixel(f: u64) -> Option<(u32, u32, u32)> {
     })
 }
 
+/// Integer (Uint/Sint) colour formats.
+pub fn is_integer(f: u64) -> bool {
+    matches!(f, 13 | 14 | 23 | 24 | 33 | 34 | 53 | 54 | 55 | 63 | 64 | 73 | 74 | 91 | 103 | 104 | 105 | 113 | 114 | 123 | 124 | 125)
+}
 pub fn is_depth(f: u64) -> bool {
     matches!(f, 250 | 252 | 255 | 260)
 }

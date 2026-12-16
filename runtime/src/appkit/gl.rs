@@ -301,24 +301,12 @@ extern "C" fn ctx_flush(this: Id, _: Sel) {
     unsafe { sdl::SDL_GL_SwapWindow(ctx(this).window) };
 }
 
-/// Debug hooks, off unless set: STARLIGHT_FPS=1 prints presented frames per second;
-/// STARLIGHT_DUMP_FRAME=N writes frame N's back buffer to $STARLIGHT_DUMP_PATH (PPM);
-/// STARLIGHT_DUMP_AT=S writes the first frame presented S seconds after the first one.
-fn frame_hooks(window: *mut sdl::Window) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// STARLIGHT_FPS=1: every 5 s, the presented frame rate and frame-time spread (GL and Metal presents call it).
+pub fn fps_tick(n: u64) {
     static WINDOW_START: std::sync::Mutex<Option<(f64, u64)>> = std::sync::Mutex::new(None);
     // Frame intervals (ms) of the current 5 s window, and the previous present time.
     static INTERVALS: std::sync::Mutex<(Vec<f32>, f64)> = std::sync::Mutex::new((Vec::new(), 0.0));
     static FPS: OnceLock<bool> = OnceLock::new();
-    static DUMP: OnceLock<Option<u64>> = OnceLock::new();
-    static DUMP_AT: OnceLock<Option<f64>> = OnceLock::new();
-    static FIRST: OnceLock<f64> = OnceLock::new();
-    static DUMPED_AT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let n = FRAMES.fetch_add(1, Relaxed) + 1;
-    let first = *FIRST.get_or_init(super::runloop::now);
-    let due_at = DUMP_AT.get_or_init(|| std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok()))
-        .is_some_and(|at| super::runloop::now() - first >= at && !DUMPED_AT.swap(true, Relaxed));
     if *FPS.get_or_init(|| std::env::var_os("STARLIGHT_FPS").is_some()) {
         let t = super::runloop::now();
         let mut w = WINDOW_START.lock().unwrap();
@@ -343,6 +331,23 @@ fn frame_hooks(window: *mut sdl::Window) {
             *w = Some((t, n));
         }
     }
+}
+
+/// Debug hooks, off unless set: STARLIGHT_FPS=1 prints presented frames per second;
+/// STARLIGHT_DUMP_FRAME=N writes frame N's back buffer to $STARLIGHT_DUMP_PATH (PPM);
+/// STARLIGHT_DUMP_AT=S writes the first frame presented S seconds after the first one.
+fn frame_hooks(window: *mut sdl::Window) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static DUMP: OnceLock<Option<u64>> = OnceLock::new();
+    static DUMP_AT: OnceLock<Option<f64>> = OnceLock::new();
+    static FIRST: OnceLock<f64> = OnceLock::new();
+    static DUMPED_AT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let n = FRAMES.fetch_add(1, Relaxed) + 1;
+    let first = *FIRST.get_or_init(super::runloop::now);
+    let due_at = DUMP_AT.get_or_init(|| std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok()))
+        .is_some_and(|at| super::runloop::now() - first >= at && !DUMPED_AT.swap(true, Relaxed));
+    fps_tick(n);
     if due_at || *DUMP.get_or_init(|| std::env::var("STARLIGHT_DUMP_FRAME").ok().and_then(|v| v.parse().ok())) == Some(n) {
         let (mut w, mut h) = (0, 0);
         unsafe { sdl::SDL_GetWindowSizeInPixels(window, &mut w, &mut h) };

@@ -139,6 +139,8 @@ pub struct CmdBuf {
     pub completed: Vec<Id>,
     pub scheduled: Vec<Id>,
     pub presents: Vec<Id>,
+    /// Acquire semaphores of the drawables it renders into.
+    pub waits: Vec<u64>,
     pub status: u64,
     pub value: u64,
     /// Transient resources (setBytes copies, attachment views) freed after completion.
@@ -157,7 +159,7 @@ extern "C" fn queue_command_buffer(this: Id, _: Sel) -> Id {
     begin(g, pool.1);
     let obj = new_of("StarlightMTLCommandBuffer");
     g.open_command_buffer(obj);
-    set_state(obj, CmdBuf { pool, cmd: pool.1, completed: Vec::new(), scheduled: Vec::new(), presents: Vec::new(), status: 1, value: 0,
+    set_state(obj, CmdBuf { pool, cmd: pool.1, completed: Vec::new(), scheduled: Vec::new(), presents: Vec::new(), waits: Vec::new(), status: 1, value: 0,
                             transient: Vec::new(), queue: this });
     autorelease(obj)
 }
@@ -192,12 +194,12 @@ extern "C" fn cb_commit(this: Id, _: Sel) {
     if c.status >= 2 {
         return;
     }
-    let mut waits = Vec::new();
+    let mut waits: Vec<_> = c.waits.drain(..).map(|s| (s, gpu::STAGE_ALL_COMMANDS)).collect();
     let mut signals = Vec::new();
     let mut presents = Vec::new();
     for &d in &c.presents {
         if let Some(p) = super::layer::prepare_present(g, c.cmd, d) {
-            waits.push((p.acquired, gpu::STAGE_ALL_COMMANDS));
+            waits.extend(p.acquired.map(|s| (s, gpu::STAGE_ALL_COMMANDS)));
             signals.push(p.rendered);
             presents.push(p);
         }
@@ -231,6 +233,24 @@ extern "C" fn cb_commit(this: Id, _: Sel) {
         release(obj);
     }));
 }
+/// -[CAMetalDrawable present]: the layout change and present in a submission of their own. Queue order puts it
+/// after the command buffers already committed, which is when Metal presents too.
+pub fn present_now(drawable: Id) {
+    let g = gpu();
+    let p = take_pool(g);
+    begin(g, p.1);
+    let Some(pr) = super::layer::prepare_present(g, p.1, drawable) else {
+        call!(g.f, end_command_buffer(p.1));
+        give_pool(g, p);
+        return;
+    };
+    call!(g.f, end_command_buffer(p.1));
+    let waits: Vec<_> = pr.acquired.map(|s| (s, gpu::STAGE_ALL_COMMANDS)).into_iter().collect();
+    let value = g.submit(&[p.1], &waits, &[pr.rendered]);
+    super::layer::present(g, pr, value);
+    g.after(value, Box::new(move || give_pool(gpu(), p)));
+}
+
 extern "C" fn cb_wait(this: Id, _: Sel) {
     let c = cb(this);
     if c.status >= 2 {
@@ -318,13 +338,13 @@ fn attachment_view(g: &Gpu, c: &mut CmdBuf, tex: Id, level: u64, slice: u64) -> 
     Some((view, t))
 }
 
+/// Metal's DontCare load/store actions keep the contents on the Intel/AMD Macs we report (immediate-mode GPUs), and
+/// Roblox relies on it: it resolves its MSAA scene with storeAction MultisampleResolve and later loads the MSAA
+/// target again. So DontCare loads and every store keep the data (STORE costs nothing extra on desktop GPUs).
 fn load_op(a: u64) -> u32 {
-    match a {
-        1 => 0, // Load
-        2 => 1, // Clear
-        _ => 2, // DontCare
-    }
+    if a == 2 { 1 } else { 0 } // Clear, else Load
 }
+const STORE: u32 = 0;
 
 extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
     let g = gpu();
@@ -339,17 +359,20 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
         let ab = bag(a);
         let mut info = RenderingAttachmentInfo { image_layout: GENERAL, ..Default::default() };
         if let Some((view, t)) = attachment_view(g, c, ab.o("texture"), ab.u("level"), ab.u("slice")) {
-            super::layer::first_use(g, c.cmd, ab.o("texture"));
+            if let Some(s) = super::layer::first_use(g, c.cmd, ab.o("texture")) {
+                c.waits.push(s);
+            }
             let l = ab.u("level") as u32;
             w = w.min((t.width >> l).max(1));
             h = h.min((t.height >> l).max(1));
             info.image_view = view;
             info.load_op = load_op(ab.u("loadAction"));
             let store = ab.u("storeAction");
-            info.store_op = if store == 0 || store == 2 { 1 } else { 0 };
+            info.store_op = STORE;
             if store == 2 || store == 3 {
                 if let Some((rv, _)) = attachment_view(g, c, ab.o("resolveTexture"), ab.u("resolveLevel"), ab.u("resolveSlice")) {
-                    info.resolve_mode = 4; // AVERAGE (float formats; integer formats would need SAMPLE_ZERO)
+                    // AVERAGE for float/normalized formats; integer formats only allow SAMPLE_ZERO (Metal's too).
+                    info.resolve_mode = if format::is_integer(t.format) { 1 } else { 2 };
                     info.resolve_image_view = rv;
                     info.resolve_image_layout = GENERAL;
                 }
@@ -374,8 +397,7 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
             }
             info.image_view = view;
             info.load_op = load_op(ab.u("loadAction"));
-            let store = ab.u("storeAction");
-            info.store_op = if store == 0 || store == 2 { 1 } else { 0 };
+            info.store_op = STORE;
             info.clear_value.depth_stencil = ClearDepthStencilValue { depth: ab.f("clearDepth") as f32, stencil: ab.u("clearStencil") as u32 };
             let l = ab.u("level") as u32;
             w = w.min((t.width >> l).max(1));
@@ -802,7 +824,12 @@ extern "C" fn be_texture_to_texture(this: Id, _: Sel, src: Id, ss: u64, sl: u64,
     let c = ImageCopy {
         src_subresource: sub(s, ss, sl), src_offset: Offset3D { x: so.w as i32, y: so.h as i32, z: so.d as i32 },
         dst_subresource: sub(d, ds, dl), dst_offset: Offset3D { x: d_o.w as i32, y: d_o.h as i32, z: d_o.d as i32 },
-        extent: Extent3D { width: size.w as u32, height: size.h as u32, depth: size.d.max(1) as u32 },
+        // Metal gives block-rounded sizes for compressed mips smaller than a block; Vulkan wants the mip edge.
+        extent: Extent3D {
+            width: (size.w as u32).min((s.width >> sl).max(1).saturating_sub(so.w as u32)).min((d.width >> dl).max(1).saturating_sub(d_o.w as u32)),
+            height: (size.h as u32).min((s.height >> sl).max(1).saturating_sub(so.h as u32)).min((d.height >> dl).max(1).saturating_sub(d_o.h as u32)),
+            depth: size.d.max(1) as u32,
+        },
     };
     call!(gpu().f, cmd_copy_image(enc(this).cmd, s.image, GENERAL, d.image, GENERAL, 1, &c));
     global_barrier(gpu(), enc(this).cmd);

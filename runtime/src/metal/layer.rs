@@ -1,6 +1,8 @@
 //! CAMetalLayer and CAMetalDrawable on a Vulkan swapchain of the view's SDL window. nextDrawable acquires a
-//! swapchain image (its texture is a borrowed StarlightMTLTexture); presentDrawable: on a command buffer makes
-//! the commit wait for the acquire, move the image to PRESENT_SRC and present after the submission.
+//! swapchain image (its texture is a borrowed StarlightMTLTexture). The first command buffer that renders into
+//! it waits for the acquire. presentDrawable: on a command buffer moves the image to PRESENT_SRC in that buffer
+//! and presents after its submission; a bare -[CAMetalDrawable present] (Roblox's way) does the same in a
+//! small submission of its own, queued after everything committed before it.
 
 use super::gpu::{self, Gpu, call, gpu};
 use super::objects::{Texture, bag, make_view, new_of, texture};
@@ -29,16 +31,17 @@ struct Swapchain {
     rendered: Vec<u64>,
     /// Per image: still UNDEFINED/PRESENT since acquire (the first encoder moves it to GENERAL).
     fresh: Vec<bool>,
+    /// Per image: the acquire semaphore no submission has waited on yet.
+    waiting: Vec<Option<u64>>,
 }
 
 struct Drawable {
     layer: Id,
     index: u32,
-    acquired: u64,
 }
 
 pub struct Present {
-    pub acquired: u64,
+    pub acquired: Option<u64>,
     pub rendered: u64,
     swapchain: u64,
     index: u32,
@@ -55,6 +58,21 @@ fn dump_due() -> bool {
     let now = crate::appkit::runloop::now();
     let start = *START.get_or_init(|| now);
     now - start >= at && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Under `renderdoccmd capture`, the dump also captures the next frame (RENDERDOC_API_1_1_0::TriggerCapture).
+fn renderdoc_trigger() {
+    let get = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"RENDERDOC_GetAPI".as_ptr()) };
+    if get.is_null() {
+        return;
+    }
+    let get: extern "C" fn(i32, *mut *const usize) -> i32 = unsafe { std::mem::transmute(get) };
+    let mut api: *const usize = std::ptr::null();
+    if get(10100, &mut api) == 1 && !api.is_null() {
+        let trigger: extern "C" fn() = unsafe { std::mem::transmute(*api.add(15)) };
+        trigger();
+        eprintln!("starlight-rt: RenderDoc capture triggered");
+    }
 }
 
 pub fn write_dump(b: &super::objects::Buffer, w: u32, h: u32) {
@@ -182,7 +200,7 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, old: Option<Swapchain>) -> 
     let rendered = (0..ni).map(|_| semaphore(g)).collect();
     eprintln!("starlight-rt: Metal swapchain {}x{} format {vkf} mode {mode} images {ni}", extent.width, extent.height);
     Some(Swapchain { surface, swapchain, format: pf, width: extent.width, height: extent.height, requested: (size_w, size_h), textures, acquire, next_acquire: 0,
-                     rendered, fresh: vec![true; ni as usize] })
+                     rendered, fresh: vec![true; ni as usize], waiting: vec![None; ni as usize] })
 }
 
 fn retire_swapchain(g: &Gpu, sc: Swapchain, surface_too: bool) {
@@ -222,8 +240,9 @@ extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
             // VK_SUCCESS / VK_SUBOPTIMAL_KHR
             sc.next_acquire = (sc.next_acquire + 1) % sc.acquire.len();
             sc.fresh[index as usize] = true;
+            sc.waiting[index as usize] = Some(sem);
             let d = new_of("StarlightCAMetalDrawable");
-            set_state(d, Drawable { layer: retain(this), index, acquired: sem });
+            set_state(d, Drawable { layer: retain(this), index });
             return autorelease(d);
         }
         if super::objects::debug() {
@@ -242,11 +261,12 @@ impl Drop for Drawable {
     }
 }
 
-/// Before the first encoder renders into a just-acquired swapchain image: UNDEFINED → GENERAL.
-pub fn first_use(g: &Gpu, cmd: usize, tex: Id) {
-    let Some(t) = texture(tex) else { return };
+/// Before the first encoder renders into a just-acquired swapchain image: UNDEFINED → GENERAL. Returns the
+/// acquire semaphore the command buffer must wait on.
+pub fn first_use(g: &Gpu, cmd: usize, tex: Id) -> Option<u64> {
+    let t = texture(tex)?;
     if !t.borrowed {
-        return;
+        return None;
     }
     let image = t.image;
     // Find the swapchain owning it.
@@ -256,10 +276,12 @@ pub fn first_use(g: &Gpu, cmd: usize, tex: Id) {
                 if sc.fresh[i] {
                     super::encode::image_barrier(g, cmd, image, 1, 0, 1);
                     sc.fresh[i] = false;
+                    return sc.waiting[i].take();
                 }
             }
         }
     }
+    None
 }
 
 static LAYERS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -276,6 +298,7 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     let old = if sc.fresh[d.index as usize] { 0 } else { 1 };
     let mut dump = None;
     if old == 1 && dump_due() {
+        renderdoc_trigger();
         let b = super::objects::make_buffer(g, sc.width as u64 * sc.height as u64 * 4, 0x2, true);
         super::encode::global_barrier(g, cmd);
         let region = BufferImageCopy {
@@ -288,10 +311,12 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     }
     super::encode::image_barrier(g, cmd, image, 1, old, 1000001002);
     sc.fresh[d.index as usize] = false;
-    Some(Present { acquired: d.acquired, rendered: sc.rendered[d.index as usize], swapchain: sc.swapchain, index: d.index, dump })
+    Some(Present { acquired: sc.waiting[d.index as usize].take(), rendered: sc.rendered[d.index as usize], swapchain: sc.swapchain, index: d.index, dump })
 }
 
 pub fn present(g: &Gpu, mut p: Present, value: u64) {
+    static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::appkit::gl::fps_tick(FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
     if let Some((b, w, h)) = p.dump.take() {
         g.after(value, Box::new(move || write_dump(&b, w, h)));
     }
@@ -316,8 +341,8 @@ extern "C" fn drawable_texture(this: Id, _: Sel) -> Id {
 extern "C" fn drawable_layer(this: Id, _: Sel) -> Id {
     state::<Drawable>(this).map_or(0, |d| d.layer)
 }
-extern "C" fn drawable_present(_: Id, _: Sel) {
-    // A bare -present (without a command buffer) is not used by Roblox.
+extern "C" fn drawable_present(this: Id, _: Sel) {
+    super::encode::present_now(this);
 }
 extern "C" fn drawable_id(this: Id, _: Sel) -> u64 {
     state::<Drawable>(this).map_or(0, |d| d.index as u64)

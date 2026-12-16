@@ -154,7 +154,7 @@ impl Gpu {
         opt!(sampler_anisotropy, depth_clamp, fill_mode_non_solid, independent_blend, texture_compression_bc,
              image_cube_array, shader_storage_image_write_without_format, shader_storage_image_read_without_format,
              depth_bias_clamp, fragment_stores_and_atomics, vertex_pipeline_stores_and_atomics, full_draw_index_uint32,
-             occlusion_query_precise, sample_rate_shading, dual_src_blend);
+             occlusion_query_precise, sample_rate_shading, dual_src_blend, shader_int64, shader_int16, shader_float64);
         f2.features = want;
         let host_image_copy = host_image_copy && hic.host_image_copy != 0;
         if !host_image_copy {
