@@ -54,6 +54,7 @@ mtu_target = "1.1.1.1"
 
 # Extra environment for the runtime; overrides Starlight's defaults (see `starlight env`).
 [env]
+# STARLIGHT_METAL = "0"   # Roblox's OpenGL renderer instead of Metal (one run: --gl)
 "#;
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -294,6 +295,8 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         // A framework call the runtime lacks logs and returns 0 instead of stopping the game.
         ("STARLIGHT_UNRESOLVED", "log".into()),
         ("STARLIGHT_BLOCK_HOSTS", hosts.join(",")),
+        // Roblox's Metal renderer on Vulkan (full effects tier); "0" falls back to its OpenGL path.
+        ("STARLIGHT_METAL", "1".into()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -381,11 +384,12 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Per-run options: `ff=Name=Value,...` and `--no-fps-cap`.
+/// Per-run options: `ff=Name=Value,...`, `--no-fps-cap` and `--gl`.
 #[derive(Default, Debug, PartialEq)]
 struct RunOptions {
     flags: BTreeMap<String, String>,
     no_fps_cap: bool,
+    gl: bool,
 }
 fn parse_options<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, RunOptions)> {
     let (mut rest, mut opts) = (Vec::new(), RunOptions::default());
@@ -402,6 +406,8 @@ fn parse_options<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, RunOptions)> {
             }
         } else if a == "--no-fps-cap" {
             opts.no_fps_cap = true;
+        } else if a == "--gl" {
+            opts.gl = true;
         } else {
             rest.push(a);
         }
@@ -469,6 +475,9 @@ fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()
     if opts.no_fps_cap {
         // Roblox also paces to the screen refresh it is told about (see the runtime's STARLIGHT_DISPLAY_HZ).
         cmd.env("STARLIGHT_DISPLAY_HZ", "9999");
+    }
+    if opts.gl {
+        cmd.env("STARLIGHT_METAL", "0");
     }
     if let Some(url) = url {
         cmd.args(["--url", &url]);
@@ -579,11 +588,12 @@ fn unregister() -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: starlight [launch] [PLACE_ID|LINK] [ff=Name=Value,...] [--no-fps-cap]
+const USAGE: &str = "usage: starlight [launch] [PLACE_ID|LINK] [ff=Name=Value,...] [--no-fps-cap] [--gl]
        starlight <command>
   (no command)            start Roblox; with a place ID or roblox:// / roblox-player: link, join it
     ff=Name=Value,...     FastFlags for this run (allowlisted ones only)
     --no-fps-cap          lift Roblox's frame-rate cap for this run
+    --gl                  use Roblox's OpenGL renderer instead of Metal for this run
   install | update        install or update the macOS Roblox player
   flags                   write FastFlags from the config into the client
   mtu [HOST]              probe the path MTU and remember it
@@ -644,9 +654,9 @@ mod tests {
         let play = "roblox-player:1+launchmode:play+launchtime:1+placelauncherurl:https%3A%2F%2Fwww.roblox.com%2FGame%2FPlaceLauncher.ashx%3Frequest%3DRequestGameJob%26browserTrackerId%3D7%26placeId%3D42%26gameId%3Dabc-123%26isPlayTogetherGame%3Dfalse+browsertrackerid:7";
         assert_eq!(web_launch(play).as_deref(), Some("roblox://experiences/start?placeId=42&gameInstanceId=abc-123"));
         assert_eq!(web_launch("roblox-player:1+launchmode:app"), None);
-        let (rest, opts) = parse_options(&["113", "ff=DFIntTextureQualityOverride=3,FFlagDebugSkyGray=TRUE", "--no-fps-cap"]).unwrap();
+        let (rest, opts) = parse_options(&["113", "ff=DFIntTextureQualityOverride=3,FFlagDebugSkyGray=TRUE", "--no-fps-cap", "--gl"]).unwrap();
         assert_eq!(rest, ["113"]);
-        assert!(opts.no_fps_cap);
+        assert!(opts.no_fps_cap && opts.gl);
         assert_eq!(opts.flags.get("FFlagDebugSkyGray").map(String::as_str), Some("True"));
         assert_eq!(opts.flags.get("DFIntTextureQualityOverride").map(String::as_str), Some("3"));
         assert!(parse_options(&["ff=NoValue"]).is_err());
