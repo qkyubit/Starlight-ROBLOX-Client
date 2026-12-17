@@ -34,18 +34,57 @@ button, input, select { font: inherit; color: inherit; }
 }
 body.maximized .window { border-radius: 0; border: 0; }
 
-/* Star field: two layers of tiny dots drifting and twinkling. */
-.stars, .stars::after { position: absolute; inset: -50%; pointer-events: none;
+/* Star field: three tiled layers of tiny dots; the top one twinkles. The two pseudo-element layers ride on .stars
+   and drift back against it, so they move the same way more slowly (parallax). Each animation moves exactly one
+   tile, so it loops seamlessly; the 400 px margin and positive back-drift keep layer edges outside any window size. Only transform and
+   opacity animate: the GPU composites the layers without repainting them. */
+.stars, .stars::before, .stars::after { position: absolute; inset: -400px; pointer-events: none; will-change: transform; }
+.stars { background-size: 400px 260px; animation: drift 45s linear infinite; opacity: .6;
   background-image:
-    radial-gradient(1px 1px at 20px 30px, #fff9, transparent),
-    radial-gradient(1px 1px at 120px 80px, #cbd6ff99, transparent),
-    radial-gradient(1.5px 1.5px at 200px 160px, #ffffffb0, transparent),
-    radial-gradient(1px 1px at 300px 40px, #b9c6ff88, transparent),
-    radial-gradient(1px 1px at 360px 220px, #fff8, transparent);
-  background-size: 400px 260px; animation: drift 180s linear infinite; opacity: .55; }
-.stars::after { content: ""; inset: 0; background-size: 260px 330px; animation: twinkle 6s ease-in-out infinite alternate; opacity: .6; }
+    radial-gradient(1.5px 1.5px at 165px 70px, #ffe9d699, transparent),
+    radial-gradient(1px 1px at 37px 43px, #b9c6ff99, transparent),
+    radial-gradient(1px 1px at 259px 99px, #ffffff99, transparent),
+    radial-gradient(1px 1px at 222px 194px, #ffffffb0, transparent),
+    radial-gradient(1.5px 1.5px at 46px 197px, #ffffff99, transparent),
+    radial-gradient(1px 1px at 114px 28px, #e6dcffe6, transparent),
+    radial-gradient(1px 1px at 25px 102px, #ffffffb0, transparent),
+    radial-gradient(1px 1px at 148px 194px, #cbd6ff99, transparent),
+    radial-gradient(1.5px 1.5px at 292px 142px, #e6dcffb0, transparent),
+    radial-gradient(1px 1px at 52px 87px, #b9c6ff99, transparent),
+    radial-gradient(1px 1px at 280px 29px, #e6dcff99, transparent),
+    radial-gradient(1px 1px at 316px 95px, #ffe9d6e6, transparent),
+    radial-gradient(1.5px 1.5px at 397px 145px, #ffe9d6e6, transparent),
+    radial-gradient(1px 1px at 185px 139px, #cbd6ffb0, transparent); }
+.stars::before { content: ""; inset: 0; background-size: 300px 300px; animation: drift-b 90s linear infinite; opacity: .5;
+  background-image:
+    radial-gradient(1px 1px at 124px 37px, #e6dcffcc, transparent),
+    radial-gradient(1px 1px at 268px 230px, #b9c6ffe6, transparent),
+    radial-gradient(1px 1px at 147px 33px, #ffffffe6, transparent),
+    radial-gradient(1px 1px at 84px 159px, #cbd6ffe6, transparent),
+    radial-gradient(1px 1px at 215px 18px, #ffffffcc, transparent),
+    radial-gradient(1px 1px at 174px 162px, #e6dcffe6, transparent),
+    radial-gradient(1px 1px at 296px 211px, #ffffff99, transparent),
+    radial-gradient(1px 1px at 138px 220px, #ffffff99, transparent),
+    radial-gradient(1px 1px at 158px 268px, #ffe9d6cc, transparent),
+    radial-gradient(1px 1px at 197px 160px, #ffffffe6, transparent),
+    radial-gradient(1px 1px at 181px 78px, #e6dcff99, transparent),
+    radial-gradient(1px 1px at 252px 27px, #cbd6ffcc, transparent); }
+.stars::after { content: ""; inset: 0; background-size: 260px 300px; animation: drift-c 150s linear infinite, twinkle 4s ease-in-out infinite alternate;
+  background-image:
+    radial-gradient(1.5px 1.5px at 66px 114px, #ffe9d6e6, transparent),
+    radial-gradient(1px 1px at 254px 37px, #cbd6ffe6, transparent),
+    radial-gradient(1px 1px at 205px 255px, #b9c6ffb0, transparent),
+    radial-gradient(1px 1px at 220px 255px, #b9c6ffe6, transparent),
+    radial-gradient(1.5px 1.5px at 183px 176px, #cbd6ffb0, transparent),
+    radial-gradient(1px 1px at 42px 81px, #cbd6ffb0, transparent),
+    radial-gradient(1px 1px at 119px 5px, #ffe9d6b0, transparent),
+    radial-gradient(1px 1px at 134px 130px, #ffffffb0, transparent),
+    radial-gradient(1.5px 1.5px at 214px 248px, #b9c6ffcc, transparent),
+    radial-gradient(1px 1px at 64px 239px, #e6dcff99, transparent); }
 @keyframes drift { to { transform: translate(-400px, -260px); } }
-@keyframes twinkle { from { opacity: .15; } to { opacity: .7; } }
+@keyframes drift-b { to { transform: translate(300px, 300px); } }
+@keyframes drift-c { to { transform: translate(260px, 300px); } }
+@keyframes twinkle { from { opacity: .2; } to { opacity: .85; } }
 
 /* Title bar: the drag region is everything but the buttons. */
 .titlebar { position: relative; z-index: 2; height: 42px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 16px; flex: none; }

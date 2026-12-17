@@ -98,8 +98,8 @@ fn api() -> &'static Api {
 /// Loads GTK and WebKitGTK and initialises GTK (main thread). False when either is missing or there is no display.
 pub fn init() -> bool {
     API.get_or_init(|| unsafe {
-        // NVIDIA's driver often shows a blank page with WebKit's DMA-BUF renderer.
-        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 0);
+        // WebKit's DMA-BUF renderer is kept (GPU rendering): without it WebKit rasterises every frame on the CPU,
+        // a whole core while the star field animates. WEBKIT_DISABLE_DMABUF_RENDERER=1 still turns it off.
         if libc::dlopen(c"libwebkit2gtk-4.1.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null() {
             return None;
         }
@@ -151,7 +151,10 @@ impl Page {
             eprintln!("starlight: GUI send {message}");
         }
         // Messages before the page has loaded (window-state events at show) are dropped.
-        let script = CString::new(format!("window.starlight && starlight.receive({message})")).unwrap_or_default();
+        self.eval(&format!("window.starlight && starlight.receive({message})"));
+    }
+    fn eval(&self, script: &str) {
+        let script = CString::new(script).unwrap_or_default();
         let n = std::ptr::null_mut();
         unsafe { (api().webkit_web_view_evaluate_javascript)(self.view, script.as_ptr(), -1, std::ptr::null(), std::ptr::null(), n, n, n) };
     }
@@ -546,7 +549,12 @@ fn main_window(config: &Config) -> &'static Page {
             Err(e) => return page.send(&json!({ "error": e })),
         };
         match v["cmd"].as_str() {
-            Some("ready") => page.send(&json!({ "state": state(&config) })),
+            Some("ready") => {
+                page.send(&json!({ "state": state(&config) }));
+                if let Some(js) = std::env::var_os("STARLIGHT_DEBUG_GUI_JS") {
+                    page.eval(&js.to_string_lossy());
+                }
+            }
             Some("set") => match set_setting(v["key"].as_str().unwrap_or_default(), &v["value"]) {
                 Ok(c) => page.send(&json!({ "state": state(&c) })),
                 Err(e) => page.send(&json!({ "error": e })),
