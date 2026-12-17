@@ -43,6 +43,7 @@ mod appkit;
 mod fault;
 mod loader;
 mod objc;
+mod overlay;
 mod shims;
 #[allow(dead_code)] // some parsed fields are not consumed yet
 mod macho;
@@ -188,6 +189,7 @@ fn main() -> ExitCode {
                     guest_args.push(a.clone());
                 }
             }
+            overlay::start_control();
             load(path).map(|l| loader::run(&l, &guest_args))
         }
         _ => Err("usage: starlight-rt --imports [-v] <mach-o> | --binds <mach-o> | --load <mach-o> | --webview <url> | <mach-o> [--url URL]".into()),

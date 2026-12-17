@@ -295,8 +295,12 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     let d = state::<Drawable>(drawable)?;
     let l = layer(d.layer);
     let sc = l.sc.as_mut()?;
-    let image = texture(*sc.textures.get(d.index as usize)?)?.image;
+    let t = texture(*sc.textures.get(d.index as usize)?)?;
+    let image = t.image;
     let old = if sc.fresh[d.index as usize] { 0 } else { 1 };
+    if old == 1 {
+        super::overlay::draw(g, cmd, t.view, t.vk_format, sc.width, sc.height);
+    }
     let mut dump = None;
     if old == 1 && dump_due() {
         renderdoc_trigger();

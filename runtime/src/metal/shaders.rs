@@ -85,6 +85,24 @@ const BUILTINS: &[(&str, &str)] = &[
         imageStore(dst, ivec3(g+p.offset), vec4(float(h&0xffu)/255.0, float(h>>8)/255.0, 0.0, 0.0)); } }"),
 ];
 
+/// Starlight's own GLSL (`stage`: vert, frag, comp), compiled once with the system glslangValidator into the cache.
+pub fn glsl(name: &str, stage: &str, source: &str) -> Option<Vec<u32>> {
+    let c = cache();
+    let hash = super::objects::fnv1a(source.as_bytes());
+    let out = c.dir.join(format!("starlight-{name}-{hash:016x}.{stage}.spv"));
+    if !out.exists() {
+        let src = c.dir.join(format!("starlight-{name}-{hash:016x}.{stage}"));
+        std::fs::write(&src, source).ok()?;
+        let ok = std::process::Command::new("glslangValidator").args(["-V", "--target-env", "vulkan1.3", "-o"]).arg(&out).arg(&src)
+            .stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("starlight-rt: glslangValidator failed for {}", src.display());
+            return None;
+        }
+    }
+    read_spv(&out)
+}
+
 pub fn builtin(name: &str) -> Option<Function> {
     let body = BUILTINS.iter().find(|b| b.0 == name)?.1;
     let c = cache();

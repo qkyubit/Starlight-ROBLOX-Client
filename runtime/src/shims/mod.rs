@@ -85,7 +85,7 @@ const PASSTHROUGH: &[&str] = &[
     "vsnprintf", "sscanf", "__sprintf_chk", "__vsnprintf_chk", "printf", "puts", "fprintf",
     "vfprintf", "fputc", "fputs", "fwrite", "fread", "fgets", "fflush", "fclose", "feof",
     "ferror", "clearerr", "fileno", "fseek", "fseeko", "ftell", "ftello", "rewind", "setbuf",
-    "setvbuf", "fopen", "getenv", "setenv", "time", "difftime", "clock", "gmtime", "gmtime_r",
+    "setvbuf", "getenv", "setenv", "time", "difftime", "clock", "gmtime", "gmtime_r",
     "localtime", "localtime_r", "mktime", "timegm", "strftime", "localeconv",
     // files and time whose errors are all <= 34
     "close", "lseek", "access", "getcwd", "chdir", "mkdir", "unlink", "mprotect", "munmap",

@@ -106,12 +106,68 @@ fn check(r: c_int) -> c_int {
     r
 }
 
+// ---- mods ----------------------------------------------------------------------------------
+
+/// Mods (user's decision, 2026-12-17): files under $STARLIGHT_MODS mirror the app's `Contents/Resources/`
+/// (e.g. `content/sounds/ouch.ogg`). When Roblox opens or stats the original, it gets the mod instead; the
+/// client's own files stay untouched. Read once at start: a mod change applies on the next launch.
+static MODS: std::sync::LazyLock<std::collections::HashMap<Vec<u8>, std::ffi::CString>> = std::sync::LazyLock::new(|| {
+    let mut map = std::collections::HashMap::new();
+    if let Some(root) = std::env::var_os("STARLIGHT_MODS").map(std::path::PathBuf::from) {
+        collect_mods(&root, &root, &mut map);
+        if !map.is_empty() {
+            eprintln!("starlight-rt: {} mod file(s) from {}", map.len(), root.display());
+        }
+    }
+    map
+});
+fn collect_mods(root: &std::path::Path, dir: &std::path::Path, map: &mut std::collections::HashMap<Vec<u8>, std::ffi::CString>) {
+    use std::os::unix::ffi::OsStrExt;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_mods(root, &path, map);
+        } else if let (Ok(rel), Ok(full)) = (path.strip_prefix(root), std::ffi::CString::new(path.as_os_str().as_bytes())) {
+            map.insert(rel.as_os_str().as_bytes().to_vec(), full);
+        }
+    }
+}
+/// The mod replacing `path`, else `path` itself.
+fn modded(path: *const c_char) -> *const c_char {
+    if MODS.is_empty() || path.is_null() {
+        return path;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+    modded_rel(bytes).map_or(path, |m| m.as_ptr())
+}
+/// `…/X.app/Contents/Resources/content/a.ogg` → `content/a.ogg`.
+fn resources_rel(path: &[u8]) -> Option<&[u8]> {
+    const MARK: &[u8] = b"/Contents/Resources/";
+    let at = path.windows(MARK.len()).position(|w| w == MARK)?;
+    Some(&path[at + MARK.len()..])
+}
+fn modded_rel(path: &[u8]) -> Option<&'static std::ffi::CString> {
+    let found = MODS.get(resources_rel(path)?);
+    if found.is_some() && std::env::var_os("STARLIGHT_DEBUG_MODS").is_some() {
+        eprintln!("starlight-rt: mod for {}", String::from_utf8_lossy(path));
+    }
+    found
+}
+
 /// open() is variadic; the mode arrives in the third argument register either way.
 extern "C" fn open(path: *const c_char, flags: c_int, mode: libc::c_uint) -> c_int {
-    check(unsafe { libc::open(path, open_flags(flags), mode) })
+    check(unsafe { libc::open(modded(path), open_flags(flags), mode) })
 }
 extern "C" fn openat(fd: c_int, path: *const c_char, flags: c_int, mode: libc::c_uint) -> c_int {
-    check(unsafe { libc::openat(at_fd(fd), path, open_flags(flags), mode) })
+    check(unsafe { libc::openat(at_fd(fd), modded(path), open_flags(flags), mode) })
+}
+/// Host FILE*s, as the stdio passthroughs expect.
+extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+    let f = unsafe { libc::fopen(modded(path), mode) };
+    if f.is_null() {
+        fix_errno();
+    }
+    f
 }
 extern "C" fn unlinkat(fd: c_int, path: *const c_char, flags: c_int) -> c_int {
     check(unsafe { libc::unlinkat(at_fd(fd), path, at_flags(flags)) })
@@ -170,10 +226,10 @@ fn to_mac_stat(s: &libc::stat, out: *mut Stat) {
 }
 
 macro_rules! stat_fn {
-    ($name:ident($arg:ident: $t:ty) => $host:ident) => {
+    ($name:ident($arg:ident: $t:ty) => $host:ident($map:expr)) => {
         extern "C" fn $name($arg: $t, out: *mut Stat) -> c_int {
             let mut s: libc::stat = unsafe { std::mem::zeroed() };
-            let r = check(unsafe { libc::$host($arg, &mut s) });
+            let r = check(unsafe { libc::$host($map($arg), &mut s) });
             if r == 0 {
                 to_mac_stat(&s, out);
             }
@@ -181,9 +237,9 @@ macro_rules! stat_fn {
         }
     };
 }
-stat_fn!(stat(path: *const c_char) => stat);
-stat_fn!(lstat(path: *const c_char) => lstat);
-stat_fn!(fstat(fd: c_int) => fstat);
+stat_fn!(stat(path: *const c_char) => stat(modded));
+stat_fn!(lstat(path: *const c_char) => lstat(modded));
+stat_fn!(fstat(fd: c_int) => fstat(std::convert::identity));
 
 /// Darwin statvfs: two unsigned longs, six 32-bit counts, then fsid, flag, namemax.
 #[repr(C)]
@@ -964,6 +1020,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_mmap" => mmap,
         "__NSGetExecutablePath" => ns_get_executable_path,
         "_open" => open,
+        "_fopen" => fopen,
         "_openat" => openat,
         "_unlinkat" => unlinkat,
         "_fchmodat" => fchmodat,
@@ -1016,6 +1073,12 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mod_paths() {
+        let p = b"/d/RobloxPlayer.app/Contents/Resources/content/sounds/ouch.ogg";
+        assert_eq!(super::resources_rel(p), Some(&b"content/sounds/ouch.ogg"[..]));
+        assert_eq!(super::resources_rel(b"/d/RobloxPlayer.app/Contents/MacOS/RobloxPlayer"), None);
+    }
     #[test]
     fn flags_and_layouts() {
         assert_eq!(super::map_flags(0x1002), libc::MAP_ANONYMOUS | libc::MAP_PRIVATE);

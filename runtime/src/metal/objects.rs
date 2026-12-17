@@ -495,7 +495,7 @@ pub fn make_view(g: &Gpu, t: &Texture, format: u64, ty: u64, mips: (u32, u32), l
     view
 }
 
-extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
+pub extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
     let _t = slow("newTexture");
     let g = gpu();
     let d = bag(desc);

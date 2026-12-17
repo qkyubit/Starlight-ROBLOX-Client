@@ -6,6 +6,7 @@ mod format;
 mod gpu;
 mod layer;
 mod objects;
+mod overlay;
 mod pipeline;
 mod shaders;
 mod vk;

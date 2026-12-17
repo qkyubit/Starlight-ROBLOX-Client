@@ -1,10 +1,11 @@
 //! starlight: installs, configures and launches the macOS Roblox player under starlight-rt.
 //! Network and archive work shells out to curl, unzip, base64 and ping.
 
+mod session;
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, fs};
@@ -98,6 +99,11 @@ fn cache_dir() -> PathBuf {
 }
 fn config_path() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("config.toml")
+}
+/// Mods: files here mirror the client's `Contents/Resources/` (e.g. `content/sounds/ouch.ogg`); the runtime
+/// hands Roblox these instead of its own. The client stays untouched.
+fn mods_dir() -> PathBuf {
+    data_dir().join("mods")
 }
 fn current_app() -> PathBuf {
     data_dir().join("roblox/current").join(APP)
@@ -280,6 +286,7 @@ fn mtu(config: &Config, host: Option<&str>) -> Result<u32> {
 fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     let gl_cache = cache_dir().join("gl-shaders");
     let _ = fs::create_dir_all(&gl_cache);
+    let _ = fs::create_dir_all(mods_dir().join("content"));
     let mut hosts: Vec<&str> = config.block_hosts.iter().map(String::as_str).collect();
     if config.block_telemetry {
         hosts.extend(TELEMETRY_HOSTS);
@@ -297,6 +304,7 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         ("STARLIGHT_BLOCK_HOSTS", hosts.join(",")),
         // Roblox's Metal renderer on Vulkan (full effects tier); "0" falls back to its OpenGL path.
         ("STARLIGHT_METAL", "1".into()),
+        ("STARLIGHT_MODS", mods_dir().display().to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -492,8 +500,45 @@ fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()
             cmd.stderr(log);
         }
     }
-    let error = cmd.exec(); // only returns on failure
-    Err(format!("exec {:?}: {error}", cmd.get_program()))
+    run_game(config, cmd)
+}
+
+/// Runs the game and stays beside it: follows Roblox's log for session events and keeps the runtime's control
+/// socket (in-game toasts). Returns when the game exits.
+fn run_game(config: &Config, mut cmd: Command) -> Result<()> {
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR").map_or_else(cache_dir, PathBuf::from);
+    let socket = runtime_dir.join(format!("starlight-{}.sock", std::process::id()));
+    let control = match session::Control::listen(&socket) {
+        Ok(c) => {
+            cmd.env("STARLIGHT_CONTROL", &socket);
+            c
+        }
+        Err(e) => {
+            eprintln!("starlight: control socket {}: {e} (no in-game toasts)", socket.display());
+            session::Control::default()
+        }
+    };
+    let since = std::time::SystemTime::now();
+    let mut child = cmd.spawn().map_err(|e| format!("start {:?}: {e}", cmd.get_program()))?;
+    let debug = env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
+    let logs = guest_home(config).join("Library/Logs/Roblox");
+    session::watch(&logs, since, || matches!(child.try_wait(), Ok(None)), |event| {
+        let text = match &event {
+            session::Event::Joining { place, job } => format!("joining place {place} (server {job})"),
+            session::Event::Server { ip, port } => format!("server address {ip}:{port}"),
+            session::Event::Left => "left the game".to_owned(),
+        };
+        eprintln!("starlight: {text}");
+        if debug {
+            control.toast(&text, 10.0);
+        }
+    });
+    let _ = fs::remove_file(&socket);
+    match child.wait() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("the game exited: {s}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // ---- browser launch ---------------------------------------------------------------------------
@@ -620,7 +665,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         ["paths"] => {
-            println!("config  {}\ndata    {}\ncache   {}", config_path().display(), data_dir().display(), cache_dir().display());
+            println!("config  {}\ndata    {}\ncache   {}\nmods    {}", config_path().display(), data_dir().display(), cache_dir().display(), mods_dir().display());
             Ok(())
         }
         _ => Err(USAGE.into()),
