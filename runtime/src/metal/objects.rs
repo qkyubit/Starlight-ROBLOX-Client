@@ -16,6 +16,20 @@ pub fn debug() -> bool {
     *D.get_or_init(|| std::env::var("STARLIGHT_DEBUG_METAL").is_ok())
 }
 
+/// Debug timer: with STARLIGHT_DEBUG_METAL, logs calls that take longer than 4 ms.
+pub struct Slow(&'static str, std::time::Instant);
+impl Drop for Slow {
+    fn drop(&mut self) {
+        let ms = self.1.elapsed().as_secs_f64() * 1e3;
+        if ms > 4.0 {
+            eprintln!("starlight-rt: Metal: slow {} {ms:.1} ms", self.0);
+        }
+    }
+}
+pub fn slow(name: &'static str) -> Option<Slow> {
+    debug().then(|| Slow(name, std::time::Instant::now()))
+}
+
 pub fn new_of(class: &str) -> Id {
     create_instance(class_named(class).unwrap_or_else(|| panic!("class {class}")))
 }
@@ -283,17 +297,47 @@ pub struct Buffer {
     pub size: u64,
     pub ptr: *mut u8,
     pub storage: u64,
+    /// Slot in a shared block (memory type, size class, offset) for small buffers; None: `mem` is the buffer's own.
+    slot: Option<(u32, u64, u64)>,
 }
 unsafe impl Send for Buffer {}
 impl Drop for Buffer {
     fn drop(&mut self) {
-        let (buf, mem, size) = (self.buf, self.mem, self.size);
+        let (buf, mem, size, slot, ptr) = (self.buf, self.mem, self.size, self.slot, self.ptr as usize);
         gpu().retire(move |g| {
             call!(g.f, destroy_buffer(g.device, buf, gpu::null()));
-            call!(g.f, free_memory(g.device, mem, gpu::null()));
+            match slot {
+                Some((ty, class, offset)) => SLABS.lock().unwrap().entry((ty, class)).or_default().push((mem, offset, ptr)),
+                None => call!(g.f, free_memory(g.device, mem, gpu::null())),
+            }
             ALLOCATED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         });
     }
+}
+
+/// Small buffers live in shared 1 MiB blocks, one size class (power of two) per block: Roblox creates and drops
+/// about 200 tiny buffers a second, and a vkAllocateMemory each stalled frames (and counts against
+/// maxMemoryAllocationCount). Free slots per (memory type, class): (memory, offset, mapped pointer or 0).
+/// ponytail: blocks are never freed; the peak of small buffers stays allocated.
+type FreeSlots = HashMap<(u32, u64), Vec<(u64, u64, usize)>>;
+static SLABS: std::sync::LazyLock<Mutex<FreeSlots>> = std::sync::LazyLock::new(Default::default);
+const SLAB_BLOCK: u64 = 1 << 20;
+const SLAB_MAX: u64 = 64 << 10;
+
+fn slab_slot(g: &Gpu, ty: u32, class: u64, host: bool) -> (u64, u64, usize) {
+    let mut slabs = SLABS.lock().unwrap();
+    let free = slabs.entry((ty, class)).or_default();
+    if free.is_empty() {
+        let ai = MemoryAllocateInfo { allocation_size: SLAB_BLOCK, memory_type_index: ty, ..Default::default() };
+        let mut mem = 0;
+        gpu::check("vkAllocateMemory", call!(g.f, allocate_memory(g.device, &ai, gpu::null(), &mut mem))).unwrap();
+        let mut ptr = std::ptr::null_mut::<c_void>();
+        if host {
+            call!(g.f, map_memory(g.device, mem, 0, u64::MAX, 0, &mut ptr));
+        }
+        free.extend((0..SLAB_BLOCK / class).rev().map(|i| (mem, i * class, if ptr.is_null() { 0 } else { ptr as usize + (i * class) as usize })));
+    }
+    free.pop().unwrap()
 }
 pub fn buffer(obj: Id) -> Option<&'static mut Buffer> {
     state::<Buffer>(obj)
@@ -308,19 +352,32 @@ pub fn make_buffer(g: &Gpu, size: u64, usage: u32, host: bool) -> Buffer {
     call!(g.f, get_buffer_memory_requirements(g.device, buf, &mut req));
     use gpu::{MEMORY_DEVICE_LOCAL as DL, MEMORY_HOST_COHERENT as HC, MEMORY_HOST_VISIBLE as HV};
     let (want, fallback) = if host { (DL | HV | HC, HV | HC) } else { (DL, 0) };
+    ALLOCATED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    let storage = if host { 0 } else { 2 };
+    let class = req.size.next_power_of_two().max(256);
+    if class <= SLAB_MAX && req.alignment <= class {
+        let ty = g.memory_type(req.memory_type_bits, want, fallback);
+        let (mem, offset, ptr) = slab_slot(g, ty, class, host);
+        if ptr != 0 {
+            // New Metal buffers read as zero; a reused slot holds the last owner's data.
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, class as usize) };
+        }
+        call!(g.f, bind_buffer_memory(g.device, buf, mem, offset));
+        return Buffer { buf, mem, size, ptr: ptr as *mut u8, storage, slot: Some((ty, class, offset)) };
+    }
     let mem = g.allocate(&req, want, fallback);
     call!(g.f, bind_buffer_memory(g.device, buf, mem, 0));
     let mut ptr = std::ptr::null_mut::<c_void>();
     if host {
         call!(g.f, map_memory(g.device, mem, 0, u64::MAX, 0, &mut ptr));
     }
-    ALLOCATED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-    Buffer { buf, mem, size, ptr: ptr.cast(), storage: if host { 0 } else { 2 } }
+    Buffer { buf, mem, size, ptr: ptr.cast(), storage, slot: None }
 }
 
 const BUFFER_USAGE_ALL: u32 = 0x1 | 0x2 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100; // transfer, uniform, storage, index, vertex, indirect
 
 extern "C" fn dev_new_buffer(_: Id, _: Sel, length: u64, options: u64) -> Id {
+    let _t = slow("newBuffer");
     // MTLResourceStorageMode in bits 4..7: Shared 0, Managed 1, Private 2, Memoryless 3.
     let private = (options >> 4) & 0xf == 2;
     let b = make_buffer(gpu(), length, BUFFER_USAGE_ALL, !private);
@@ -439,6 +496,7 @@ pub fn make_view(g: &Gpu, t: &Texture, format: u64, ty: u64, mips: (u32, u32), l
 }
 
 extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
+    let _t = slow("newTexture");
     let g = gpu();
     let d = bag(desc);
     let format = d.u("pixelFormat");
@@ -541,6 +599,7 @@ pub struct Region {
 }
 /// replaceRegion: a synchronous CPU upload, as Metal does for shared/managed textures.
 extern "C" fn tex_replace_region(this: Id, _: Sel, r: Region, level: u64, slice: u64, bytes: *const u8, bpr: u64, bpi: u64) {
+    let _t = slow("replaceRegion");
     let Some(t) = texture(this) else { return };
     super::encode::upload(gpu(), t, r, level as u32, slice as u32, bytes, bpr, bpi);
 }

@@ -191,6 +191,7 @@ fn call_handlers(obj: Id, blocks: &[Id]) {
 }
 
 extern "C" fn cb_commit(this: Id, _: Sel) {
+    let _t = super::objects::slow("commit");
     let g = gpu();
     let c = cb(this);
     if c.status >= 2 {
@@ -242,6 +243,7 @@ extern "C" fn cb_commit(this: Id, _: Sel) {
 /// -[CAMetalDrawable present]: the layout change and present in a submission of their own. Queue order puts it
 /// after the command buffers already committed, which is when Metal presents too.
 pub fn present_now(drawable: Id) {
+    let _t = super::objects::slow("present");
     let g = gpu();
     let p = take_pool(g);
     begin(g, p.1);
@@ -258,6 +260,7 @@ pub fn present_now(drawable: Id) {
 }
 
 extern "C" fn cb_wait(this: Id, _: Sel) {
+    let _t = super::objects::slow("waitUntilCompleted");
     let c = cb(this);
     if c.status >= 2 {
         gpu().wait(c.value);
@@ -286,7 +289,7 @@ extern "C" fn cb_queue(this: Id, _: Sel) -> Id {
 // ---------------------------------------------------------------------------------------------
 // Encoders
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct BufBind {
     buf: u64,
     offset: u64,
@@ -299,6 +302,13 @@ struct Bindings {
     views: [[u64; 32]; 2],
     samplers: [[u64; 16]; 2],
     dirty: bool,
+    /// flush's descriptor lists, kept to avoid allocating per draw.
+    buf_infos: Vec<DescriptorBufferInfo>,
+    img_infos: Vec<DescriptorImageInfo>,
+    writes: Vec<WriteDescriptorSet>,
+    /// Last topology and index buffer (buffer, offset, type) recorded, to skip repeats.
+    topology: u32,
+    index: (u64, u64, u32),
 }
 
 pub struct Encoder {
@@ -327,7 +337,8 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let c = cb(cmdbuf);
     global_barrier(g, c.cmd);
     let obj = new_of(class);
-    set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b: Box::default(), render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
+    let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
+    set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0 });
     (autorelease(obj), enc(obj))
 }
@@ -509,16 +520,18 @@ extern "C" fn re_set_pipeline(this: Id, _: Sel, p: Id) {
 fn set_buffer(this: Id, stage: usize, buf: Id, offset: u64, index: u64) {
     let e = enc(this);
     let Some(i) = (index as usize).checked_sub(0).filter(|&i| i < 31) else { return };
-    let b = buffer(buf);
-    e.b.bufs[stage][i] = b.map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size) });
-    e.b.dirty = true;
-    if stage == 0 {
-        e.vertex_dirty = true;
+    let new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size) });
+    if e.b.bufs[stage][i] != new {
+        e.b.bufs[stage][i] = new;
+        e.b.dirty = true;
+        if stage == 0 {
+            e.vertex_dirty = true;
+        }
     }
 }
 fn set_offset(this: Id, stage: usize, offset: u64, index: u64) {
     let e = enc(this);
-    if let Some(bb) = e.b.bufs[stage].get_mut(index as usize) {
+    if let Some(bb) = e.b.bufs[stage].get_mut(index as usize).filter(|bb| bb.offset != offset) {
         let total = bb.offset + bb.size;
         bb.offset = offset;
         bb.size = total.saturating_sub(offset);
@@ -543,15 +556,21 @@ extern "C" fn re_fragment_offset(this: Id, _: Sel, offset: u64, index: u64) {
 fn set_texture(this: Id, stage: usize, tex: Id, index: u64) {
     let e = enc(this);
     if let Some(v) = e.b.views[stage].get_mut(index as usize) {
-        *v = texture(tex).map_or(0, |t| t.view);
-        e.b.dirty = true;
+        let new = texture(tex).map_or(0, |t| t.view);
+        if *v != new {
+            *v = new;
+            e.b.dirty = true;
+        }
     }
 }
 fn set_sampler(this: Id, stage: usize, s: Id, index: u64) {
     let e = enc(this);
     if let Some(v) = e.b.samplers[stage].get_mut(index as usize) {
-        *v = state::<Sampler>(s).map_or(0, |s| s.0);
-        e.b.dirty = true;
+        let new = state::<Sampler>(s).map_or(0, |s| s.0);
+        if *v != new {
+            *v = new;
+            e.b.dirty = true;
+        }
     }
 }
 extern "C" fn re_vertex_texture(this: Id, _: Sel, t: Id, i: u64) {
@@ -652,29 +671,35 @@ fn flush(g: &Gpu, e: &mut Encoder) {
     if !e.b.dirty || bindings.is_empty() {
         return;
     }
-    let mut bufs = Vec::with_capacity(bindings.len());
-    let mut imgs = Vec::with_capacity(bindings.len());
-    let mut writes = Vec::with_capacity(bindings.len());
+    let set = if push { 0 } else { descriptor_set(g, cb(e.cmdbuf), set_layout) };
+    let b = &mut *e.b;
+    let (bufs, imgs, w) = (&mut b.buf_infos, &mut b.img_infos, &mut b.writes);
+    bufs.clear();
+    imgs.clear();
+    w.clear();
+    // Reserved up front: the writes point into these lists, which must not reallocate below.
+    bufs.reserve(bindings.len());
+    imgs.reserve(bindings.len());
     for &(binding, ty) in bindings {
         let stage = if binding >= 96 { 1 } else { 0 };
         let slot = (binding % 96) as usize;
         match ty {
             6 | 7 => {
-                let bb = e.b.bufs[stage][slot.min(30)];
+                let bb = b.bufs[stage][slot.min(30)];
                 if bb.buf == 0 {
                     continue;
                 }
                 bufs.push(DescriptorBufferInfo { buffer: bb.buf, offset: bb.offset, range: if ty == 6 { bb.size.min(65536) } else { bb.size } });
             }
             2 | 3 => {
-                let v = e.b.views[stage][(slot - 32).min(31)];
+                let v = b.views[stage][(slot - 32).min(31)];
                 if v == 0 {
                     continue;
                 }
                 imgs.push(DescriptorImageInfo { image_view: v, image_layout: GENERAL, ..Default::default() });
             }
             0 => {
-                let s = e.b.samplers[stage][(slot - 64).min(15)];
+                let s = b.samplers[stage][(slot - 64).min(15)];
                 if s == 0 {
                     continue;
                 }
@@ -682,25 +707,24 @@ fn flush(g: &Gpu, e: &mut Encoder) {
             }
             _ => continue,
         }
-        writes.push((binding, ty, matches!(ty, 6 | 7), if matches!(ty, 6 | 7) { bufs.len() - 1 } else { imgs.len() - 1 }));
+        let is_buf = matches!(ty, 6 | 7);
+        w.push(WriteDescriptorSet {
+            dst_set: set,
+            dst_binding: binding,
+            descriptor_count: 1,
+            descriptor_type: ty,
+            p_buffer_info: if is_buf { bufs.last().unwrap() } else { gpu::null() },
+            p_image_info: if is_buf { gpu::null() } else { imgs.last().unwrap() },
+            ..Default::default()
+        });
     }
-    let set = if push { 0 } else { descriptor_set(g, cb(e.cmdbuf), set_layout) };
-    let w: Vec<WriteDescriptorSet> = writes.iter().map(|&(binding, ty, is_buf, i)| WriteDescriptorSet {
-        dst_set: set,
-        dst_binding: binding,
-        descriptor_count: 1,
-        descriptor_type: ty,
-        p_buffer_info: if is_buf { &bufs[i] } else { gpu::null() },
-        p_image_info: if is_buf { gpu::null() } else { &imgs[i] },
-        ..Default::default()
-    }).collect();
     if !push {
         call!(g.f, update_descriptor_sets(g.device, w.len() as u32, w.as_ptr(), 0, gpu::null()));
         call!(g.f, cmd_bind_descriptor_sets(e.cmd, bind_point, layout, 0, 1, &set, 0, gpu::null()));
     } else if !w.is_empty() {
         call!(g.f, cmd_push_descriptor_set_khr(e.cmd, bind_point, layout, 0, w.len() as u32, w.as_ptr()));
     }
-    e.b.dirty = false;
+    b.dirty = false;
 }
 
 static FREE_DESC_POOLS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
@@ -729,6 +753,12 @@ fn descriptor_set(g: &Gpu, c: &mut CmdBuf, set_layout: u64) -> u64 {
     panic!("starlight-rt: vkAllocateDescriptorSets fails on a fresh pool");
 }
 
+fn set_topology(g: &Gpu, e: &mut Encoder, prim: u32) {
+    if e.b.topology != prim {
+        e.b.topology = prim;
+        call!(g.f, cmd_set_primitive_topology(e.cmd, prim));
+    }
+}
 extern "C" fn re_draw(this: Id, _: Sel, prim: u64, start: u64, count: u64, instances: u64) {
     re_draw_base(this, 0, prim, start, count, instances, 0);
 }
@@ -736,7 +766,7 @@ extern "C" fn re_draw_base(this: Id, _: Sel, prim: u64, start: u64, count: u64, 
     let g = gpu();
     let e = enc(this);
     flush(g, e);
-    call!(g.f, cmd_set_primitive_topology(e.cmd, prim as u32));
+    set_topology(g, e, prim as u32);
     call!(g.f, cmd_draw(e.cmd, count as u32, instances.max(1) as u32, start as u32, base_instance as u32));
 }
 extern "C" fn re_draw_indexed(this: Id, s: Sel, prim: u64, count: u64, ty: u64, ib: Id, ib_off: u64, instances: u64) {
@@ -748,8 +778,11 @@ extern "C" fn re_draw_indexed_base(this: Id, _: Sel, prim: u64, count: u64, ty: 
     let e = enc(this);
     let Some(b) = buffer(ib) else { return };
     flush(g, e);
-    call!(g.f, cmd_set_primitive_topology(e.cmd, prim as u32));
-    call!(g.f, cmd_bind_index_buffer(e.cmd, b.buf, ib_off, ty as u32));
+    set_topology(g, e, prim as u32);
+    if e.b.index != (b.buf, ib_off, ty as u32) {
+        e.b.index = (b.buf, ib_off, ty as u32);
+        call!(g.f, cmd_bind_index_buffer(e.cmd, b.buf, ib_off, ty as u32));
+    }
     call!(g.f, cmd_draw_indexed(e.cmd, count as u32, instances.max(1) as u32, 0, base_vertex as i32, base_instance as u32));
 }
 

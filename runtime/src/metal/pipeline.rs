@@ -76,7 +76,12 @@ fn write_mask(m: u64) -> u32 {
 }
 
 pub extern "C" fn dev_new_render_pipeline(_: Id, _: Sel, desc: Id, error: *mut Id) -> Id {
-    match render_pipeline(desc) {
+    let t = std::time::Instant::now();
+    let r = render_pipeline(desc);
+    if objects::debug() {
+        eprintln!("starlight-rt: Metal: render pipeline {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    match r {
         Ok(p) => {
             let obj = new_of("StarlightMTLRenderPipelineState");
             set_state(obj, p);
@@ -261,6 +266,7 @@ impl ComputePipeline {
         if let Some(&p) = v.get(&size) {
             return p;
         }
+        let _t = objects::slow("compute pipeline");
         let g = gpu();
         let mut words = (*self.function.spirv).clone();
         // OpExecutionMode %entry LocalSize x y z: opcode 16, mode 17.

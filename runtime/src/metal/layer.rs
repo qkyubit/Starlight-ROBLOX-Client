@@ -221,6 +221,7 @@ fn retire_swapchain(g: &Gpu, sc: Swapchain, surface_too: bool) {
 }
 
 extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
+    let _t = super::objects::slow("nextDrawable");
     let g = gpu();
     let l = layer(this);
     let (_, vw, vh) = crate::appkit::sdl_window_for_view(l.view);
@@ -460,6 +461,9 @@ extern "C" fn link_tick(obj: usize, _: usize) {
         return;
     }
     let now = crate::appkit::runloop::now();
+    if super::objects::debug() && l.timestamp > 0.0 && now - l.timestamp > 3.0 * period(l) {
+        eprintln!("starlight-rt: Metal: display link gap {:.1} ms", (now - l.timestamp) * 1e3);
+    }
     l.timestamp = now;
     l.target_timestamp = now + period(l);
     let (target, selector) = (l.target, l.selector);
