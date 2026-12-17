@@ -695,8 +695,20 @@ extern "C" fn nil1(_cls: Id, _: Sel, _a: Id) -> Id {
     0
 }
 /// AVAuthorizationStatusDenied: no camera or microphone behind AVFoundation.
-extern "C" fn denied1(_cls: Id, _: Sel, _a: Id) -> isize {
-    2
+/// Microphone permission (AVAuthorizationStatus): authorized (3), or denied (2) when the launcher's
+/// "Microphone" setting is off.
+fn mic_allowed() -> bool {
+    std::env::var_os("STARLIGHT_NO_MIC").is_none()
+}
+extern "C" fn capture_authorization(_cls: Id, _: Sel, _media: Id) -> isize {
+    if mic_allowed() { 3 } else { 2 }
+}
+/// +[AVCaptureDevice requestAccessForMediaType:completionHandler:]: answers at once with the same decision.
+extern "C" fn capture_request_access(_cls: Id, _: Sel, _media: Id, handler: Id) {
+    if handler != 0 {
+        let f: extern "C" fn(Id, bool) = unsafe { std::mem::transmute(crate::objc::foundation::block_invoke(handler)) };
+        f(handler, mic_allowed());
+    }
 }
 
 pub fn install() {
@@ -731,7 +743,8 @@ pub fn install() {
         8,
         &[],
         m! { "devicesWithMediaType:" => empty_array1, "defaultDeviceWithMediaType:" => nil1,
-             "authorizationStatusForMediaType:" => denied1 },
+             "authorizationStatusForMediaType:" => capture_authorization,
+             "requestAccessForMediaType:completionHandler:" => capture_request_access },
     );
     define_class("WebPreferences", object, 8, &[], m! { "standardPreferences" => nil0 });
     define_class(

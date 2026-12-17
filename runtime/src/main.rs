@@ -178,6 +178,10 @@ fn main() -> ExitCode {
         ["--binds", path] => binds(path),
         ["--load", path] => report(path),
         ["--webview", url] => appkit::webview::selftest(url),
+        ["--audio-devices"] => {
+            shims::audio::list_devices();
+            Ok(())
+        }
         [path, ..] if !path.starts_with('-') => {
             // --url arrives as a kAEGetURL Apple event once the app finishes launching.
             let mut guest_args = vec![path.to_owned()];

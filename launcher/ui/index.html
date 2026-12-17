@@ -55,25 +55,46 @@
 
       <section id="settings">
         <h1>Settings</h1>
-        <p class="lead">Client settings, FastFlags and more arrive with the settings editor.</p>
-        <h2>Appearance</h2>
-        <div class="card">
-          <div class="setting">
-            <div class="label">Eye candy<small>Animations, star field, blur and glow. Off makes the launcher lighter.</small></div>
-            <button class="switch" data-setting="launcher.eye_candy"></button>
-          </div>
-          <div class="setting">
-            <div class="label">Loading popup<small>How much it says while Roblox starts.</small></div>
-            <div class="segmented" data-setting="launcher.loading_detail">
-              <button data-value="low">Low</button><button data-value="detailed">Detailed</button><button data-value="verbose">Verbose</button>
+        <div class="tabs">
+          <button data-tab="starlight" class="on">Starlight</button>
+          <button data-tab="roblox">Roblox</button>
+          <button data-tab="flags">FastFlags</button>
+          <button data-tab="appearance">Appearance</button>
+        </div>
+        <div class="tab on" id="tab-starlight"></div>
+        <div class="tab" id="tab-roblox">
+          <p class="lead">Roblox's own settings, including ones its menu hides. Pin a setting to re-apply it at every
+            launch, so in-game changes don't stick.</p>
+          <div class="banner" id="roblox-running">Roblox is running. It rewrites these settings when it exits, so
+            editing waits until it has closed.</div>
+          <input type="text" class="filter" id="roblox-filter" placeholder="Filter settings" spellcheck="false">
+          <div id="roblox-groups"></div>
+        </div>
+        <div class="tab" id="tab-flags">
+          <p class="lead">Roblox only reads FastFlags from its allowlist; these are all of them. Empty means Roblox's
+            default. Changes apply the next time Roblox starts.</p>
+          <div id="flag-groups"></div>
+        </div>
+        <div class="tab" id="tab-appearance">
+          <div class="card">
+            <div class="setting">
+              <div class="label">Eye candy<small>Animations, star field, blur and glow. Off makes the launcher lighter.</small></div>
+              <button class="switch" data-setting="launcher.eye_candy"></button>
+            </div>
+            <div class="setting">
+              <div class="label">Loading popup<small>How much it says while Roblox starts.</small></div>
+              <div class="segmented" data-setting="launcher.loading_detail">
+                <button data-value="low">Low</button><button data-value="detailed">Detailed</button><button data-value="verbose">Verbose</button>
+              </div>
+            </div>
+            <div class="setting">
+              <div class="label">Custom CSS<small>Restyle anything: <code id="css-path"></code></small></div>
+              <button class="btn" data-cmd="edit-css">Edit</button>
+              <button class="btn" data-cmd="reload">Reload</button>
             </div>
           </div>
-          <div class="setting">
-            <div class="label">Custom CSS<small>Restyle anything: <code id="css-path"></code></small></div>
-            <button class="btn" data-cmd="edit-css">Edit</button>
-            <button class="btn" data-cmd="reload">Reload</button>
-          </div>
         </div>
+        <div class="toast" id="toast"></div>
       </section>
 
       <section id="about">
@@ -108,11 +129,89 @@ window.starlight = {
     if (m.maximized !== undefined) document.body.classList.toggle('maximized', m.maximized);
     if (m.progress) progress(m.progress);
     if (m.css !== undefined) $('#custom').textContent = m.css;
-    if (m.error) { $('#error').textContent = m.error; setTimeout(() => $('#error').textContent = '', 6000); }
+    if (m.error) { $('#error').textContent = m.error; setTimeout(() => $('#error').textContent = '', 6000); toast(m.error, true); }
+    if (m.notice) toast(m.notice);
+    if (m.saved) toast('Saved');
+    if (m.busy) { const b = document.querySelector(`[data-id="${m.busy}"] button`); if (b) { b.disabled = true; b.textContent = 'Working…'; } }
   },
 };
 
+function toast(text, bad) {
+  const t = $('#toast'); t.textContent = text; t.classList.toggle('bad', !!bad); t.classList.add('show');
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), bad ? 6000 : 1600);
+}
+
+// One editor row. Item ids: set:<config key>, client:<Roblox setting>, flag:<FastFlag>, action:<name>.
+function control(it, locked) {
+  const row = document.createElement('div'); row.className = 'setting'; row.dataset.id = it.id;
+  const label = document.createElement('div'); label.className = 'label'; label.textContent = it.label;
+  const small = document.createElement('small'); small.textContent = it.desc || (it.raw && it.raw !== it.label ? it.raw : '');
+  if (it.raw && it.desc) small.textContent += ` (${it.raw})`;
+  label.append(small); row.append(label);
+  const typed = it.id.startsWith('set:');            // Starlight settings take JSON values; Roblox's take text
+  const edit = value => send('edit', { id: it.id, value });
+  let input;
+  if (it.kind === 'bool') {
+    input = document.createElement('button'); input.className = 'switch';
+    const on = it.value === true || it.value === 'true'; input.classList.toggle('on', on);
+    input.onclick = () => edit(typed ? !on : String(!on));
+  } else if (it.kind === 'choice' && it.select) {
+    input = document.createElement('select');
+    for (const [v, l] of it.options) { const o = document.createElement('option'); o.value = v; o.textContent = l; input.append(o); }
+    input.value = it.value; input.onchange = () => edit(input.value);
+  } else if (it.kind === 'choice') {
+    input = document.createElement('div'); input.className = 'segmented';
+    for (const [v, l] of it.options) { const b = document.createElement('button'); b.textContent = l; b.classList.toggle('on', v === it.value); b.onclick = () => edit(v); input.append(b); }
+  } else if (it.kind === 'action') {
+    input = document.createElement('button'); input.className = 'btn'; input.textContent = it.value; input.onclick = () => send('action', { id: it.id });
+  } else if (it.kind === 'number' && it.percent) {
+    input = document.createElement('div'); input.className = 'slider';
+    const r = document.createElement('input'); r.type = 'range'; Object.assign(r, { min: it.min, max: it.max, step: it.step, value: it.value });
+    const out = document.createElement('span'); const show = () => out.textContent = Math.round(r.value * 100) + '%'; show();
+    r.oninput = show; r.onchange = () => edit(Number(r.value)); input.append(r, out);
+  } else {
+    input = document.createElement('input'); input.type = 'text'; input.className = 'value'; input.spellcheck = false;
+    input.value = it.value ?? ''; input.placeholder = it.id.startsWith('flag:') ? 'default' : '';
+    input.onchange = () => {
+      const v = input.value.trim();
+      if (it.id.startsWith('flag:') && v === '') return edit(null);
+      edit(typed ? (it.kind === 'number' ? Number(v) : v) : v);
+    };
+  }
+  if (locked && input.tagName !== 'DIV') input.disabled = true;
+  if (locked) row.classList.add('locked');
+  row.append(input);
+  if (it.id.startsWith('client:')) {
+    const pin = document.createElement('button'); pin.className = 'pin' + (it.pinned ? ' on' : ''); pin.title = it.pinned ? 'Pinned: re-applied at every launch' : 'Pin: re-apply at every launch';
+    pin.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7"/></svg>';
+    pin.onclick = () => send('pin', { id: it.id, on: !it.pinned }); row.append(pin);
+  }
+  if (it.id.startsWith('flag:') && it.value !== null) {
+    const reset = document.createElement('button'); reset.className = 'btn small'; reset.textContent = 'Default'; reset.onclick = () => edit(null); row.append(reset);
+  }
+  return row;
+}
+function groups(target, list, locked, filter) {
+  const box = $(target); box.innerHTML = '';
+  for (const g of list) {
+    const items = g.items.filter(it => !filter || (it.label + ' ' + (it.raw || '')).toLowerCase().includes(filter));
+    if (!items.length) continue;
+    const h = document.createElement('h2'); h.textContent = g.name;
+    const card = document.createElement('div'); card.className = 'card';
+    items.forEach(it => card.append(control(it, locked)));
+    box.append(h, card);
+  }
+}
+function renderEditor() {
+  const e = state.editor; if (!e) return;
+  groups('#tab-starlight', e.starlight, false);
+  $('#roblox-running').style.display = e.robloxRunning ? 'block' : 'none';
+  groups('#roblox-groups', e.roblox, e.robloxRunning, $('#roblox-filter').value.trim().toLowerCase());
+  groups('#flag-groups', e.flags, false);
+}
+
 function render() {
+  renderEditor();
   const s = state.settings;
   document.body.classList.toggle('lite', !s['launcher.eye_candy']);
   $$('[data-setting]').forEach(el => {
@@ -137,6 +236,11 @@ function progress(p) {
   if (p.failed) { $('#loader').classList.add('failed'); $('#load-status').textContent += ' (click to close)'; document.onclick = () => send('close'); }
 }
 
+$$('.tabs button').forEach(b => b.onclick = () => {
+  $$('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  $$('.tab').forEach(x => x.classList.toggle('on', x.id === 'tab-' + b.dataset.tab));
+});
+$('#roblox-filter').oninput = renderEditor;
 $$('nav button[data-page]').forEach(b => b.onclick = () => {
   $$('nav button').forEach(x => x.classList.toggle('active', x === b));
   $$('section').forEach(x => x.classList.toggle('active', x.id === b.dataset.page));

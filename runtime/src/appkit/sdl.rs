@@ -12,6 +12,7 @@ pub const INIT_VIDEO: u32 = 0x20;
 pub const INIT_AUDIO: u32 = 0x10;
 pub const INIT_GAMEPAD: u32 = 0x2000;
 pub const AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
+pub const AUDIO_DEVICE_DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
 
 #[repr(C)]
 pub struct AudioSpec {
@@ -111,6 +112,13 @@ unsafe extern "C" {
     pub fn SDL_ResumeAudioStreamDevice(stream: *mut c_void) -> bool;
     pub fn SDL_PauseAudioStreamDevice(stream: *mut c_void) -> bool;
     pub fn SDL_DestroyAudioStream(stream: *mut c_void);
+    pub fn SDL_GetAudioPlaybackDevices(count: *mut c_int) -> *mut u32;
+    pub fn SDL_GetAudioRecordingDevices(count: *mut c_int) -> *mut u32;
+    pub fn SDL_GetAudioDeviceName(dev: u32) -> *const c_char;
+    pub fn SDL_SetAudioStreamGain(stream: *mut c_void, gain: f32) -> bool;
+    pub fn SDL_GetAudioStreamData(stream: *mut c_void, buf: *mut c_void, len: c_int) -> c_int;
+    pub fn SDL_GetAudioStreamAvailable(stream: *mut c_void) -> c_int;
+    pub fn SDL_free(p: *mut c_void);
     pub fn SDL_PutAudioStreamData(stream: *mut c_void, buf: *const c_void, len: c_int) -> bool;
     pub fn SDL_GetError() -> *const c_char;
     pub fn SDL_SetHint(name: *const c_char, value: *const c_char) -> bool;

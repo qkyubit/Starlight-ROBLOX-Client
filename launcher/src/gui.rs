@@ -132,6 +132,9 @@ pub struct Page {
 
 impl Page {
     pub fn send(&self, message: &Value) {
+        if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
+            eprintln!("starlight: GUI send {message}");
+        }
         // Messages before the page has loaded (window-state events at show) are dropped.
         let script = CString::new(format!("window.starlight && starlight.receive({message})")).unwrap_or_default();
         let n = std::ptr::null_mut();
@@ -334,11 +337,161 @@ fn state(config: &Config) -> Value {
     ];
     json!({
         "settings": settings_json(config),
+        "editor": editor(config),
         "version": format!("v{}", env!("CARGO_PKG_VERSION")),
         "customCss": custom_css_path().display().to_string(),
         "mods": mods,
         "about": about,
     })
+}
+
+fn item(id: String, label: &str, desc: &str, kind: &str, value: Value) -> Value {
+    json!({ "id": id, "label": label, "desc": desc, "kind": kind, "value": value })
+}
+fn group(name: &str, items: Vec<Value>) -> Value {
+    json!({ "name": name, "items": items })
+}
+
+/// The Settings page: Starlight's own settings, Roblox's client settings and the allowlisted FastFlags.
+fn editor(config: &Config) -> Value {
+    let s = settings_json(config);
+    let set = |key: &str, label: &str, desc: &str, kind: &str| item(format!("set:{key}"), label, desc, kind, s[key].clone());
+    let choice = |key: &str, label: &str, desc: &str, options: &[(&str, &str)]| {
+        let mut v = set(key, label, desc, "choice");
+        v["options"] = json!(options);
+        v
+    };
+    let number = |key: &str, label: &str, desc: &str, (min, max, step): (f64, f64, f64), percent: bool| {
+        let mut v = set(key, label, desc, "number");
+        v["min"] = json!(min);
+        v["max"] = json!(max);
+        v["step"] = json!(step);
+        v["percent"] = json!(percent);
+        v
+    };
+    let (outputs, inputs) = audio_devices();
+    let device = |key: &str, label: &str, list: Vec<String>| {
+        let mut v = set(key, label, "", "choice");
+        let mut options = vec![(String::new(), "System default".to_owned())];
+        options.extend(list.into_iter().map(|d| (d.clone(), d)));
+        v["options"] = json!(options);
+        v["select"] = json!(true);
+        v
+    };
+    let mtu = fs::read_to_string(data_dir().join("mtu")).map(|m| m.trim().to_owned()).unwrap_or_else(|_| "not measured".into());
+    let mut measure = item("action:mtu".into(), "Measure MTU now", &format!("Current: {mtu}. Probes towards {}.", config.mtu_target), "action", json!("Measure"));
+    measure["busy"] = json!(false);
+    let starlight = vec![
+        group("Game", vec![
+            choice("renderer", "Renderer", "Metal shows Roblox's full effects tier; OpenGL is its reduced tier.", &[("metal", "Metal"), ("gl", "OpenGL")]),
+            set("gamemode", "GameMode", "Ask Feral GameMode to optimise the system while Roblox runs.", "bool"),
+            number("memory_cap_gb", "Memory cap", "GiB of RAM Roblox is told it has, so it keeps its caches smaller. 0 = off.", (0.0, 256.0, 1.0), false),
+        ]),
+        group("Network", vec![
+            set("block_telemetry", "Block telemetry", "Refuse Roblox's telemetry and analytics hosts.", "bool"),
+            set("auto_mtu", "Use measured MTU", "Cap Roblox's packets to your connection's MTU (fewer lost packets on VPNs).", "bool"),
+            measure,
+        ]),
+        group("Sound", vec![
+            device("audio.output", "Output device", outputs),
+            number("audio.output_volume", "Output volume", "Before Roblox's own volume.", (0.0, 2.0, 0.05), true),
+            set("audio.microphone", "Microphone", "Off: Roblox gets no microphone at all.", "bool"),
+            device("audio.input", "Input device", inputs),
+            number("audio.input_volume", "Input volume", "Microphone gain.", (0.0, 2.0, 0.05), true),
+        ]),
+    ];
+
+    // Roblox's client settings, grouped by the catalog; the rest under Other.
+    let xml = fs::read_to_string(client_settings_path(config)).unwrap_or_default();
+    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    for s in client_settings::parse(&xml) {
+        let known = catalog::CLIENT.iter().find(|c| c.0 == s.name);
+        let (g, label, desc) = known.map_or(("Other", s.name.as_str(), ""), |c| (c.1, c.2, c.3));
+        let mut v = item(format!("client:{}", s.name), label, desc, &s.kind, json!(s.value));
+        v["pinned"] = json!(config.client_pins.contains_key(&s.name));
+        v["raw"] = json!(s.name);
+        match groups.iter_mut().find(|(n, _)| n == g) {
+            Some((_, items)) => items.push(v),
+            None => groups.push((g.to_owned(), vec![v])),
+        }
+    }
+    let order = |g: &str| ["Graphics", "Window", "Sound", "Controls", "Interface", "Other"].iter().position(|x| *x == g).unwrap_or(9);
+    groups.sort_by_key(|(g, _)| order(g));
+    let roblox: Vec<Value> = groups.into_iter().map(|(g, items)| group(&g, items)).collect();
+
+    // Allowlisted FastFlags with their configured values (null = Roblox's default).
+    let mut flag_groups: Vec<(String, Vec<Value>)> = Vec::new();
+    for name in allowlist().unwrap_or_default() {
+        let known = catalog::FLAGS.iter().find(|c| c.0 == name);
+        let (g, label, desc) = known.map_or(("Other", name.as_str(), ""), |c| (c.1, c.2, c.3));
+        let value = config.fflags.get(&name).map_or(Value::Null, |v| json!(flag_string(v)));
+        let mut v = item(format!("flag:{name}"), label, desc, catalog::flag_kind(&name), value);
+        v["raw"] = json!(name);
+        match flag_groups.iter_mut().find(|(n, _)| n == g) {
+            Some((_, items)) => items.push(v),
+            None => flag_groups.push((g.to_owned(), vec![v])),
+        }
+    }
+    let order = |g: &str| ["Graphics", "Grass", "Level of detail", "Other", "Windows renderers"].iter().position(|x| *x == g).unwrap_or(9);
+    flag_groups.sort_by_key(|(g, _)| order(g));
+    let flags: Vec<Value> = flag_groups.into_iter().map(|(g, items)| group(&g, items)).collect();
+
+    json!({ "starlight": starlight, "roblox": roblox, "robloxRunning": roblox_running(), "flags": flags })
+}
+
+/// Sound devices as the runtime's SDL sees them (names match STARLIGHT_AUDIO_OUT/IN), cached per process.
+fn audio_devices() -> (Vec<String>, Vec<String>) {
+    static DEVICES: std::sync::OnceLock<(Vec<String>, Vec<String>)> = std::sync::OnceLock::new();
+    DEVICES.get_or_init(|| {
+        let out = Command::new(runtime_binary()).arg("--audio-devices").stderr(Stdio::null()).output();
+        let v: Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+        let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        (list("output"), list("input"))
+    }).clone()
+}
+
+/// An edit from the Settings page: `set:` Starlight config, `client:` Roblox's settings file, `flag:` a FastFlag.
+fn apply_edit(config: &Config, id: &str, value: &Value) -> Result<Config> {
+    if let Some(key) = id.strip_prefix("set:") {
+        return set_setting(key, value);
+    }
+    if let Some(name) = id.strip_prefix("client:") {
+        if roblox_running() {
+            return Err("Roblox is running: it rewrites its settings when it exits. Close it first.".into());
+        }
+        let path = client_settings_path(config);
+        let xml = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let s = client_settings::parse(&xml).into_iter().find(|s| s.name == name).ok_or(format!("no client setting {name}"))?;
+        let v = client_settings::normalise(&s.kind, value.as_str().unwrap_or_default())?;
+        fs::write(&path, client_settings::set(&xml, name, &v)?).map_err(|e| e.to_string())?;
+        return if config.client_pins.contains_key(name) { edit_config(&format!("client_pins.{name}"), Some(toml_edit::value(v))) } else { load_config() };
+    }
+    if let Some(name) = id.strip_prefix("flag:") {
+        if !allowlist().unwrap_or_default().iter().any(|f| f == name) {
+            return Err(format!("{name} is not on Roblox's allowlist"));
+        }
+        let item = match (value, catalog::flag_kind(name)) {
+            (Value::Null, _) => None,
+            (v, "bool") => Some(toml_edit::value(v.as_str() == Some("true") || v.as_bool() == Some(true))),
+            (v, "int") => Some(toml_edit::value(v.as_str().and_then(|s| s.trim().parse::<i64>().ok()).or(v.as_i64()).ok_or(format!("{name}: not a whole number"))?)),
+            (v, _) => Some(toml_edit::value(v.as_str().unwrap_or_default())),
+        };
+        let c = edit_config(&format!("fflags.{name}"), item)?;
+        write_flags(&c, &BTreeMap::new())?;
+        return Ok(c);
+    }
+    Err(format!("unknown setting {id}"))
+}
+
+/// Pins (or unpins) a Roblox client setting at its current value.
+fn pin(config: &Config, id: &str, on: bool) -> Result<Config> {
+    let name = id.strip_prefix("client:").ok_or("only client settings can be pinned")?;
+    if !on {
+        return edit_config(&format!("client_pins.{name}"), None);
+    }
+    let xml = fs::read_to_string(client_settings_path(config)).map_err(|e| e.to_string())?;
+    let s = client_settings::parse(&xml).into_iter().find(|s| s.name == name).ok_or(format!("no client setting {name}"))?;
+    edit_config(&format!("client_pins.{name}"), Some(toml_edit::value(s.value)))
 }
 
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -379,6 +532,27 @@ fn main_window(config: &Config) -> &'static Page {
                 Ok(c) => page.send(&json!({ "state": state(&c) })),
                 Err(e) => page.send(&json!({ "error": e })),
             },
+            Some("edit") => match apply_edit(&config, v["id"].as_str().unwrap_or_default(), &v["value"]) {
+                Ok(c) => page.send(&json!({ "state": state(&c), "saved": v["id"] })),
+                Err(e) => page.send(&json!({ "state": state(&config), "error": e })),
+            },
+            Some("pin") => match pin(&config, v["id"].as_str().unwrap_or_default(), v["on"].as_bool().unwrap_or(false)) {
+                Ok(c) => page.send(&json!({ "state": state(&c) })),
+                Err(e) => page.send(&json!({ "error": e })),
+            },
+            Some("action") if v["id"] == "action:mtu" => {
+                page.send(&json!({ "busy": "action:mtu" }));
+                std::thread::spawn(move || {
+                    let result = mtu(&config, None).map(|m| format!("MTU {m}"));
+                    on_main(move || APP.with(|a| if let Some(p) = a.borrow().main {
+                        let c = load_config().unwrap_or_default();
+                        match result {
+                            Ok(m) => p.send(&json!({ "state": state(&c), "notice": m })),
+                            Err(e) => p.send(&json!({ "state": state(&c), "error": e })),
+                        }
+                    }));
+                });
+            }
             Some("launch") => {
                 let target = v["target"].as_str().map(str::to_owned);
                 if let Err(e) = client_url(target.as_deref()) {

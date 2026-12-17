@@ -376,7 +376,7 @@ fn ncpu() -> i32 {
 }
 
 fn memsize() -> i64 {
-    unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE) }
+    super::mach::physical_memory() as i64
 }
 
 /// What a Darwin 24 (macOS 15) Intel Mac reports, with this machine's CPU and memory.

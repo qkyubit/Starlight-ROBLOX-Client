@@ -535,7 +535,7 @@ extern "C" fn pi_at_least(_this: Id, _: Sel, v: OsVersion) -> bool {
     (OS.major, OS.minor, OS.patch) >= (v.major, v.minor, v.patch)
 }
 extern "C" fn pi_memory(_this: Id, _: Sel) -> u64 {
-    unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE)) as u64 }
+    crate::shims::mach::physical_memory()
 }
 extern "C" fn pi_cpus(_this: Id, _: Sel) -> usize {
     unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as usize }

@@ -290,6 +290,16 @@ struct Unit {
     sample_time: f64,
     planes: Vec<Vec<u8>>,
     mixed: Vec<u8>,
+    /// kAudioOutputUnitProperty_EnableIO: output bus 0 (on by default), input bus 1 (the microphone).
+    output_enabled: bool,
+    input_enabled: bool,
+    /// The microphone side: the format the guest reads (output scope of bus 1), its input callback, the SDL
+    /// recording stream, and the frames waiting for its AudioUnitRender.
+    input_format: Asbd,
+    input_callback: Option<(RenderProc, usize)>,
+    input_stream: *mut c_void,
+    captured: Vec<u8>,
+    input_time: f64,
 }
 
 #[repr(C)]
@@ -304,6 +314,9 @@ static OUTPUT_COMPONENT: u64 = 0;
 
 extern "C" fn component_find_next(prev: usize, desc: *const ComponentDescription) -> usize {
     let d = unsafe { &*desc };
+    if debug() {
+        eprintln!("starlight-rt: audio: find component {}/{}", fourcc(d.kind), fourcc(d.subtype));
+    }
     if prev == 0 && d.kind == fc(b"auou") {
         return &OUTPUT_COMPONENT as *const u64 as usize;
     }
@@ -312,7 +325,9 @@ extern "C" fn component_find_next(prev: usize, desc: *const ComponentDescription
 }
 extern "C" fn component_instance_new(_c: usize, out: *mut *mut Unit) -> i32 {
     let u = Box::new(Unit { format: Asbd::float(2), render: None, device: OUTPUT, max_frames: 4096, stream: std::ptr::null_mut(),
-                            sample_time: 0.0, planes: Vec::new(), mixed: Vec::new() });
+                            sample_time: 0.0, planes: Vec::new(), mixed: Vec::new(), output_enabled: true, input_enabled: false,
+                            input_format: Asbd::float(1), input_callback: None, input_stream: std::ptr::null_mut(), captured: Vec::new(),
+                            input_time: 0.0 });
     unsafe { *out = Box::into_raw(u) };
     0
 }
@@ -321,8 +336,10 @@ extern "C" fn component_instance_dispose(u: *mut Unit) -> i32 {
         return PARAM_ERR;
     }
     let u = unsafe { Box::from_raw(u) };
-    if !u.stream.is_null() {
-        unsafe { sdl::SDL_DestroyAudioStream(u.stream) };
+    for s in [u.stream, u.input_stream] {
+        if !s.is_null() {
+            unsafe { sdl::SDL_DestroyAudioStream(s) };
+        }
     }
     0
 }
@@ -349,16 +366,25 @@ fn put<T: Copy>(data: *mut c_void, size: *mut u32, v: T) -> i32 {
     0
 }
 
+fn debug() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var_os("STARLIGHT_DEBUG_AUDIO").is_some())
+}
+
 extern "C" fn unit_get(u: *mut Unit, id: u32, scope: u32, element: u32, data: *mut c_void, size: *mut u32) -> i32 {
+    if debug() {
+        eprintln!("starlight-rt: audio: unit {u:p} get {id} scope {scope} element {element}");
+    }
     let u = unsafe { &mut *u };
     match id {
         // The device side: output scope of bus 0 (speaker) and input scope of bus 1 (microphone).
         AU_STREAM_FORMAT if (scope == SCOPE_OUTPUT && element == 0) => put(data, size, Asbd::float(2)),
         AU_STREAM_FORMAT if (scope == SCOPE_INPUT && element == 1) => put(data, size, Asbd::float(1)),
+        AU_STREAM_FORMAT if (scope == SCOPE_OUTPUT && element == 1) => put(data, size, u.input_format),
         AU_STREAM_FORMAT => put(data, size, u.format),
         AU_MAX_FRAMES => put(data, size, u.max_frames),
         AU_CURRENT_DEVICE => put(data, size, u.device),
-        AU_ENABLE_IO => put(data, size, (element == 0) as u32),
+        AU_ENABLE_IO => put(data, size, if element == 1 { u.input_enabled } else { u.output_enabled } as u32),
         AU_LATENCY => put(data, size, 0f64),
         _ => {
             log_once(format!("unknown AudioUnit property {id} get (scope {scope}, element {element})"));
@@ -367,6 +393,11 @@ extern "C" fn unit_get(u: *mut Unit, id: u32, scope: u32, element: u32, data: *m
     }
 }
 extern "C" fn unit_set(u: *mut Unit, id: u32, scope: u32, element: u32, data: *const c_void, size: u32) -> i32 {
+    if debug() {
+        let bytes = if data.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(data as *const u8, (size as usize).min(40)) } };
+        let detail = if id == AU_STREAM_FORMAT && size as usize >= size_of::<Asbd>() { format!("{:?}", unsafe { *(data as *const Asbd) }) } else { format!("{bytes:02x?}") };
+        eprintln!("starlight-rt: audio: unit {u:p} set {id} scope {scope} element {element}: {detail}");
+    }
     let u = unsafe { &mut *u };
     let need = |n: usize| data.is_null() || (size as usize) < n;
     match id {
@@ -391,12 +422,29 @@ extern "C" fn unit_set(u: *mut Unit, id: u32, scope: u32, element: u32, data: *c
         AU_MAX_FRAMES if !need(4) => u.max_frames = unsafe { *(data as *const u32) }.max(1),
         AU_CURRENT_DEVICE if !need(4) => u.device = unsafe { *(data as *const u32) },
         AU_ENABLE_IO if !need(4) => {
-            if element == 1 && unsafe { *(data as *const u32) } != 0 {
-                // ponytail: no microphone yet; an SDL recording stream feeding AudioUnitRender when voice chat matters.
-                log_once("microphone input requested; not supported yet".into());
-            }
+            let on = unsafe { *(data as *const u32) } != 0;
+            if element == 1 { u.input_enabled = on } else { u.output_enabled = on }
         }
-        AU_INPUT_CALLBACK | AU_STREAM_FORMAT | AU_CHANNEL_LAYOUT => {}
+        // The format the guest reads microphone frames in.
+        AU_STREAM_FORMAT if scope == SCOPE_OUTPUT && element == 1 => {
+            if need(size_of::<Asbd>()) {
+                return BAD_SIZE;
+            }
+            let f = unsafe { *(data as *const Asbd) };
+            if f.sdl_format().is_none() || f.channels == 0 || f.channels > 8 {
+                log_once(format!("unsupported input format {f:?}"));
+                return fc(b"fmt?") as i32;
+            }
+            u.input_format = f;
+        }
+        AU_INPUT_CALLBACK => {
+            if need(16) {
+                return BAD_SIZE;
+            }
+            let [proc, refcon] = unsafe { *(data as *const [usize; 2]) };
+            u.input_callback = (proc != 0).then(|| (unsafe { std::mem::transmute::<usize, RenderProc>(proc) }, refcon));
+        }
+        AU_STREAM_FORMAT | AU_CHANNEL_LAYOUT => {}
         _ => log_once(format!("ignored AudioUnit property {id} set (scope {scope}, element {element})")),
     }
     0
@@ -404,9 +452,77 @@ extern "C" fn unit_set(u: *mut Unit, id: u32, scope: u32, element: u32, data: *c
 extern "C" fn unit_noop(_u: *mut Unit) -> i32 {
     0
 }
-/// Pulling input (the microphone) is not supported.
-extern "C" fn unit_render(_u: *mut Unit, _flags: *mut u32, _ts: *const TimeStamp, _bus: u32, _frames: u32, _list: *mut BufferList) -> i32 {
-    AU_CANNOT_DO_NOW
+/// AudioUnitRender on bus 1: the guest pulls the microphone frames its input callback was told about.
+extern "C" fn unit_render(u: *mut Unit, _flags: *mut u32, _ts: *const TimeStamp, bus: u32, frames: u32, list: *mut BufferList) -> i32 {
+    let u = unsafe { &mut *u };
+    if bus != 1 || list.is_null() || !u.input_enabled {
+        return AU_CANNOT_DO_NOW;
+    }
+    let f = u.input_format;
+    let frame = f.frame_bytes();
+    let n = (frames as usize).min(u.captured.len() / frame.max(1));
+    let list = unsafe { &mut *list };
+    let channels = f.channels as usize;
+    let sample = (f.bits / 8) as usize;
+    if f.interleaved() || channels == 1 {
+        let b = &mut list.buffers[0];
+        if b.data.is_null() {
+            // The unit provides the buffer (AUHAL does when mData is NULL).
+            b.data = u.captured.as_mut_ptr().cast();
+        } else {
+            let len = (n * frame).min(b.size as usize);
+            unsafe { std::ptr::copy_nonoverlapping(u.captured.as_ptr(), b.data.cast(), len) };
+        }
+        b.size = (n * frame) as u32;
+        b.channels = if f.interleaved() { f.channels } else { 1 };
+    } else {
+        // Planar: one buffer per channel from the interleaved capture.
+        for c in 0..channels.min(list.count as usize) {
+            let b = &mut list.buffers[c];
+            if b.data.is_null() || (b.size as usize) < n * sample {
+                return BAD_SIZE;
+            }
+            let dst = b.data as *mut u8;
+            for i in 0..n {
+                let src = (i * channels + c) * sample;
+                unsafe { std::ptr::copy_nonoverlapping(u.captured.as_ptr().add(src), dst.add(i * sample), sample) };
+            }
+            b.size = (n * sample) as u32;
+        }
+    }
+    0
+}
+
+/// SDL has microphone data: hand it to the guest in chunks through its input callback (which calls AudioUnitRender).
+extern "C" fn capture(user: *mut c_void, stream: *mut c_void, _additional: c_int, _total: c_int) {
+    crate::shims::pthread::adopt_current();
+    let u = unsafe { &mut *(user as *mut Unit) };
+    let Some((callback, refcon)) = u.input_callback else { return };
+    let f = u.input_format;
+    // One frame on the guest side is one frame in SDL (interleaved, same channel count).
+    let frame = (f.channels * f.bits / 8) as usize;
+    let chunk = (f.rate as usize / 100).max(1).min(u.max_frames as usize); // 10 ms
+    while unsafe { sdl::SDL_GetAudioStreamAvailable(stream) } as usize >= chunk * frame {
+        u.captured.resize(chunk * frame, 0);
+        let got = unsafe { sdl::SDL_GetAudioStreamData(stream, u.captured.as_mut_ptr().cast(), (chunk * frame) as c_int) };
+        if got <= 0 {
+            break;
+        }
+        u.captured.truncate(got as usize);
+        if debug() {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Relaxed).is_multiple_of(200) && f.bits == 32 && f.flags & 1 != 0 {
+                let s: Vec<f32> = u.captured.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                let rms = (s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt();
+                eprintln!("starlight-rt: audio: microphone level {:.1} dBFS", 20.0 * rms.max(1e-9).log10());
+            }
+        }
+        let frames = (got as usize / frame) as u32;
+        let ts = TimeStamp { sample_time: u.input_time, host_time: crate::shims::mach::now(), rate_scalar: 1.0, flags: 1 | 2 | 4, ..Default::default() };
+        let mut flags = 0u32;
+        callback(refcon, &mut flags, &ts, 1, frames, std::ptr::null_mut());
+        u.input_time += frames as f64;
+    }
 }
 
 /// SDL's audio thread wants `additional` more bytes: render them with the guest's callback.
@@ -457,21 +573,88 @@ fn interleave(planes: &[Vec<u8>], sample: usize, frames: usize) -> Vec<u8> {
     out
 }
 
+/// SDL audio devices: (id, name), playback or recording.
+fn devices(recording: bool) -> Vec<(u32, String)> {
+    init_audio();
+    unsafe {
+        let mut n = 0;
+        let ids = if recording { sdl::SDL_GetAudioRecordingDevices(&mut n) } else { sdl::SDL_GetAudioPlaybackDevices(&mut n) };
+        if ids.is_null() {
+            return Vec::new();
+        }
+        let out = (0..n.max(0) as usize).map(|i| {
+            let id = *ids.add(i);
+            let name = sdl::SDL_GetAudioDeviceName(id);
+            (id, if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() })
+        }).collect();
+        sdl::SDL_free(ids.cast());
+        out
+    }
+}
+/// The device named by $var (the launcher's choice), else SDL's default.
+fn chosen_device(var: &str, recording: bool, default: u32) -> u32 {
+    let Ok(name) = std::env::var(var) else { return default };
+    match devices(recording).into_iter().find(|(_, n)| *n == name) {
+        Some((id, _)) => id,
+        None => {
+            eprintln!("starlight-rt: audio device {name:?} not found; using the default");
+            default
+        }
+    }
+}
+fn gain(var: &str) -> Option<f32> {
+    std::env::var(var).ok()?.parse().ok().filter(|g: &f32| g.is_finite() && *g >= 0.0)
+}
+fn init_audio() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        if !sdl::SDL_InitSubSystem(sdl::INIT_AUDIO) {
+            eprintln!("starlight-rt: SDL audio: {}", sdl::error());
+        }
+    });
+}
+/// `starlight-rt --audio-devices`: the device names the launcher offers, as JSON.
+pub fn list_devices() {
+    let names = |r| devices(r).into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+    println!("{}", serde_json::json!({ "output": names(false), "input": names(true) }));
+}
+
 extern "C" fn output_start(u: *mut Unit) -> i32 {
     let unit = unsafe { &mut *u };
     unsafe {
-        if unit.stream.is_null() {
-            static INIT: std::sync::Once = std::sync::Once::new();
-            INIT.call_once(|| {
-                if !sdl::SDL_InitSubSystem(sdl::INIT_AUDIO) {
-                    eprintln!("starlight-rt: SDL audio: {}", sdl::error());
+        if unit.input_enabled && unit.input_stream.is_null() && std::env::var_os("STARLIGHT_NO_MIC").is_none() {
+            init_audio();
+            let f = unit.input_format;
+            // Interleaved on the SDL side; unit_render splits planar formats.
+            let spec = sdl::AudioSpec { format: f.sdl_format().unwrap_or(0x8120), channels: f.channels as c_int, freq: f.rate as c_int };
+            let device = chosen_device("STARLIGHT_AUDIO_IN", true, sdl::AUDIO_DEVICE_DEFAULT_RECORDING);
+            unit.input_stream = sdl::SDL_OpenAudioDeviceStream(device, &spec, capture, u.cast());
+            if unit.input_stream.is_null() {
+                eprintln!("starlight-rt: microphone: {}", sdl::error());
+            } else {
+                if let Some(g) = gain("STARLIGHT_AUDIO_IN_VOLUME") {
+                    sdl::SDL_SetAudioStreamGain(unit.input_stream, g);
                 }
-            });
+                log_once(format!("microphone {} Hz, {} channel(s)", f.rate, f.channels));
+            }
+        }
+        if !unit.input_stream.is_null() {
+            sdl::SDL_ResumeAudioStreamDevice(unit.input_stream);
+        }
+        if !unit.output_enabled {
+            return 0;
+        }
+        if unit.stream.is_null() {
+            init_audio();
             let frames = CString::new(FRAMES.load(Relaxed).to_string()).unwrap();
             sdl::SDL_SetHint(c"SDL_AUDIO_DEVICE_SAMPLE_FRAMES".as_ptr(), frames.as_ptr());
             let f = unit.format;
             let spec = sdl::AudioSpec { format: f.sdl_format().unwrap_or(0x8120), channels: f.channels as c_int, freq: f.rate as c_int };
-            unit.stream = sdl::SDL_OpenAudioDeviceStream(sdl::AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, u.cast());
+            let device = chosen_device("STARLIGHT_AUDIO_OUT", false, sdl::AUDIO_DEVICE_DEFAULT_PLAYBACK);
+            unit.stream = sdl::SDL_OpenAudioDeviceStream(device, &spec, feed, u.cast());
+            if let Some(g) = gain("STARLIGHT_AUDIO_OUT_VOLUME") {
+                sdl::SDL_SetAudioStreamGain(unit.stream, g);
+            }
             log_once(format!("output {} Hz, {} channel(s), {} frames per buffer, format {:?}", f.rate, f.channels, FRAMES.load(Relaxed), f));
             if unit.stream.is_null() {
                 eprintln!("starlight-rt: SDL_OpenAudioDeviceStream: {}", sdl::error());
@@ -484,8 +667,10 @@ extern "C" fn output_start(u: *mut Unit) -> i32 {
 }
 extern "C" fn output_stop(u: *mut Unit) -> i32 {
     let unit = unsafe { &mut *u };
-    if !unit.stream.is_null() {
-        unsafe { sdl::SDL_PauseAudioStreamDevice(unit.stream) };
+    for s in [unit.stream, unit.input_stream] {
+        if !s.is_null() {
+            unsafe { sdl::SDL_PauseAudioStreamDevice(s) };
+        }
     }
     0
 }

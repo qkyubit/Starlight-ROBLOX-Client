@@ -37,8 +37,26 @@ extern "C" fn success() -> c_int {
     KERN_SUCCESS
 }
 extern "C" fn nothing() {}
+/// A /proc/meminfo field in KiB, scaled down with the soft memory cap (see `physical_memory`).
 fn proc_kb(field: &str) -> u64 {
-    std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find(|l| l.starts_with(field)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok())).unwrap_or(0)
+    let kb: u64 = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find(|l| l.starts_with(field)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok())).unwrap_or(0);
+    (kb as f64 * memory_scale()) as u64
+}
+
+/// The machine's RAM as Roblox sees it: the real amount, or less with $STARLIGHT_RAM_MB (the launcher's soft
+/// memory cap). Roblox sizes its caches to it. sysctl hw.memsize and -[NSProcessInfo physicalMemory] use this.
+pub fn physical_memory() -> u64 {
+    let real = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE)) as u64 };
+    (real as f64 * memory_scale()) as u64
+}
+/// Cap ÷ real RAM, at most 1. System-wide page counts are scaled by it so "free" stays consistent with the total.
+fn memory_scale() -> f64 {
+    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let real = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE)) as f64 };
+        let cap = std::env::var("STARLIGHT_RAM_MB").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&m| m > 0.0);
+        cap.map_or(1.0, |mb| (mb * 1048576.0 / real).min(1.0))
+    })
 }
 /// This process's memory from /proc/self/status, in bytes: (virtual, resident, resident peak,
 /// footprint). macOS's phys_footprint is roughly anonymous resident memory plus swapped pages.

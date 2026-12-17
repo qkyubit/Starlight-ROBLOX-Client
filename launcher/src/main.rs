@@ -1,6 +1,8 @@
 //! starlight: installs, configures and launches the macOS Roblox player under starlight-rt.
 //! Network and archive work shells out to curl, unzip, base64 and ping.
 
+mod catalog;
+mod client_settings;
 mod gui;
 mod session;
 
@@ -49,10 +51,30 @@ auto_mtu = false
 # Ping target for the probe. The bottleneck is almost always your own link or VPN.
 mtu_target = "1.1.1.1"
 
+# Roblox's renderer: "metal" (Metal on Vulkan, full effects) or "gl" (OpenGL, reduced tier). One run: --gl
+renderer = "metal"
+# Ask Feral GameMode (if installed) to optimise the system while Roblox runs.
+gamemode = true
+# Soft memory cap in GiB (0 = off): Roblox is told the machine has this much RAM and sizes its caches to it.
+memory_cap_gb = 0
+
 # FastFlags for ClientAppSettings.json. Only flags on Roblox's allowlist are written (Roblox
 # ignores the rest); `starlight flags` reports any that are skipped. One run: `ff=Name=Value,...`.
 [fflags]
 # DFIntTextureQualityOverride = 3
+
+# Sound devices (names as `starlight-rt --audio-devices` lists them; "" = system default) and base volumes
+# (1.0 = unchanged). microphone = false gives Roblox no microphone at all.
+[audio]
+output = ""
+output_volume = 1.0
+input = ""
+input_volume = 1.0
+microphone = true
+
+# Roblox client settings Starlight writes before every launch (name = value as in GlobalBasicSettings_13.xml),
+# so they win over changes made in the game. Set from the Settings page ("pin").
+[client_pins]
 
 # The launcher window and loading popup. Custom CSS: custom.css beside this file.
 [launcher]
@@ -74,9 +96,29 @@ struct Config {
     swap_interval: i32,
     auto_mtu: bool,
     mtu_target: String,
+    renderer: String,
+    gamemode: bool,
+    memory_cap_gb: f64,
     fflags: BTreeMap<String, Value>,
+    audio: AudioConfig,
+    client_pins: BTreeMap<String, String>,
     launcher: LauncherConfig,
     env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct AudioConfig {
+    output: String,
+    output_volume: f64,
+    input: String,
+    input_volume: f64,
+    microphone: bool,
+}
+impl Default for AudioConfig {
+    fn default() -> Self {
+        AudioConfig { output: String::new(), output_volume: 1.0, input: String::new(), input_volume: 1.0, microphone: true }
+    }
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -100,32 +142,77 @@ impl Default for Config {
             swap_interval: 0,
             auto_mtu: false,
             mtu_target: "1.1.1.1".into(),
+            renderer: "metal".into(),
+            gamemode: true,
+            memory_cap_gb: 0.0,
             fflags: BTreeMap::new(),
+            audio: AudioConfig::default(),
+            client_pins: BTreeMap::new(),
             launcher: LauncherConfig::default(),
             env: BTreeMap::new(),
         }
     }
 }
 
-/// Settings the GUI may change: (key, allowed string values; empty = boolean).
-const SETTINGS: &[(&str, &[&str])] = &[("launcher.eye_candy", &[]), ("launcher.loading_detail", &["low", "detailed", "verbose"])];
+/// What a GUI-editable setting accepts.
+enum Kind {
+    Bool,
+    Choice(&'static [&'static str]),
+    Number(f64, f64),
+    Text,
+}
+/// Settings the GUI may change.
+const SETTINGS: &[(&str, Kind)] = &[
+    ("block_telemetry", Kind::Bool),
+    ("auto_mtu", Kind::Bool),
+    ("renderer", Kind::Choice(&["metal", "gl"])),
+    ("gamemode", Kind::Bool),
+    ("memory_cap_gb", Kind::Number(0.0, 1024.0)),
+    ("audio.output", Kind::Text),
+    ("audio.output_volume", Kind::Number(0.0, 2.0)),
+    ("audio.input", Kind::Text),
+    ("audio.input_volume", Kind::Number(0.0, 2.0)),
+    ("audio.microphone", Kind::Bool),
+    ("launcher.eye_candy", Kind::Bool),
+    ("launcher.loading_detail", Kind::Choice(&["low", "detailed", "verbose"])),
+];
 
 fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
-    let l = &config.launcher;
-    [("launcher.eye_candy", Value::from(l.eye_candy)), ("launcher.loading_detail", Value::from(l.loading_detail.as_str()))]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect()
+    let (a, l) = (&config.audio, &config.launcher);
+    [
+        ("block_telemetry", Value::from(config.block_telemetry)),
+        ("auto_mtu", Value::from(config.auto_mtu)),
+        ("renderer", Value::from(config.renderer.as_str())),
+        ("gamemode", Value::from(config.gamemode)),
+        ("memory_cap_gb", Value::from(config.memory_cap_gb)),
+        ("audio.output", Value::from(a.output.as_str())),
+        ("audio.output_volume", Value::from(a.output_volume)),
+        ("audio.input", Value::from(a.input.as_str())),
+        ("audio.input_volume", Value::from(a.input_volume)),
+        ("audio.microphone", Value::from(a.microphone)),
+        ("launcher.eye_candy", Value::from(l.eye_candy)),
+        ("launcher.loading_detail", Value::from(l.loading_detail.as_str())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
 }
 
 /// Changes one setting in config.toml, keeping the file's comments and layout.
 fn set_setting(key: &str, value: &Value) -> Result<Config> {
-    let (_, allowed) = SETTINGS.iter().find(|(k, _)| *k == key).ok_or(format!("unknown setting {key}"))?;
-    let item = match value {
-        Value::Bool(b) if allowed.is_empty() => toml_edit::value(*b),
-        Value::String(s) if allowed.contains(&s.as_str()) => toml_edit::value(s.as_str()),
+    let (_, kind) = SETTINGS.iter().find(|(k, _)| *k == key).ok_or(format!("unknown setting {key}"))?;
+    let item = match (kind, value) {
+        (Kind::Bool, Value::Bool(b)) => toml_edit::value(*b),
+        (Kind::Choice(allowed), Value::String(s)) if allowed.contains(&s.as_str()) => toml_edit::value(s.as_str()),
+        (Kind::Number(lo, hi), Value::Number(n)) if n.as_f64().is_some_and(|f| (*lo..=*hi).contains(&f)) => toml_edit::value(n.as_f64().unwrap_or(0.0)),
+        (Kind::Text, Value::String(s)) => toml_edit::value(s.as_str()),
         _ => return Err(format!("{key}: bad value {value}")),
     };
+    edit_config(key, Some(item))
+}
+
+/// Sets (or with None removes) one dotted key in config.toml, keeping comments and layout; returns the new config.
+fn edit_config(key: &str, item: Option<toml_edit::Item>) -> Result<Config> {
     load_config()?; // writes the default file first if there is none
     let path = config_path();
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -135,7 +222,13 @@ fn set_setting(key: &str, value: &Value) -> Result<Config> {
     for part in &parts[..parts.len() - 1] {
         table = table.entry(part).or_insert(toml_edit::table()).as_table_mut().ok_or(format!("{part} is not a table"))?;
     }
-    table[parts[parts.len() - 1]] = item;
+    let last = parts[parts.len() - 1];
+    match item {
+        Some(item) => table[last] = item,
+        None => {
+            table.remove(last);
+        }
+    }
     fs::write(&path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
     load_config()
 }
@@ -358,7 +451,7 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         ("STARLIGHT_UNRESOLVED", "log".into()),
         ("STARLIGHT_BLOCK_HOSTS", hosts.join(",")),
         // Roblox's Metal renderer on Vulkan (full effects tier); "0" falls back to its OpenGL path.
-        ("STARLIGHT_METAL", "1".into()),
+        ("STARLIGHT_METAL", if config.renderer == "gl" { "0" } else { "1" }.into()),
         ("STARLIGHT_MODS", mods_dir().display().to_string()),
     ]
     .into_iter()
@@ -368,6 +461,23 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         && let Ok(mtu) = fs::read_to_string(data_dir().join("mtu"))
     {
         env.insert("STARLIGHT_MTU".into(), mtu.trim().to_owned());
+    }
+    if config.memory_cap_gb > 0.0 {
+        env.insert("STARLIGHT_RAM_MB".into(), ((config.memory_cap_gb * 1024.0) as u64).to_string());
+    }
+    let a = &config.audio;
+    for (k, v) in [("STARLIGHT_AUDIO_OUT", a.output.clone()), ("STARLIGHT_AUDIO_IN", a.input.clone())] {
+        if !v.is_empty() {
+            env.insert(k.into(), v);
+        }
+    }
+    for (k, v) in [("STARLIGHT_AUDIO_OUT_VOLUME", a.output_volume), ("STARLIGHT_AUDIO_IN_VOLUME", a.input_volume)] {
+        if v != 1.0 {
+            env.insert(k.into(), v.to_string());
+        }
+    }
+    if !a.microphone {
+        env.insert("STARLIGHT_NO_MIC".into(), "1".into());
     }
     env.extend(config.env.clone());
     env
@@ -505,7 +615,7 @@ fn guest_home(config: &Config) -> PathBuf {
 /// value; the next launch without the option puts it back (Roblox saves the value on exit).
 const UNCAPPED: &str = "9999";
 fn apply_fps_cap(config: &Config, uncap: bool) -> Result<()> {
-    let path = guest_home(config).join("Library/Roblox/GlobalBasicSettings_13.xml");
+    let path = client_settings_path(config);
     let saved = data_dir().join("framerate-cap-before");
     let Ok(xml) = fs::read_to_string(&path) else {
         if uncap {
@@ -539,6 +649,58 @@ fn apply_fps_cap(config: &Config, uncap: bool) -> Result<()> {
 }
 
 /// Starts Roblox: with the loading popup when the GUI libraries are there, else as before.
+/// Pinned client settings (config `[client_pins]`) into Roblox's settings file. `--no-fps-cap` keeps its
+/// FramerateCap for the run.
+fn apply_client_pins(config: &Config, uncapped: bool) -> Result<()> {
+    if config.client_pins.is_empty() {
+        return Ok(());
+    }
+    let path = client_settings_path(config);
+    let Ok(mut xml) = fs::read_to_string(&path) else { return Ok(()) };
+    let current = client_settings::parse(&xml);
+    for (name, value) in &config.client_pins {
+        if uncapped && name == "FramerateCap" {
+            continue;
+        }
+        let Some(s) = current.iter().find(|s| &s.name == name) else {
+            eprintln!("pinned client setting {name}: Roblox has no such setting (skipped)");
+            continue;
+        };
+        match client_settings::normalise(&s.kind, value).and_then(|v| client_settings::set(&xml, name, &v)) {
+            Ok(x) => xml = x,
+            Err(e) => eprintln!("pinned client setting {name}: {e} (skipped)"),
+        }
+    }
+    fs::write(&path, xml).map_err(|e| format!("{}: {e}", path.display()))
+}
+fn client_settings_path(config: &Config) -> PathBuf {
+    guest_home(config).join("Library/Roblox/GlobalBasicSettings_13.xml")
+}
+/// A Starlight runtime is running Roblox (any instance): Roblox rewrites its settings file when it exits.
+fn roblox_running() -> bool {
+    fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+        fs::read(e.path().join("cmdline")).is_ok_and(|c| c.split(|&b| b == 0).next().is_some_and(|argv0| argv0.ends_with(b"starlight-rt")))
+    })
+}
+
+/// Feral GameMode for the game's process, when libgamemode is installed and `gamemode` is on.
+fn request_gamemode(pid: u32) {
+    unsafe {
+        let lib = libc::dlopen(c"libgamemode.so.0".as_ptr(), libc::RTLD_NOW);
+        if lib.is_null() {
+            return;
+        }
+        let f = libc::dlsym(lib, c"real_gamemode_request_start_for".as_ptr());
+        if f.is_null() {
+            return;
+        }
+        let start: unsafe extern "C" fn(libc::pid_t) -> libc::c_int = std::mem::transmute(f);
+        if start(pid as libc::pid_t) != 0 {
+            eprintln!("starlight: GameMode request failed (is gamemoded running?)");
+        }
+    }
+}
+
 fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()> {
     if gui::init() {
         return gui::launch(config, target, opts);
@@ -571,6 +733,7 @@ fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, prog
     progress("Applying settings", &format!("{} FastFlag(s) from config, frame-rate cap", config.fflags.len() + opts.flags.len()));
     write_flags(config, &opts.flags)?;
     apply_fps_cap(config, opts.no_fps_cap)?;
+    apply_client_pins(config, opts.no_fps_cap)?;
     progress("Launching the client", &format!("{} with {}", runtime_binary().display(), current_app().display()));
     let mut cmd = Command::new(runtime_binary());
     cmd.arg(current_app().join(BINARY_IN_APP)).envs(runtime_env(config));
@@ -616,6 +779,9 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
     let since = std::time::SystemTime::now();
     let mut child = cmd.spawn().map_err(|e| format!("start {:?}: {e}", cmd.get_program()))?;
     *session::ACTIVE.lock().unwrap() = Some(control.clone());
+    if config.gamemode {
+        request_gamemode(child.id());
+    }
     let debug = env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
     let logs = guest_home(config).join("Library/Logs/Roblox");
     session::watch(&logs, since, || matches!(child.try_wait(), Ok(None)), |event| {
@@ -798,6 +964,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings edits on a scratch config and guest home: typed values, comments kept, pins re-applied.
+    #[test]
+    fn settings_edits() {
+        let dir = std::env::temp_dir().join(format!("starlight-test-{}", std::process::id()));
+        let home = dir.join("home");
+        fs::create_dir_all(home.join("Library/Roblox")).unwrap();
+        // SAFETY: the only test touching these variables.
+        unsafe { env::set_var("XDG_CONFIG_HOME", dir.join("config")) };
+        let xml = "<roblox><Properties>\n<int name=\"FramerateCap\">240</int>\n<bool name=\"Fullscreen\">true</bool>\n</Properties></roblox>";
+        fs::write(home.join("Library/Roblox/GlobalBasicSettings_13.xml"), xml).unwrap();
+        load_config().unwrap(); // writes the default config
+        edit_config("env.STARLIGHT_HOME", Some(toml_edit::value(home.display().to_string()))).unwrap();
+
+        let c = set_setting("audio.output_volume", &serde_json::json!(0.5)).unwrap();
+        assert_eq!(c.audio.output_volume, 0.5);
+        assert!(set_setting("audio.output_volume", &serde_json::json!(5.0)).is_err(), "out of range");
+        assert!(set_setting("renderer", &serde_json::json!("dx12")).is_err(), "not a choice");
+        assert!(fs::read_to_string(config_path()).unwrap().contains("# Sound devices"), "comments kept");
+
+        let c = edit_config("fflags.FFlagDebugSkyGray", Some(toml_edit::value(true))).unwrap();
+        assert_eq!(c.fflags.get("FFlagDebugSkyGray"), Some(&Value::Bool(true)));
+        let c = edit_config("fflags.FFlagDebugSkyGray", None).unwrap();
+        assert!(c.fflags.is_empty());
+
+        let c = edit_config("client_pins.FramerateCap", Some(toml_edit::value("144"))).unwrap();
+        apply_client_pins(&c, false).unwrap();
+        let after = fs::read_to_string(client_settings_path(&c)).unwrap();
+        assert!(after.contains("<int name=\"FramerateCap\">144</int>") && after.contains("<bool name=\"Fullscreen\">true</bool>"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn web_links() {
