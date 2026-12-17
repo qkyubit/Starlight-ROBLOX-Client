@@ -128,6 +128,11 @@ fn rgba(b: &Bitmap) -> Vec<u8> {
 }
 
 extern "C" fn cursor_init_image(this: Id, _: Sel, img: Id, hot: Point) -> Id {
+    // STARLIGHT_SYSTEM_CURSOR: no image cursors, so `set` shows the desktop's own pointer.
+    static SYSTEM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STARLIGHT_SYSTEM_CURSOR").is_some());
+    if *SYSTEM {
+        return this;
+    }
     let Some(b) = image(img).reps.iter().find_map(|&r| bitmap(r)) else { return this };
     let size = image(img).size;
     let scale = if size.w > 0.0 { b.wide as f64 / size.w } else { 1.0 };

@@ -3,6 +3,7 @@
 
 mod catalog;
 mod client_settings;
+mod customise;
 mod gui;
 mod session;
 
@@ -76,6 +77,22 @@ microphone = true
 # so they win over changes made in the game. Set from the Settings page ("pin").
 [client_pins]
 
+# Customisation, layered over Roblox's files at run time (the client is never changed). Your own files for
+# "custom" are set on the Mods page. Your mods folder wins over all of these.
+[customise]
+# "default", "oof" (the classic death sound) or "custom".
+death_sound = "default"
+# The 2008-2015 movement sounds (Roblox's own copies, downloaded once).
+classic_sounds = false
+# "default" or "custom"; font_scope: "ui" (Roblox's own UI font) or "all" (every font games can pick).
+font = "default"
+font_scope = "ui"
+# The default sky (games with their own sky keep it): "default", "classic" or "custom".
+sky = "default"
+# "default" or "custom" (your edited cursor images); system_cursor shows the desktop's pointer instead.
+cursors = "default"
+system_cursor = false
+
 # The launcher window and loading popup. Custom CSS: custom.css beside this file.
 [launcher]
 # Animations, star field, blur and glow; false makes the launcher lighter.
@@ -102,8 +119,27 @@ struct Config {
     fflags: BTreeMap<String, Value>,
     audio: AudioConfig,
     client_pins: BTreeMap<String, String>,
+    customise: CustomiseConfig,
     launcher: LauncherConfig,
     env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct CustomiseConfig {
+    death_sound: String,
+    classic_sounds: bool,
+    font: String,
+    font_scope: String,
+    sky: String,
+    cursors: String,
+    system_cursor: bool,
+}
+impl Default for CustomiseConfig {
+    fn default() -> Self {
+        let d = |s: &str| s.to_owned();
+        CustomiseConfig { death_sound: d("default"), classic_sounds: false, font: d("default"), font_scope: d("ui"), sky: d("default"), cursors: d("default"), system_cursor: false }
+    }
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -148,6 +184,7 @@ impl Default for Config {
             fflags: BTreeMap::new(),
             audio: AudioConfig::default(),
             client_pins: BTreeMap::new(),
+            customise: CustomiseConfig::default(),
             launcher: LauncherConfig::default(),
             env: BTreeMap::new(),
         }
@@ -175,10 +212,17 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("audio.microphone", Kind::Bool),
     ("launcher.eye_candy", Kind::Bool),
     ("launcher.loading_detail", Kind::Choice(&["low", "detailed", "verbose"])),
+    ("customise.death_sound", Kind::Choice(&["default", "oof", "custom"])),
+    ("customise.classic_sounds", Kind::Bool),
+    ("customise.font", Kind::Choice(&["default", "custom"])),
+    ("customise.font_scope", Kind::Choice(&["ui", "all"])),
+    ("customise.sky", Kind::Choice(&["default", "classic", "custom"])),
+    ("customise.cursors", Kind::Choice(&["default", "custom"])),
+    ("customise.system_cursor", Kind::Bool),
 ];
 
 fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
-    let (a, l) = (&config.audio, &config.launcher);
+    let (a, l, c) = (&config.audio, &config.launcher, &config.customise);
     [
         ("block_telemetry", Value::from(config.block_telemetry)),
         ("auto_mtu", Value::from(config.auto_mtu)),
@@ -192,6 +236,13 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("audio.microphone", Value::from(a.microphone)),
         ("launcher.eye_candy", Value::from(l.eye_candy)),
         ("launcher.loading_detail", Value::from(l.loading_detail.as_str())),
+        ("customise.death_sound", Value::from(c.death_sound.as_str())),
+        ("customise.classic_sounds", Value::from(c.classic_sounds)),
+        ("customise.font", Value::from(c.font.as_str())),
+        ("customise.font_scope", Value::from(c.font_scope.as_str())),
+        ("customise.sky", Value::from(c.sky.as_str())),
+        ("customise.cursors", Value::from(c.cursors.as_str())),
+        ("customise.system_cursor", Value::from(c.system_cursor)),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -452,7 +503,7 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         ("STARLIGHT_BLOCK_HOSTS", hosts.join(",")),
         // Roblox's Metal renderer on Vulkan (full effects tier); "0" falls back to its OpenGL path.
         ("STARLIGHT_METAL", if config.renderer == "gl" { "0" } else { "1" }.into()),
-        ("STARLIGHT_MODS", mods_dir().display().to_string()),
+        ("STARLIGHT_MODS", customise::overlay()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -478,6 +529,9 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     }
     if !a.microphone {
         env.insert("STARLIGHT_NO_MIC".into(), "1".into());
+    }
+    if config.customise.system_cursor {
+        env.insert("STARLIGHT_SYSTEM_CURSOR".into(), "1".into());
     }
     env.extend(config.env.clone());
     env
@@ -734,6 +788,7 @@ fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, prog
     write_flags(config, &opts.flags)?;
     apply_fps_cap(config, opts.no_fps_cap)?;
     apply_client_pins(config, opts.no_fps_cap)?;
+    customise::build(&config.customise, &current_app(), progress)?;
     progress("Launching the client", &format!("{} with {}", runtime_binary().display(), current_app().display()));
     let mut cmd = Command::new(runtime_binary());
     cmd.arg(current_app().join(BINARY_IN_APP)).envs(runtime_env(config));

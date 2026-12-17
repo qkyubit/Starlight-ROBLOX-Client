@@ -82,6 +82,12 @@ api! {
     gtk_menu_new: fn() -> G;
     gtk_menu_item_new_with_label: fn(*const c_char) -> G;
     gtk_menu_shell_append: fn(G, G);
+    gtk_box_new: fn(c_int, c_int) -> G;
+    gtk_window_set_titlebar: fn(G, G);
+    gtk_css_provider_new: fn() -> G;
+    gtk_css_provider_load_from_data: fn(G, *const c_char, isize, *mut G) -> c_int;
+    gtk_style_context_add_provider_for_screen: fn(G, G, u32);
+    gdk_screen_get_default: fn() -> G;
 }
 
 static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
@@ -100,7 +106,16 @@ pub fn init() -> bool {
         let api = load_api()?;
         // The Wayland app id: matches starlight.desktop (icon, taskbar grouping).
         (api.g_set_prgname)(c"starlight".as_ptr());
-        ((api.gtk_init_check)(std::ptr::null_mut(), std::ptr::null_mut()) != 0).then_some(api)
+        if (api.gtk_init_check)(std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        // Our windows draw everything themselves. GTK's client-side frame (used so KDE adds no title bar, see
+        // `page`) gets no shadow, border or margin.
+        let css = c"window.csd, window.csd decoration, decoration { box-shadow: none; border: none; margin: 0; padding: 0; border-radius: 0; background: transparent; } .titlebar, headerbar { min-height: 0; padding: 0; margin: 0; border: none; background: none; box-shadow: none; }";
+        let provider = (api.gtk_css_provider_new)();
+        (api.gtk_css_provider_load_from_data)(provider, css.as_ptr(), -1, std::ptr::null_mut());
+        (api.gtk_style_context_add_provider_for_screen)((api.gdk_screen_get_default)(), provider, 800); // USER priority
+        Some(api)
     })
     .is_some()
 }
@@ -170,6 +185,9 @@ fn page(title: &str, size: (i32, i32), popup: bool, verbose: bool, lite: bool, h
         (a.gtk_window_set_title)(window, title.as_ptr());
         (a.gtk_window_set_default_size)(window, size.0, size.1);
         (a.gtk_window_set_decorated)(window, 0);
+        // An undecorated GTK3 window asks KWin for server-side decorations (a KDE title bar). An empty client-side
+        // title bar makes GTK ask for client-side mode instead, so no title bar is drawn at all.
+        (a.gtk_window_set_titlebar)(window, (a.gtk_box_new)(0, 0));
         (a.gtk_window_set_position)(window, 1); // centre
         if !popup {
             (a.gtk_widget_set_size_request)(window, 720, 460);
@@ -341,6 +359,7 @@ fn state(config: &Config) -> Value {
         "version": format!("v{}", env!("CARGO_PKG_VERSION")),
         "customCss": custom_css_path().display().to_string(),
         "mods": mods,
+        "custom": customise::gui_state(&current_app()),
         "about": about,
     })
 }
@@ -561,6 +580,14 @@ fn main_window(config: &Config) -> &'static Page {
                 page.hide();
                 start_game(target, RunOptions::default());
             }
+            Some("save-custom") => match customise::save(v["slot"].as_str().unwrap_or_default(), v["data"].as_str().unwrap_or_default()) {
+                Ok(()) => page.send(&json!({ "state": state(&config), "notice": "Saved. Applies the next time Roblox starts." })),
+                Err(e) => page.send(&json!({ "error": e })),
+            },
+            Some("clear-custom") => match customise::clear(v["slot"].as_str().unwrap_or_default()) {
+                Ok(()) => page.send(&json!({ "state": state(&config) })),
+                Err(e) => page.send(&json!({ "error": e })),
+            },
             Some("open-mods") => {
                 let _ = fs::create_dir_all(mods_dir().join("content"));
                 open(&mods_dir());

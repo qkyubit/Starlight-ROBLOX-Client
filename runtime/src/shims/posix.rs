@@ -111,12 +111,14 @@ fn check(r: c_int) -> c_int {
 /// Mods (user's decision, 2026-12-17): files under $STARLIGHT_MODS mirror the app's `Contents/Resources/`
 /// (e.g. `content/sounds/ouch.ogg`). When Roblox opens or stats the original, it gets the mod instead; the
 /// client's own files stay untouched. Read once at start: a mod change applies on the next launch.
+/// Several folders separated by `:`: the first one holding a file wins (the user's own mods before presets).
 static MODS: std::sync::LazyLock<std::collections::HashMap<Vec<u8>, std::ffi::CString>> = std::sync::LazyLock::new(|| {
     let mut map = std::collections::HashMap::new();
-    if let Some(root) = std::env::var_os("STARLIGHT_MODS").map(std::path::PathBuf::from) {
+    for root in std::env::var_os("STARLIGHT_MODS").iter().flat_map(std::env::split_paths) {
+        let before = map.len();
         collect_mods(&root, &root, &mut map);
-        if !map.is_empty() {
-            eprintln!("starlight-rt: {} mod file(s) from {}", map.len(), root.display());
+        if map.len() > before {
+            eprintln!("starlight-rt: {} mod file(s) from {}", map.len() - before, root.display());
         }
     }
     map
@@ -128,7 +130,7 @@ fn collect_mods(root: &std::path::Path, dir: &std::path::Path, map: &mut std::co
         if path.is_dir() {
             collect_mods(root, &path, map);
         } else if let (Ok(rel), Ok(full)) = (path.strip_prefix(root), std::ffi::CString::new(path.as_os_str().as_bytes())) {
-            map.insert(rel.as_os_str().as_bytes().to_vec(), full);
+            map.entry(rel.as_os_str().as_bytes().to_vec()).or_insert(full);
         }
     }
 }

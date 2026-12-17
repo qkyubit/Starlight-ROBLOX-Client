@@ -22,7 +22,9 @@
     <nav>
       <button data-page="play" class="active"><svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>Play</button>
       <button data-page="mods"><svg viewBox="0 0 24 24"><path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3z"/></svg>Mods</button>
+      <div class="subnav" data-for="mods"></div>
       <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Settings</button>
+      <div class="subnav" data-for="settings"></div>
       <button data-page="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>About</button>
       <div class="grow"></div>
       <div class="version" id="version"></div>
@@ -44,13 +46,78 @@
 
       <section id="mods">
         <h1>Mods</h1>
-        <p class="lead">Replace Roblox's textures, sounds, fonts and more. Roblox's own files are never changed.</p>
+        <p class="lead">Change Roblox's sounds, font, sky and cursors. Roblox's own files are never changed; changes
+          apply the next time Roblox starts.</p>
+
+        <h2>Sounds</h2>
         <div class="card">
-          <p style="margin-top:0">Put files in the mods folder under the same path they have in Roblox's <code>Resources</code>
-            folder, for example <code>content/sounds/ouch.ogg</code>. Changes apply the next time Roblox starts.</p>
+          <div class="setting">
+            <div class="label">Death sound<small>Plays when your character dies. Games that set their own keep it.</small></div>
+            <button class="btn small" id="play-death" title="Listen">Listen</button>
+            <div class="segmented" data-setting="customise.death_sound">
+              <button data-value="default">Default</button><button data-value="oof">Classic oof</button><button data-value="custom">Custom</button>
+            </div>
+          </div>
+          <div class="setting" data-show="customise.death_sound=custom">
+            <div class="label">Your death sound<small data-file="death"></small></div>
+            <button class="btn small" data-pick="death" data-accept="audio/*,.ogg,.mp3,.wav">Choose file…</button>
+          </div>
+          <div class="setting">
+            <div class="label">Classic movement sounds<small>The 2008–2015 footsteps, jump, landing, falling and get-up
+              sounds: Roblox's own copies, downloaded once.</small></div>
+            <button class="switch" data-setting="customise.classic_sounds"></button>
+          </div>
+        </div>
+
+        <h2>Font</h2>
+        <div class="card">
+          <div class="setting">
+            <div class="label">Font<small>Your own font file (.ttf or .otf) in place of Roblox's.</small></div>
+            <div class="segmented" data-setting="customise.font"><button data-value="default">Default</button><button data-value="custom">Custom</button></div>
+          </div>
+          <div class="setting" data-show="customise.font=custom">
+            <div class="label">Your font<small data-file="font"></small></div>
+            <button class="btn small" data-pick="font" data-accept=".ttf,.otf,font/*">Choose file…</button>
+          </div>
+          <div class="setting" data-show="customise.font=custom">
+            <div class="label">Replace<small id="font-scope-desc"></small></div>
+            <div class="segmented" data-setting="customise.font_scope"><button data-value="ui">Roblox's UI font</button><button data-value="all">Every font</button></div>
+          </div>
+          <div class="font-sample" id="font-sample">The quick brown fox jumps over the lazy dog. 0123456789</div>
+        </div>
+
+        <h2>Sky</h2>
+        <div class="card">
+          <div class="setting">
+            <div class="label">Skybox<small>Replaces Roblox's default sky. Games with their own sky keep theirs.</small></div>
+            <div class="segmented" data-setting="customise.sky">
+              <button data-value="default">Default</button><button data-value="classic">Classic</button><button data-value="custom">Custom</button>
+            </div>
+          </div>
+          <div class="sky-grid" data-show="customise.sky=custom" id="sky-grid"></div>
+        </div>
+
+        <h2>Cursor</h2>
+        <div class="card">
+          <div class="setting">
+            <div class="label">Use the system cursor<small>Your desktop's pointer instead of Roblox's, also in games that set their own.</small></div>
+            <button class="switch" data-setting="customise.system_cursor"></button>
+          </div>
+          <div class="setting">
+            <div class="label">Cursor images<small>Your own images, sized and cleaned up in the editor.</small></div>
+            <div class="segmented" data-setting="customise.cursors"><button data-value="default">Default</button><button data-value="custom">Custom</button></div>
+          </div>
+          <div class="cursor-grid" data-show="customise.cursors=custom" id="cursor-grid"></div>
+        </div>
+
+        <h2>Your own files</h2>
+        <div class="card">
+          <p style="margin-top:0">Anything else: put files in the mods folder under the same path they have in Roblox's
+            <code>Resources</code> folder, for example <code>content/textures/…</code>. They win over the choices above.</p>
           <button class="btn" data-cmd="open-mods">Open mods folder</button>
           <ul class="list" id="mod-files"></ul>
         </div>
+        <input type="file" id="picker" hidden>
       </section>
 
       <section id="settings">
@@ -94,7 +161,6 @@
             </div>
           </div>
         </div>
-        <div class="toast" id="toast"></div>
       </section>
 
       <section id="about">
@@ -103,6 +169,40 @@
         <div class="card kv" id="about-kv"></div>
       </section>
     </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <div class="modal" id="cursor-editor">
+    <div class="dialog">
+      <div class="dialog-head">Edit cursor: <span id="ce-name"></span></div>
+      <div class="ce-body">
+        <div class="ce-previews">
+          <canvas id="ce-zoom" width="256" height="256" title="4× zoom; the cross marks the click point"></canvas>
+          <div class="ce-sample" id="ce-sample" title="Real size: move the pointer here to try it">
+            <div class="mock-top"><span class="mock-round"></span><span class="mock-round"></span></div>
+            <div class="mock-panel">
+              <div class="mock-title">Settings</div>
+              <div class="mock-row">Camera sensitivity <span class="mock-pill">1.0</span></div>
+              <div class="mock-row">Fullscreen <span class="mock-toggle"></span></div>
+              <div class="mock-btn">Leave</div>
+            </div>
+            <img class="mock-cursor" id="ce-static" alt="">
+          </div>
+        </div>
+        <div class="ce-controls">
+          <div class="row"><button class="btn small" id="ce-pick">Choose image…</button><button class="btn small" id="ce-original">Roblox's image</button></div>
+          <label>Size <input type="range" id="ce-scale" min="0.1" max="4" step="0.01"><span id="ce-scale-v"></span></label>
+          <label>Move left/right <input type="range" id="ce-dx" min="-48" max="48" step="1"><span id="ce-dx-v"></span></label>
+          <label>Move up/down <input type="range" id="ce-dy" min="-48" max="48" step="1"><span id="ce-dy-v"></span></label>
+          <label>Sharpen <input type="range" id="ce-sharpen" min="0" max="2" step="0.05"><span id="ce-sharpen-v"></span></label>
+          <label class="check"><input type="checkbox" id="ce-bg"> Remove background</label>
+          <label>Tolerance <input type="range" id="ce-tol" min="0" max="160" step="1"><span id="ce-tol-v"></span></label>
+          <p class="hint">Line the tip up with the cross: that is where clicks land.</p>
+          <div class="row end"><button class="btn" id="ce-cancel">Cancel</button><button class="btn primary" id="ce-save">Save</button></div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="loader" id="loader">
@@ -224,9 +324,152 @@ function render() {
   $('#mod-files').innerHTML = '';
   for (const f of state.mods || []) { const li = document.createElement('li'); li.textContent = f; $('#mod-files').append(li); }
   if (!(state.mods || []).length) $('#mod-files').innerHTML = '<li>No mods yet.</li>';
+  renderMods();
+  subnav();
   const kv = $('#about-kv'); kv.innerHTML = '';
   for (const [k, v] of state.about || []) { const a = document.createElement('span'); a.textContent = k; const b = document.createElement('span'); b.textContent = v; kv.append(a, b); }
 }
+
+// ---- Mods page --------------------------------------------------------------------------------
+const SKY = [['up', 'Top'], ['dn', 'Bottom'], ['lf', 'Left'], ['rt', 'Right'], ['ft', 'Front'], ['bk', 'Back']];
+const CURSORS = [['ArrowFarCursor', 'Pointer'], ['ArrowCursor', 'Pointer over something clickable'], ['IBeamCursor', 'Text']];
+const picked = {};   // slot -> data URL chosen this session (previews)
+function renderMods() {
+  const s = state.settings, c = state.custom; if (!c) return;
+  $$('[data-show]').forEach(el => { const [k, v] = el.dataset.show.split('='); el.style.display = s[k] === v ? '' : 'none'; });
+  $$('[data-file]').forEach(el => el.textContent = c.set[el.dataset.file] ? (picked[el.dataset.file] ? 'Chosen this session' : 'Your file is set') : 'No file chosen yet');
+  $('#font-scope-desc').textContent = s['customise.font_scope'] === 'all'
+    ? `All ${c.fontsAll} fonts games can pick; other alphabets and emoji keep their fonts.` : `BuilderSans (${c.fontsUi} files): menus, chat and Roblox's own interface.`;
+  $('#font-sample').style.display = s['customise.font'] === 'custom' && picked.font ? '' : 'none';
+  const sky = $('#sky-grid'); sky.innerHTML = '';
+  for (const [f, label] of SKY) {
+    const t = document.createElement('button'); t.className = 'tile' + (c.set['sky_' + f] ? ' set' : '');
+    if (picked['sky_' + f]) t.style.backgroundImage = `url(${picked['sky_' + f]})`;
+    t.innerHTML = `<span>${label}</span><small>${c.set['sky_' + f] ? 'Set' : 'Default'}</small>`;
+    t.onclick = () => pick('sky_' + f, 'image/*');
+    sky.append(t);
+  }
+  const grid = $('#cursor-grid'); grid.innerHTML = '';
+  for (const [name, label] of CURSORS) {
+    const cur = c.cursors[name] || {}, t = document.createElement('div'); t.className = 'cursor-tile';
+    const img = document.createElement('img'); img.src = cur.custom || cur.default || ''; t.append(img);
+    const l = document.createElement('div'); l.innerHTML = `${label}<small>${cur.custom ? 'Custom' : "Roblox's"}</small>`; t.append(l);
+    const e = document.createElement('button'); e.className = 'btn small'; e.textContent = 'Edit…'; e.onclick = () => editCursor(name, label); t.append(e);
+    if (cur.custom) { const r = document.createElement('button'); r.className = 'btn small'; r.textContent = 'Reset'; r.onclick = () => send('clear-custom', { slot: 'cursor_' + name }); t.append(r); }
+    grid.append(t);
+  }
+}
+// A file for a slot: read it in the page and hand it to the launcher (base64).
+function readFile(accept, then) {
+  const p = $('#picker'); p.accept = accept; p.value = '';
+  p.onchange = () => {
+    const f = p.files[0]; if (!f) return;
+    if (f.size > 32 << 20) return toast('That file is over 32 MB', true);
+    const r = new FileReader(); r.onload = () => then(r.result, f); r.readAsDataURL(f);
+  };
+  p.click();
+}
+function pick(slot, accept) {
+  readFile(accept, url => {
+    picked[slot] = url;
+    if (slot === 'font') new FontFace('starlight-custom', `url(${url})`).load().then(face => { document.fonts.add(face); $('#font-sample').style.fontFamily = 'starlight-custom'; }).catch(() => toast('Not a font this page can read (Roblox may still)', true));
+    send('save-custom', { slot, data: url });
+  });
+}
+$$('[data-pick]').forEach(b => b.onclick = () => pick(b.dataset.pick, b.dataset.accept));
+$('#play-death').onclick = () => {
+  const v = state.settings['customise.death_sound'], snd = state.custom && state.custom.sounds;
+  const url = v === 'custom' ? picked.death : snd && snd[v];
+  if (!url) return toast(v === 'custom' ? 'Choose the file again to listen to it here' : 'Sound not available', true);
+  new Audio(url).play().catch(() => toast('This sound can\'t be played here (Roblox may still play it)', true));
+};
+
+// ---- cursor editor: the result is a 64×64 PNG like Roblox's own; HOT is where Roblox puts the click point.
+const CS = 64, HOT = { x: 32, y: 32 };
+const ce = { name: '', src: null, scale: 1, dx: 0, dy: 0, sharpen: 0, bg: false, tol: 40, out: document.createElement('canvas') };
+ce.out.width = ce.out.height = CS;
+function editCursor(name, label) {
+  ce.name = name; $('#ce-name').textContent = label;
+  const cur = state.custom.cursors[name] || {};
+  loadSource(cur.custom || cur.default);
+  $('#cursor-editor').classList.add('open');
+}
+function loadSource(url) {
+  if (!url) return;
+  const img = new Image();
+  img.onload = () => {
+    ce.src = img; Object.assign(ce, { dx: 0, dy: 0, sharpen: 0, bg: false });
+    ce.scale = 1; syncControls(); draw();
+  };
+  img.src = url;
+}
+// Background removal: flood fill from the border through pixels close to the corner colour.
+function removeBackground(img, tol) {
+  const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+  const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+  const d = g.getImageData(0, 0, c.width, c.height), p = d.data, w = c.width, h = c.height;
+  const ref = [p[0], p[1], p[2]], seen = new Uint8Array(w * h), stack = [];
+  const near = i => Math.abs(p[i * 4] - ref[0]) + Math.abs(p[i * 4 + 1] - ref[1]) + Math.abs(p[i * 4 + 2] - ref[2]) <= tol * 3 || p[i * 4 + 3] < 8;
+  for (let x = 0; x < w; x++) stack.push(x, (h - 1) * w + x);
+  for (let y = 0; y < h; y++) stack.push(y * w, y * w + w - 1);
+  while (stack.length) {
+    const i = stack.pop(); if (seen[i] || !near(i)) continue;
+    seen[i] = 1; p[i * 4 + 3] = 0;
+    const x = i % w, y = (i / w) | 0;
+    if (x > 0) stack.push(i - 1); if (x < w - 1) stack.push(i + 1); if (y > 0) stack.push(i - w); if (y < h - 1) stack.push(i + w);
+  }
+  g.putImageData(d, 0, 0); return c;
+}
+function sharpen(g, amount) {
+  if (!amount) return;
+  const d = g.getImageData(0, 0, CS, CS), p = d.data, q = new Uint8ClampedArray(p);
+  for (let y = 0; y < CS; y++) for (let x = 0; x < CS; x++) {
+    const i = (y * CS + x) * 4; if (!p[i + 3]) continue;
+    for (let k = 0; k < 3; k++) {
+      let sum = 0, n = 0;
+      for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
+        const xx = x + ox, yy = y + oy; if (xx < 0 || yy < 0 || xx >= CS || yy >= CS) continue;
+        sum += p[(yy * CS + xx) * 4 + k]; n++;
+      }
+      q[i + k] = p[i + k] + amount * (p[i + k] - sum / n);
+    }
+  }
+  g.putImageData(new ImageData(q, CS, CS), 0, 0);
+}
+function draw() {
+  if (!ce.src) return;
+  const src = ce.bg ? removeBackground(ce.src, ce.tol) : ce.src;
+  const w = ce.src.naturalWidth, h = ce.src.naturalHeight, fit = Math.min(CS / w, CS / h) * ce.scale;
+  const g = ce.out.getContext('2d'); g.clearRect(0, 0, CS, CS);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(src, (CS - w * fit) / 2 + ce.dx, (CS - h * fit) / 2 + ce.dy, w * fit, h * fit);
+  sharpen(g, ce.sharpen);
+  // 4× zoom on a checkerboard, with the click point.
+  const z = $('#ce-zoom').getContext('2d'), Z = 4;
+  for (let y = 0; y < CS; y += 4) for (let x = 0; x < CS; x += 4) { z.fillStyle = ((x + y) / 4) % 2 ? '#2a2f4a' : '#3a4062'; z.fillRect(x * Z, y * Z, 4 * Z, 4 * Z); }
+  z.imageSmoothingEnabled = false; z.drawImage(ce.out, 0, 0, CS * Z, CS * Z);
+  z.strokeStyle = '#ff5c7a'; z.lineWidth = 1;
+  z.beginPath(); z.moveTo(HOT.x * Z + Z / 2, HOT.y * Z - 10); z.lineTo(HOT.x * Z + Z / 2, HOT.y * Z + Z + 10);
+  z.moveTo(HOT.x * Z - 10, HOT.y * Z + Z / 2); z.lineTo(HOT.x * Z + Z + 10, HOT.y * Z + Z / 2); z.stroke();
+  const url = ce.out.toDataURL('image/png');
+  $('#ce-static').src = url;
+  $('#ce-sample').style.cursor = `url(${url}) ${HOT.x} ${HOT.y}, auto`;
+}
+function syncControls() {
+  const show = { scale: v => Math.round(v * 100) + '%', dx: v => v + ' px', dy: v => v + ' px', sharpen: v => Math.round(v * 100) + '%', tol: v => v };
+  for (const k in show) { $('#ce-' + k).value = ce[k]; $(`#ce-${k}-v`).textContent = show[k](ce[k]); }
+  $('#ce-bg').checked = ce.bg; $('#ce-tol').disabled = !ce.bg;
+}
+for (const k of ['scale', 'dx', 'dy', 'sharpen', 'tol']) $('#ce-' + k).oninput = e => { ce[k] = Number(e.target.value); syncControls(); draw(); };
+$('#ce-bg').onchange = e => { ce.bg = e.target.checked; syncControls(); draw(); };
+$('#ce-pick').onclick = () => readFile('image/*', url => loadSource(url));
+$('#ce-original').onclick = () => loadSource((state.custom.cursors[ce.name] || {}).default);
+$('#ce-cancel').onclick = () => $('#cursor-editor').classList.remove('open');
+$('#ce-save').onclick = () => {
+  send('save-custom', { slot: 'cursor_' + ce.name, data: ce.out.toDataURL('image/png') });
+  if (state.settings['customise.cursors'] !== 'custom') send('set', { key: 'customise.cursors', value: 'custom' });
+  $('#cursor-editor').classList.remove('open');
+};
 
 // Loading popup: low shows only the heading, detailed one line, verbose the whole log.
 function progress(p) {
@@ -239,11 +482,42 @@ function progress(p) {
 $$('.tabs button').forEach(b => b.onclick = () => {
   $$('.tabs button').forEach(x => x.classList.toggle('on', x === b));
   $$('.tab').forEach(x => x.classList.toggle('on', x.id === 'tab-' + b.dataset.tab));
+  $('main').scrollTop = 0; subnav();
 });
-$('#roblox-filter').oninput = renderEditor;
+
+// Sidebar dropdown: the open page's sections (Settings: the open tab's groups); clicking one scrolls to it.
+const heads = page => $$(page.id === 'settings' ? '.tab.on h2' : ':scope > h2', page);
+function subnav() {
+  const page = $('section.active');
+  $$('.subnav').forEach(box => {
+    const list = page && box.dataset.for === page.id ? heads(page) : [];
+    const key = list.map(h => h.textContent).join('|');
+    if (box.dataset.key !== key) {
+      box.dataset.key = key; box.innerHTML = '';
+      for (const h of list) {
+        const b = document.createElement('button'); b.textContent = h.textContent;
+        b.onclick = () => h.scrollIntoView({ behavior: document.body.classList.contains('lite') ? 'auto' : 'smooth', block: 'start' });
+        box.append(b);
+      }
+    }
+    box.classList.toggle('open', list.length > 0);
+    box.style.maxHeight = list.length ? list.length * 32 + 8 + 'px' : '0';
+  });
+  spy();
+}
+// Highlight the section being read.
+function spy() {
+  const page = $('section.active'), box = page && $(`.subnav[data-for="${page.id}"]`); if (!box) return;
+  const top = $('main').getBoundingClientRect().top + 24;
+  let at = 0; heads(page).forEach((h, i) => { if (h.getBoundingClientRect().top <= top) at = i; });
+  $$('button', box).forEach((b, i) => b.classList.toggle('on', i === at));
+}
+$('main').addEventListener('scroll', spy, { passive: true });
+$('#roblox-filter').oninput = () => { renderEditor(); subnav(); };
 $$('nav button[data-page]').forEach(b => b.onclick = () => {
-  $$('nav button').forEach(x => x.classList.toggle('active', x === b));
+  $$('nav button[data-page]').forEach(x => x.classList.toggle('active', x === b));
   $$('section').forEach(x => x.classList.toggle('active', x.id === b.dataset.page));
+  $('main').scrollTop = 0; subnav();
 });
 $$('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
 $('#join').onclick = () => { const t = $('#target').value.trim(); if (t) send('launch', { target: t }); };
