@@ -205,6 +205,7 @@ pub fn start_control() {
             eprintln!("starlight-rt: control socket {} unavailable", path.to_string_lossy());
             return;
         };
+        *OUT.lock().unwrap() = stream.try_clone().ok();
         for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
             handle(&line);
         }
@@ -214,11 +215,27 @@ pub fn start_control() {
     }
 }
 
+static OUT: Mutex<Option<std::os::unix::net::UnixStream>> = Mutex::new(None);
+
+/// Sends one JSON line to the launcher (if it gave us a control socket).
+pub fn notify(json: &str) {
+    use std::io::Write;
+    if let Some(s) = OUT.lock().unwrap().as_mut() {
+        let _ = writeln!(s, "{json}");
+    }
+}
+
 fn handle(line: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         eprintln!("starlight-rt: control: not JSON: {line}");
         return;
     };
+    if v.get("quit").and_then(|q| q.as_bool()) == Some(true) {
+        // As if the user quit: the event loop calls -[NSApplication terminate:] and Roblox exits normally.
+        let mut e = crate::appkit::sdl::Event([0; 128]);
+        e.0[..4].copy_from_slice(&crate::appkit::sdl::EVENT_QUIT.to_le_bytes());
+        unsafe { crate::appkit::sdl::SDL_PushEvent(&mut e) };
+    }
     if let Some(t) = v.get("toast") {
         let text = t.get("text").and_then(|x| x.as_str()).unwrap_or_default();
         let secs = t.get("secs").and_then(|x| x.as_f64()).unwrap_or(5.0) as f32;

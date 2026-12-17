@@ -37,9 +37,15 @@ pub fn parse(line: &str) -> Option<Event> {
 #[derive(Clone, Default)]
 pub struct Control(Arc<Mutex<Option<UnixStream>>>);
 
+/// The running game's control socket (for the tray's Quit).
+pub static ACTIVE: Mutex<Option<Control>> = Mutex::new(None);
+
+/// Receives what the runtime sends (one JSON value per line).
+pub type OnMessage = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
 impl Control {
     /// Listens at `path`; the runtime connects to it at start ($STARLIGHT_CONTROL).
-    pub fn listen(path: &Path) -> std::io::Result<Control> {
+    pub fn listen(path: &Path, on_message: OnMessage) -> std::io::Result<Control> {
         // Sockets left by launchers that were killed (starlight-<pid>.sock, pid gone).
         for e in fs::read_dir(path.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -54,8 +60,14 @@ impl Control {
         let control = Control::default();
         let slot = control.0.clone();
         std::thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
-                *slot.lock().unwrap() = Some(stream);
+            let Ok((stream, _)) = listener.accept() else { return };
+            let Ok(reader) = stream.try_clone() else { return };
+            *slot.lock().unwrap() = Some(stream);
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(reader).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str(&line) {
+                    on_message(v);
+                }
             }
         });
         Ok(control)

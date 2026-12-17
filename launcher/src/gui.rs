@@ -1,0 +1,566 @@
+//! Starlight's GUI: GTK3 windows holding a WebKitGTK view (webkit2gtk-4.1, loaded with dlopen so the CLI works
+//! without it). The interface is `ui/index.html` (HTML/CSS/JS, embedded in the binary); the same page is the
+//! launcher window and, with `body.popup`, the loading popup. Page → native: `window.webkit.messageHandlers.
+//! starlight.postMessage(json)`; native → page: `starlight.receive(json)`. Windows are frameless: the page draws
+//! the title bar, and native code starts moves and resizes from real button presses (needed on Wayland).
+
+use crate::*;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+type G = *mut c_void;
+
+macro_rules! api {
+    ($($name:ident: fn($($a:ty),*) $(-> $r:ty)?;)*) => {
+        struct Api { $($name: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
+        fn load_api() -> Option<Api> {
+            Some(Api { $($name: unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($a),*) $(-> $r)?>(sym(concat!(stringify!($name), "\0"))?)
+            },)* })
+        }
+    };
+}
+fn sym(name: &str) -> Option<*mut c_void> {
+    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) };
+    if p.is_null() {
+        eprintln!("starlight: GUI: missing {}", name.trim_end_matches('\0'));
+        None
+    } else {
+        Some(p)
+    }
+}
+
+api! {
+    gtk_init_check: fn(*mut c_int, *mut c_void) -> c_int;
+    g_set_prgname: fn(*const c_char);
+    gtk_window_new: fn(c_int) -> G;
+    gtk_window_set_title: fn(G, *const c_char);
+    gtk_window_set_default_size: fn(G, c_int, c_int);
+    gtk_window_set_decorated: fn(G, c_int);
+    gtk_window_set_position: fn(G, c_int);
+    gtk_window_set_keep_above: fn(G, c_int);
+    gtk_window_present: fn(G);
+    gtk_window_iconify: fn(G);
+    gtk_window_maximize: fn(G);
+    gtk_window_unmaximize: fn(G);
+    gtk_window_is_maximized: fn(G) -> c_int;
+    gtk_window_begin_move_drag: fn(G, c_int, c_int, c_int, u32);
+    gtk_window_begin_resize_drag: fn(G, c_int, c_int, c_int, c_int, u32);
+    gtk_widget_set_size_request: fn(G, c_int, c_int);
+    gtk_widget_set_app_paintable: fn(G, c_int);
+    gtk_widget_get_screen: fn(G) -> G;
+    gdk_screen_get_rgba_visual: fn(G) -> G;
+    gtk_widget_set_visual: fn(G, G);
+    gtk_widget_get_allocated_width: fn(G) -> c_int;
+    gtk_widget_get_allocated_height: fn(G) -> c_int;
+    gtk_widget_get_visible: fn(G) -> c_int;
+    gtk_container_add: fn(G, G);
+    gtk_widget_show_all: fn(G);
+    gtk_widget_hide: fn(G);
+    gtk_widget_destroy: fn(G);
+    gtk_main: fn();
+    gtk_main_quit: fn();
+    gdk_event_get_button: fn(G, *mut u32) -> c_int;
+    gdk_event_get_coords: fn(G, *mut f64, *mut f64) -> c_int;
+    gdk_event_get_root_coords: fn(G, *mut f64, *mut f64) -> c_int;
+    gdk_event_get_time: fn(G) -> u32;
+    g_signal_connect_data: fn(G, *const c_char, *const c_void, *mut c_void, *const c_void, c_int) -> u64;
+    g_idle_add: fn(*const c_void, *mut c_void) -> u32;
+    g_free: fn(*mut c_void);
+    webkit_user_content_manager_new: fn() -> G;
+    webkit_user_content_manager_register_script_message_handler: fn(G, *const c_char) -> c_int;
+    webkit_web_view_new_with_user_content_manager: fn(G) -> G;
+    webkit_web_view_load_html: fn(G, *const c_char, *const c_char);
+    webkit_web_view_get_settings: fn(G) -> G;
+    webkit_settings_set_enable_write_console_messages_to_stdout: fn(G, c_int);
+    webkit_web_view_set_background_color: fn(G, *const [f64; 4]);
+    webkit_web_view_evaluate_javascript: fn(G, *const c_char, isize, *const c_char, *const c_char, G, G, G);
+    webkit_javascript_result_get_js_value: fn(G) -> G;
+    jsc_value_to_string: fn(G) -> *mut c_char;
+    gtk_menu_new: fn() -> G;
+    gtk_menu_item_new_with_label: fn(*const c_char) -> G;
+    gtk_menu_shell_append: fn(G, G);
+}
+
+static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
+fn api() -> &'static Api {
+    API.get().and_then(Option::as_ref).expect("gui::init first")
+}
+
+/// Loads GTK and WebKitGTK and initialises GTK (main thread). False when either is missing or there is no display.
+pub fn init() -> bool {
+    API.get_or_init(|| unsafe {
+        // NVIDIA's driver often shows a blank page with WebKit's DMA-BUF renderer.
+        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 0);
+        if libc::dlopen(c"libwebkit2gtk-4.1.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null() {
+            return None;
+        }
+        let api = load_api()?;
+        // The Wayland app id: matches starlight.desktop (icon, taskbar grouping).
+        (api.g_set_prgname)(c"starlight".as_ptr());
+        ((api.gtk_init_check)(std::ptr::null_mut(), std::ptr::null_mut()) != 0).then_some(api)
+    })
+    .is_some()
+}
+
+/// Runs `f` on the GTK main thread (from any thread).
+pub fn on_main(f: impl FnOnce() + Send + 'static) {
+    extern "C" fn trampoline(data: *mut c_void) -> c_int {
+        let f = unsafe { Box::from_raw(data as *mut Box<dyn FnOnce()>) };
+        f();
+        0 // G_SOURCE_REMOVE
+    }
+    let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(f));
+    unsafe { (api().g_idle_add)(trampoline as *const c_void, Box::into_raw(boxed).cast()) };
+}
+
+// ---- pages ------------------------------------------------------------------------------------
+
+type Handler = Box<dyn FnMut(&'static Page, Value)>;
+
+pub struct Page {
+    window: G,
+    view: G,
+    popup: bool,
+    /// The pointer is over the title bar's drag area (the page reports enter/leave).
+    drag: AtomicBool,
+    handler: RefCell<Handler>,
+    on_close: RefCell<Box<dyn FnMut(&'static Page)>>,
+}
+
+impl Page {
+    pub fn send(&self, message: &Value) {
+        // Messages before the page has loaded (window-state events at show) are dropped.
+        let script = CString::new(format!("window.starlight && starlight.receive({message})")).unwrap_or_default();
+        let n = std::ptr::null_mut();
+        unsafe { (api().webkit_web_view_evaluate_javascript)(self.view, script.as_ptr(), -1, std::ptr::null(), std::ptr::null(), n, n, n) };
+    }
+    pub fn show(&self) {
+        unsafe {
+            (api().gtk_widget_show_all)(self.window);
+            (api().gtk_window_present)(self.window);
+        }
+    }
+    pub fn hide(&self) {
+        unsafe { (api().gtk_widget_hide)(self.window) };
+    }
+    pub fn visible(&self) -> bool {
+        unsafe { (api().gtk_widget_get_visible)(self.window) != 0 }
+    }
+    fn destroy(&self) {
+        unsafe { (api().gtk_widget_destroy)(self.window) };
+    }
+}
+
+fn connect(obj: G, signal: &CStr, handler: *const c_void, data: *const Page, after: bool) {
+    unsafe { (api().g_signal_connect_data)(obj, signal.as_ptr(), handler, data as *mut c_void, std::ptr::null(), after as c_int) };
+}
+
+/// A frameless window showing the UI page. `popup`: the loading popup's layout.
+fn page(title: &str, size: (i32, i32), popup: bool, verbose: bool, lite: bool, handler: Handler) -> &'static Page {
+    let a = api();
+    unsafe {
+        let window = (a.gtk_window_new)(0);
+        let title = CString::new(title).unwrap_or_default();
+        (a.gtk_window_set_title)(window, title.as_ptr());
+        (a.gtk_window_set_default_size)(window, size.0, size.1);
+        (a.gtk_window_set_decorated)(window, 0);
+        (a.gtk_window_set_position)(window, 1); // centre
+        if !popup {
+            (a.gtk_widget_set_size_request)(window, 720, 460);
+        }
+        // Transparent window: the page draws the rounded corners.
+        (a.gtk_widget_set_app_paintable)(window, 1);
+        let visual = (a.gdk_screen_get_rgba_visual)((a.gtk_widget_get_screen)(window));
+        if !visual.is_null() {
+            (a.gtk_widget_set_visual)(window, visual);
+        }
+        let manager = (a.webkit_user_content_manager_new)();
+        (a.webkit_user_content_manager_register_script_message_handler)(manager, c"starlight".as_ptr());
+        let view = (a.webkit_web_view_new_with_user_content_manager)(manager);
+        (a.webkit_web_view_set_background_color)(view, &[0.0, 0.0, 0.0, 0.0]);
+        if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
+            (a.webkit_settings_set_enable_write_console_messages_to_stdout)((a.webkit_web_view_get_settings)(view), 1);
+        }
+        (a.gtk_container_add)(window, view);
+        let page: &'static Page = Box::leak(Box::new(Page {
+            window,
+            view,
+            popup,
+            drag: AtomicBool::new(false),
+            handler: RefCell::new(handler),
+            on_close: RefCell::new(Box::new(|p| p.hide())),
+        }));
+        connect(manager, c"script-message-received::starlight", on_script as *const c_void, page, false);
+        connect(view, c"button-press-event", on_press as *const c_void, page, false);
+        connect(window, c"window-state-event", on_state as *const c_void, page, true);
+        connect(window, c"delete-event", on_delete as *const c_void, page, false);
+        let html = CString::new(ui_html(popup, verbose, lite)).unwrap_or_default();
+        (a.webkit_web_view_load_html)(view, html.as_ptr(), c"starlight://ui/".as_ptr());
+        page
+    }
+}
+
+extern "C" fn on_script(_manager: G, result: G, data: *mut c_void) {
+    let page = unsafe { &*(data as *const Page) };
+    let a = api();
+    let text = unsafe {
+        let p = (a.jsc_value_to_string)((a.webkit_javascript_result_get_js_value)(result));
+        let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+        (a.g_free)(p.cast());
+        s
+    };
+    if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
+        eprintln!("starlight: GUI message {text}");
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return };
+    match v["cmd"].as_str() {
+        Some("drag-region") => page.drag.store(v["on"].as_bool().unwrap_or(false), Relaxed),
+        Some("minimize") => unsafe { (a.gtk_window_iconify)(page.window) },
+        Some("maximize") => unsafe {
+            if (a.gtk_window_is_maximized)(page.window) != 0 { (a.gtk_window_unmaximize)(page.window) } else { (a.gtk_window_maximize)(page.window) }
+        },
+        Some("close") => (page.on_close.borrow_mut())(page),
+        _ => (page.handler.borrow_mut())(page, v),
+    }
+}
+
+/// Frameless windows: a press near the border resizes, on the title bar's drag area moves.
+extern "C" fn on_press(view: G, event: G, data: *mut c_void) -> c_int {
+    let page = unsafe { &*(data as *const Page) };
+    let a = api();
+    let (mut button, mut x, mut y, mut rx, mut ry) = (0u32, 0.0, 0.0, 0.0, 0.0);
+    unsafe {
+        (a.gdk_event_get_button)(event, &mut button);
+        (a.gdk_event_get_coords)(event, &mut x, &mut y);
+        (a.gdk_event_get_root_coords)(event, &mut rx, &mut ry);
+    }
+    if button != 1 {
+        return 0;
+    }
+    let time = unsafe { (a.gdk_event_get_time)(event) };
+    let (w, h) = unsafe { ((a.gtk_widget_get_allocated_width)(view) as f64, (a.gtk_widget_get_allocated_height)(view) as f64) };
+    const B: f64 = 6.0;
+    if !page.popup && unsafe { (a.gtk_window_is_maximized)(page.window) } == 0 {
+        // GdkWindowEdge: NW 0, N 1, NE 2, W 3, E 4, SW 5, S 6, SE 7.
+        let edge = match (x < B, x > w - B, y < B, y > h - B) {
+            (true, _, true, _) => Some(0),
+            (_, true, true, _) => Some(2),
+            (true, _, _, true) => Some(5),
+            (_, true, _, true) => Some(7),
+            (_, _, true, _) => Some(1),
+            (_, _, _, true) => Some(6),
+            (true, ..) => Some(3),
+            (_, true, ..) => Some(4),
+            _ => None,
+        };
+        if let Some(edge) = edge {
+            unsafe { (a.gtk_window_begin_resize_drag)(page.window, edge, 1, rx as c_int, ry as c_int, time) };
+            return 1;
+        }
+    }
+    if page.drag.load(Relaxed) {
+        unsafe { (a.gtk_window_begin_move_drag)(page.window, 1, rx as c_int, ry as c_int, time) };
+        return 1;
+    }
+    0
+}
+
+extern "C" fn on_state(_window: G, _event: G, data: *mut c_void) -> c_int {
+    let page = unsafe { &*(data as *const Page) };
+    page.send(&json!({ "maximized": unsafe { (api().gtk_window_is_maximized)(page.window) } != 0 }));
+    0
+}
+
+extern "C" fn on_delete(_window: G, _event: G, data: *mut c_void) -> c_int {
+    let page: &'static Page = unsafe { &*(data as *const Page) };
+    (page.on_close.borrow_mut())(page);
+    1 // handled: on_close decides
+}
+
+const INDEX: &str = include_str!("../ui/index.html");
+const STYLE: &str = include_str!("../ui/style.css");
+pub const ICON: &str = include_str!("../ui/icon.svg");
+
+fn custom_css_path() -> PathBuf {
+    config_path().with_file_name("custom.css")
+}
+fn custom_css() -> String {
+    fs::read_to_string(custom_css_path()).unwrap_or_default()
+}
+
+fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
+    let icon: String = ICON.replace('"', "'").replace('#', "%23").replace('\n', " ");
+    let mut class = Vec::new();
+    if popup {
+        class.push("popup");
+    }
+    if verbose {
+        class.push("verbose");
+    }
+    if lite {
+        class.push("lite");
+    }
+    INDEX.replace("/*STYLE*/", STYLE)
+        .replace("/*CUSTOM*/", &custom_css().replace("</style", ""))
+        .replace("data:image/svg+xml;base64,/*ICON*/", &format!("data:image/svg+xml;utf8,{icon}"))
+        .replace("/*BODYCLASS*/", &class.join(" "))
+}
+
+// ---- the application --------------------------------------------------------------------------
+
+#[derive(Default)]
+struct App {
+    main: Option<&'static Page>,
+    popup: Option<&'static Page>,
+    game_running: bool,
+}
+thread_local! {
+    static APP: RefCell<App> = RefCell::new(App::default());
+}
+
+fn state(config: &Config) -> Value {
+    let mods: Vec<String> = walk(&mods_dir()).into_iter().filter_map(|p| Some(p.strip_prefix(mods_dir()).ok()?.display().to_string())).collect();
+    let roblox = fs::read_link(data_dir().join("roblox/current")).map(|p| p.display().to_string()).unwrap_or_else(|_| "not installed".into());
+    let about = [
+        ("Starlight", env!("CARGO_PKG_VERSION").to_owned()),
+        ("Roblox", roblox),
+        ("Renderer", if config.env.get("STARLIGHT_METAL").is_some_and(|v| v == "0") { "OpenGL".into() } else { "Metal on Vulkan".into() }),
+        ("Config", config_path().display().to_string()),
+        ("Mods", mods_dir().display().to_string()),
+        ("Data", data_dir().display().to_string()),
+    ];
+    json!({
+        "settings": settings_json(config),
+        "version": format!("v{}", env!("CARGO_PKG_VERSION")),
+        "customCss": custom_css_path().display().to_string(),
+        "mods": mods,
+        "about": about,
+    })
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+    }
+    out.sort();
+    out
+}
+
+fn open(path: &std::path::Path) {
+    let _ = Command::new("xdg-open").arg(path).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+/// The launcher window (plain `starlight`). Returns when the user closes it and no game is running.
+pub fn run(config: &Config) -> Result<()> {
+    main_window(config).show();
+    unsafe { (api().gtk_main)() };
+    Ok(())
+}
+
+/// The launcher window, made on first use.
+fn main_window(config: &Config) -> &'static Page {
+    if let Some(m) = APP.with(|a| a.borrow().main) {
+        return m;
+    }
+    let lite = !config.launcher.eye_candy;
+    let main = page("Starlight", (980, 640), false, false, lite, Box::new(|page, v| {
+        let config = match load_config() {
+            Ok(c) => c,
+            Err(e) => return page.send(&json!({ "error": e })),
+        };
+        match v["cmd"].as_str() {
+            Some("ready") => page.send(&json!({ "state": state(&config) })),
+            Some("set") => match set_setting(v["key"].as_str().unwrap_or_default(), &v["value"]) {
+                Ok(c) => page.send(&json!({ "state": state(&c) })),
+                Err(e) => page.send(&json!({ "error": e })),
+            },
+            Some("launch") => {
+                let target = v["target"].as_str().map(str::to_owned);
+                if let Err(e) = client_url(target.as_deref()) {
+                    return page.send(&json!({ "error": e }));
+                }
+                page.hide();
+                start_game(target, RunOptions::default());
+            }
+            Some("open-mods") => {
+                let _ = fs::create_dir_all(mods_dir().join("content"));
+                open(&mods_dir());
+            }
+            Some("edit-css") => {
+                let path = custom_css_path();
+                if !path.exists() {
+                    let _ = fs::write(&path, "/* Starlight custom CSS: loaded after the theme. Override the variables in :root\n   (colours, radius, font) or any rule, then press Reload in Settings. */\n:root {\n}\n");
+                }
+                open(&path);
+            }
+            Some("reload") => page.send(&json!({ "css": custom_css() })),
+            _ => {}
+        }
+    }));
+    *main.on_close.borrow_mut() = Box::new(|p| {
+        p.hide();
+        if !APP.with(|a| a.borrow().game_running) {
+            unsafe { (api().gtk_main_quit)() };
+        }
+    });
+    APP.with(|a| a.borrow_mut().main = Some(main));
+    main
+}
+
+/// A launch with the loading popup (`starlight <target>`, browser links). Returns when the game exits.
+pub fn launch(_config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()> {
+    start_game(target.map(str::to_owned), opts.clone());
+    unsafe { (api().gtk_main)() };
+    APP.with(|a| a.borrow_mut().popup.take()).map_or(Ok(()), |p| {
+        // The popup is still up: the launch failed and the user closed it.
+        p.destroy();
+        Err("Roblox did not start".into())
+    })
+}
+
+/// Shows the loading popup and starts the game on a worker thread.
+fn start_game(target: Option<String>, opts: RunOptions) {
+    let config = load_config().unwrap_or_default();
+    let level = config.launcher.loading_detail.clone();
+    let verbose = level == "verbose";
+    let popup = page("Starting Roblox", (460, if verbose { 300 } else { 150 }), true, verbose, !config.launcher.eye_candy, Box::new(|_, _| {}));
+    unsafe { (api().gtk_window_set_keep_above)(popup.window, 1) };
+    *popup.on_close.borrow_mut() = Box::new(|p| {
+        p.hide();
+        APP.with(|a| {
+            let app = a.borrow();
+            if !app.game_running && !app.main.is_some_and(|m| m.visible()) {
+                unsafe { (api().gtk_main_quit)() };
+            }
+        });
+    });
+    APP.with(|a| {
+        let mut app = a.borrow_mut();
+        app.popup = Some(popup);
+        app.game_running = true;
+    });
+    popup.show();
+    tray(true);
+    std::thread::spawn(move || {
+        let to_popup = |m: Value| on_main(move || APP.with(|a| if let Some(p) = a.borrow().popup { p.send(&json!({ "progress": m })) }));
+        let progress = |line: &str, detail: &str| {
+            let mut m = json!({});
+            if level != "low" {
+                m["line"] = json!(format!("{line}…"));
+            }
+            if verbose && !detail.is_empty() {
+                m["detail"] = json!(detail);
+            }
+            to_popup(m);
+        };
+        let config = load_config().unwrap_or_default();
+        let result = prepare_launch(&config, target.as_deref(), &opts, &progress).and_then(|cmd| {
+            progress("Loading Roblox", "waiting for Roblox's first frame");
+            run_game(&config, cmd, std::sync::Arc::new(|m: Value| {
+                if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
+                    eprintln!("starlight: from runtime {m}");
+                }
+                if m["first_frame"].as_bool() == Some(true) {
+                    on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));
+                }
+            }))
+        });
+        on_main(move || game_exited(result));
+    });
+}
+
+/// The game is over (or never started): report a failure in the popup, else quit unless the launcher is open.
+fn game_exited(result: Result<()>) {
+    tray(false);
+    APP.with(|a| {
+        let mut app = a.borrow_mut();
+        app.game_running = false;
+        match (&result, app.popup) {
+            (Err(e), Some(p)) => {
+                p.send(&json!({ "progress": { "heading": "Couldn't start Roblox", "line": e, "failed": true } }));
+                return; // the popup stays until closed
+            }
+            (_, Some(p)) => {
+                p.destroy();
+                app.popup = None;
+            }
+            _ => {}
+        }
+        if let Err(e) = &result {
+            eprintln!("starlight: {e}");
+        }
+        match app.main {
+            Some(m) if m.visible() => {}
+            Some(m) => m.show(), // came from the launcher window: back to it
+            None => unsafe { (api().gtk_main_quit)() },
+        }
+    });
+}
+
+// ---- tray ---------------------------------------------------------------------------------------
+
+/// The KDE tray icon while a game runs (libayatana-appindicator3, StatusNotifierItem; dlopen'd, optional).
+fn tray(show: bool) {
+    struct Tray {
+        indicator: G,
+        set_status: unsafe extern "C" fn(G, c_int),
+    }
+    thread_local! {
+        static TRAY: Option<Tray> = make_tray();
+    }
+    fn make_tray() -> Option<Tray> {
+        unsafe {
+            let lib = [c"libayatana-appindicator3.so.1", c"libappindicator3.so.1"].iter().map(|n| libc::dlopen(n.as_ptr(), libc::RTLD_NOW)).find(|l| !l.is_null())?;
+            let f = |name: &CStr| {
+                let p = libc::dlsym(lib, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            };
+            let new: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> G = std::mem::transmute(f(c"app_indicator_new")?);
+            let set_status: unsafe extern "C" fn(G, c_int) = std::mem::transmute(f(c"app_indicator_set_status")?);
+            let set_menu: unsafe extern "C" fn(G, G) = std::mem::transmute(f(c"app_indicator_set_menu")?);
+            let set_theme_path: unsafe extern "C" fn(G, *const c_char) = std::mem::transmute(f(c"app_indicator_set_icon_theme_path")?);
+            let set_title: unsafe extern "C" fn(G, *const c_char) = std::mem::transmute(f(c"app_indicator_set_title")?);
+            let icons = CString::new(install_icon().display().to_string()).ok()?;
+            let indicator = new(c"starlight".as_ptr(), c"starlight".as_ptr(), 0); // application status
+            set_theme_path(indicator, icons.as_ptr());
+            set_title(indicator, c"Starlight".as_ptr());
+            let a = api();
+            let menu = (a.gtk_menu_new)();
+            for (label, action) in [(c"Open Starlight", tray_open as *const c_void), (c"Quit Roblox", tray_quit as *const c_void)] {
+                let item = (a.gtk_menu_item_new_with_label)(label.as_ptr());
+                (a.g_signal_connect_data)(item, c"activate".as_ptr(), action, std::ptr::null_mut(), std::ptr::null(), 0);
+                (a.gtk_menu_shell_append)(menu, item);
+            }
+            (a.gtk_widget_show_all)(menu);
+            set_menu(indicator, menu);
+            Some(Tray { indicator, set_status })
+        }
+    }
+    TRAY.with(|t| if let Some(t) = t { unsafe { (t.set_status)(t.indicator, show as c_int) } }); // passive 0, active 1
+}
+
+extern "C" fn tray_open(_item: G, _data: *mut c_void) {
+    main_window(&load_config().unwrap_or_default()).show();
+}
+extern "C" fn tray_quit(_item: G, _data: *mut c_void) {
+    if let Some(c) = session::ACTIVE.lock().unwrap().as_ref() {
+        c.send(&json!({ "quit": true }));
+    }
+}
+
+/// Starlight's icon as `<data>/icons/starlight.svg` (and in hicolor layout): the tray and the menu entry use it.
+pub fn install_icon() -> PathBuf {
+    let dir = data_dir().join("icons");
+    for path in [dir.join("starlight.svg"), dir.join("hicolor/scalable/apps/starlight.svg")] {
+        if fs::read_to_string(&path).ok().as_deref() != Some(ICON) {
+            let _ = fs::create_dir_all(path.parent().unwrap_or(&dir));
+            let _ = fs::write(&path, ICON);
+        }
+    }
+    dir
+}

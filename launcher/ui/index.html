@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style id="theme">/*STYLE*/</style>
+<style id="custom">/*CUSTOM*/</style>
+</head>
+<body class="/*BODYCLASS*/">
+<div class="window">
+  <div class="stars"></div>
+
+  <div class="titlebar">
+    <img class="logo" src="data:image/svg+xml;base64,/*ICON*/" alt="">
+    <span class="title">Starlight</span>
+    <div class="spacer" data-drag></div>
+    <button class="winbtn" data-cmd="minimize" title="Minimise"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+    <button class="winbtn" data-cmd="maximize" title="Maximise"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg></button>
+    <button class="winbtn close" data-cmd="close" title="Close"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
+  </div>
+
+  <div class="body">
+    <nav>
+      <button data-page="play" class="active"><svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>Play</button>
+      <button data-page="mods"><svg viewBox="0 0 24 24"><path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3z"/></svg>Mods</button>
+      <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Settings</button>
+      <button data-page="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>About</button>
+      <div class="grow"></div>
+      <div class="version" id="version"></div>
+    </nav>
+
+    <main>
+      <section id="play" class="active">
+        <h1>Play</h1>
+        <p class="lead">Roblox, running natively through Starlight.</p>
+        <div class="card hero">
+          <button class="btn primary big" data-cmd="launch">Play Roblox</button>
+          <div class="row">
+            <input type="text" id="target" placeholder="Place ID, game link or private server link" spellcheck="false">
+            <button class="btn" id="join">Join</button>
+          </div>
+          <div class="error" id="error"></div>
+        </div>
+      </section>
+
+      <section id="mods">
+        <h1>Mods</h1>
+        <p class="lead">Replace Roblox's textures, sounds, fonts and more. Roblox's own files are never changed.</p>
+        <div class="card">
+          <p style="margin-top:0">Put files in the mods folder under the same path they have in Roblox's <code>Resources</code>
+            folder, for example <code>content/sounds/ouch.ogg</code>. Changes apply the next time Roblox starts.</p>
+          <button class="btn" data-cmd="open-mods">Open mods folder</button>
+          <ul class="list" id="mod-files"></ul>
+        </div>
+      </section>
+
+      <section id="settings">
+        <h1>Settings</h1>
+        <p class="lead">Client settings, FastFlags and more arrive with the settings editor.</p>
+        <h2>Appearance</h2>
+        <div class="card">
+          <div class="setting">
+            <div class="label">Eye candy<small>Animations, star field, blur and glow. Off makes the launcher lighter.</small></div>
+            <button class="switch" data-setting="launcher.eye_candy"></button>
+          </div>
+          <div class="setting">
+            <div class="label">Loading popup<small>How much it says while Roblox starts.</small></div>
+            <div class="segmented" data-setting="launcher.loading_detail">
+              <button data-value="low">Low</button><button data-value="detailed">Detailed</button><button data-value="verbose">Verbose</button>
+            </div>
+          </div>
+          <div class="setting">
+            <div class="label">Custom CSS<small>Restyle anything: <code id="css-path"></code></small></div>
+            <button class="btn" data-cmd="edit-css">Edit</button>
+            <button class="btn" data-cmd="reload">Reload</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="about">
+        <h1>About</h1>
+        <p class="lead">Starlight runs the unmodified macOS Roblox client on Linux.</p>
+        <div class="card kv" id="about-kv"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="loader" id="loader">
+    <img class="mark" src="data:image/svg+xml;base64,/*ICON*/" alt="">
+    <div class="text">
+      <div class="heading" id="load-heading">Starting Roblox</div>
+      <div class="status" id="load-status">Loading…</div>
+      <div class="bar"></div>
+      <div class="log" id="load-log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const send = (cmd, args = {}) => window.webkit.messageHandlers.starlight.postMessage(JSON.stringify({ cmd, ...args }));
+let state = { settings: {} };
+
+// Native code calls starlight.receive(message).
+window.starlight = {
+  receive(m) {
+    if (m.state) { state = m.state; render(); }
+    if (m.maximized !== undefined) document.body.classList.toggle('maximized', m.maximized);
+    if (m.progress) progress(m.progress);
+    if (m.css !== undefined) $('#custom').textContent = m.css;
+    if (m.error) { $('#error').textContent = m.error; setTimeout(() => $('#error').textContent = '', 6000); }
+  },
+};
+
+function render() {
+  const s = state.settings;
+  document.body.classList.toggle('lite', !s['launcher.eye_candy']);
+  $$('[data-setting]').forEach(el => {
+    const v = s[el.dataset.setting];
+    if (el.classList.contains('switch')) el.classList.toggle('on', !!v);
+    else $$('button', el).forEach(b => b.classList.toggle('on', b.dataset.value === v));
+  });
+  $('#version').textContent = state.version || '';
+  $('#css-path').textContent = state.customCss || '';
+  $('#mod-files').innerHTML = '';
+  for (const f of state.mods || []) { const li = document.createElement('li'); li.textContent = f; $('#mod-files').append(li); }
+  if (!(state.mods || []).length) $('#mod-files').innerHTML = '<li>No mods yet.</li>';
+  const kv = $('#about-kv'); kv.innerHTML = '';
+  for (const [k, v] of state.about || []) { const a = document.createElement('span'); a.textContent = k; const b = document.createElement('span'); b.textContent = v; kv.append(a, b); }
+}
+
+// Loading popup: low shows only the heading, detailed one line, verbose the whole log.
+function progress(p) {
+  if (p.heading) $('#load-heading').textContent = p.heading;
+  if (p.line) $('#load-status').textContent = p.line;
+  if (p.detail) { const d = document.createElement('div'); d.textContent = p.detail; $('#load-log').append(d); d.scrollIntoView(); }
+  if (p.failed) { $('#loader').classList.add('failed'); $('#load-status').textContent += ' (click to close)'; document.onclick = () => send('close'); }
+}
+
+$$('nav button[data-page]').forEach(b => b.onclick = () => {
+  $$('nav button').forEach(x => x.classList.toggle('active', x === b));
+  $$('section').forEach(x => x.classList.toggle('active', x.id === b.dataset.page));
+});
+$$('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('#join').onclick = () => { const t = $('#target').value.trim(); if (t) send('launch', { target: t }); };
+$('#target').onkeydown = e => { if (e.key === 'Enter') $('#join').click(); };
+$$('.switch[data-setting]').forEach(el => el.onclick = () => send('set', { key: el.dataset.setting, value: !el.classList.contains('on') }));
+$$('.segmented[data-setting] button').forEach(b => b.onclick = () => send('set', { key: b.parentElement.dataset.setting, value: b.dataset.value }));
+
+// The title bar's empty area moves the window; native code starts the drag on its own button-press event.
+const drag = $('[data-drag]');
+drag.onmouseenter = () => send('drag-region', { on: true });
+drag.onmouseleave = () => send('drag-region', { on: false });
+drag.ondblclick = () => send('maximize');
+document.oncontextmenu = e => e.preventDefault();
+send('ready');
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 //! starlight: installs, configures and launches the macOS Roblox player under starlight-rt.
 //! Network and archive work shells out to curl, unzip, base64 and ping.
 
+mod gui;
 mod session;
 
 use serde::Deserialize;
@@ -53,6 +54,13 @@ mtu_target = "1.1.1.1"
 [fflags]
 # DFIntTextureQualityOverride = 3
 
+# The launcher window and loading popup. Custom CSS: custom.css beside this file.
+[launcher]
+# Animations, star field, blur and glow; false makes the launcher lighter.
+eye_candy = true
+# Loading popup while Roblox starts: "low", "detailed" or "verbose".
+loading_detail = "detailed"
+
 # Extra environment for the runtime; overrides Starlight's defaults (see `starlight env`).
 [env]
 # STARLIGHT_METAL = "0"   # Roblox's OpenGL renderer instead of Metal (one run: --gl)
@@ -67,7 +75,20 @@ struct Config {
     auto_mtu: bool,
     mtu_target: String,
     fflags: BTreeMap<String, Value>,
+    launcher: LauncherConfig,
     env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct LauncherConfig {
+    eye_candy: bool,
+    loading_detail: String,
+}
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        LauncherConfig { eye_candy: true, loading_detail: "detailed".into() }
+    }
 }
 
 // Must match DEFAULT_CONFIG (checked by the test).
@@ -80,9 +101,43 @@ impl Default for Config {
             auto_mtu: false,
             mtu_target: "1.1.1.1".into(),
             fflags: BTreeMap::new(),
+            launcher: LauncherConfig::default(),
             env: BTreeMap::new(),
         }
     }
+}
+
+/// Settings the GUI may change: (key, allowed string values; empty = boolean).
+const SETTINGS: &[(&str, &[&str])] = &[("launcher.eye_candy", &[]), ("launcher.loading_detail", &["low", "detailed", "verbose"])];
+
+fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
+    let l = &config.launcher;
+    [("launcher.eye_candy", Value::from(l.eye_candy)), ("launcher.loading_detail", Value::from(l.loading_detail.as_str()))]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
+/// Changes one setting in config.toml, keeping the file's comments and layout.
+fn set_setting(key: &str, value: &Value) -> Result<Config> {
+    let (_, allowed) = SETTINGS.iter().find(|(k, _)| *k == key).ok_or(format!("unknown setting {key}"))?;
+    let item = match value {
+        Value::Bool(b) if allowed.is_empty() => toml_edit::value(*b),
+        Value::String(s) if allowed.contains(&s.as_str()) => toml_edit::value(s.as_str()),
+        _ => return Err(format!("{key}: bad value {value}")),
+    };
+    load_config()?; // writes the default file first if there is none
+    let path = config_path();
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut table = doc.as_table_mut();
+    let parts: Vec<&str> = key.split('.').collect();
+    for part in &parts[..parts.len() - 1] {
+        table = table.entry(part).or_insert(toml_edit::table()).as_table_mut().ok_or(format!("{part} is not a table"))?;
+    }
+    table[parts[parts.len() - 1]] = item;
+    fs::write(&path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    load_config()
 }
 
 fn xdg(var: &str, fallback: &str) -> PathBuf {
@@ -333,9 +388,26 @@ fn normalize_uri(uri: &str) -> String {
     }
 }
 
-/// `target`: a place ID, or a roblox:// / roblox-player: URI (browser launch).
+/// `target`: a place ID, a roblox:// / roblox-player: URI (browser launch), or a roblox.com link.
 fn is_target(arg: &str) -> bool {
-    (!arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit())) || arg.starts_with("roblox://") || arg.starts_with("roblox-player:")
+    (!arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit())) || arg.starts_with("roblox://") || arg.starts_with("roblox-player:") || web_link(arg).is_some()
+}
+/// A roblox.com link as a deep link: share links (`/share?code=…&type=…`, e.g. private servers), game pages
+/// (`/games/<placeId>/…`) and private-server links on them (`?privateServerLinkCode=…`).
+fn web_link(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest).strip_prefix("roblox.com/")?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let query: BTreeMap<&str, String> = query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k, percent_decode(v))).collect();
+    if path.trim_end_matches('/') == "share" {
+        let code = query.get("code")?;
+        return Some(format!("roblox://navigation/share_links?code={code}&type={}", query.get("type").map_or("Server", String::as_str)));
+    }
+    let place = path.strip_prefix("games/")?.split('/').next().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))?;
+    Some(match query.get("privateServerLinkCode") {
+        Some(code) => format!("roblox://experiences/start?placeId={place}&linkCode={code}"),
+        None => format!("roblox://experiences/start?placeId={place}"),
+    })
 }
 /// What the client gets for `target`: a deep link (`roblox://experiences/start?...`), or nothing
 /// (just open the app).
@@ -345,6 +417,7 @@ fn client_url(target: Option<&str>) -> Result<Option<String>> {
         Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(format!("roblox://experiences/start?placeId={id}"))),
         Some(uri) if uri.starts_with("roblox://") => Ok(Some(uri.to_owned())),
         Some(uri) if uri.starts_with("roblox-player:") => Ok(web_launch(&normalize_uri(uri))),
+        Some(url) if web_link(url).is_some() => Ok(web_link(url)),
         Some(other) => Err(format!("not a place ID or Roblox link: {other}")),
     }
 }
@@ -393,7 +466,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Per-run options: `ff=Name=Value,...`, `--no-fps-cap` and `--gl`.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, PartialEq, Clone)]
 struct RunOptions {
     flags: BTreeMap<String, String>,
     no_fps_cap: bool,
@@ -465,19 +538,40 @@ fn apply_fps_cap(config: &Config, uncap: bool) -> Result<()> {
     Ok(())
 }
 
+/// Starts Roblox: with the loading popup when the GUI libraries are there, else as before.
 fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()> {
+    if gui::init() {
+        return gui::launch(config, target, opts);
+    }
+    let cmd = prepare_launch(config, target, opts, &|_, _| {})?;
+    run_game(config, cmd, std::sync::Arc::new(|_| {}))
+}
+
+/// Launch progress for the loading popup: (one-line step, detail for the verbose log).
+type Progress<'a> = &'a (dyn Fn(&str, &str) + Sync);
+
+/// Everything before the game starts: install if needed, MTU, flags, frame cap; returns the runtime command.
+fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, progress: Progress) -> Result<Command> {
+    progress("Preparing", &format!("target: {}", target.unwrap_or("Roblox home")));
     let url = client_url(target)?;
+    if let Some(u) = &url {
+        progress("Preparing", &format!("deep link: {u}"));
+    }
     if !current_app().exists() {
+        progress("Installing Roblox", "no client installed yet: downloading the current version");
         install(config)?;
     }
-    if config.auto_mtu
-        && !data_dir().join("mtu").exists()
-        && let Err(e) = mtu(config, None)
-    {
-        eprintln!("MTU probe skipped: {e}");
+    if config.auto_mtu && !data_dir().join("mtu").exists() {
+        progress("Measuring network MTU", &format!("probing towards {}", config.mtu_target));
+        if let Err(e) = mtu(config, None) {
+            eprintln!("MTU probe skipped: {e}");
+            progress("Measuring network MTU", &format!("skipped: {e}"));
+        }
     }
+    progress("Applying settings", &format!("{} FastFlag(s) from config, frame-rate cap", config.fflags.len() + opts.flags.len()));
     write_flags(config, &opts.flags)?;
     apply_fps_cap(config, opts.no_fps_cap)?;
+    progress("Launching the client", &format!("{} with {}", runtime_binary().display(), current_app().display()));
     let mut cmd = Command::new(runtime_binary());
     cmd.arg(current_app().join(BINARY_IN_APP)).envs(runtime_env(config));
     if opts.no_fps_cap {
@@ -500,15 +594,16 @@ fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()
             cmd.stderr(log);
         }
     }
-    run_game(config, cmd)
+    Ok(cmd)
 }
 
 /// Runs the game and stays beside it: follows Roblox's log for session events and keeps the runtime's control
-/// socket (in-game toasts). Returns when the game exits.
-fn run_game(config: &Config, mut cmd: Command) -> Result<()> {
+/// socket (in-game toasts; `from_runtime` gets its messages, e.g. `{"first_frame": true}`). Returns when the
+/// game exits.
+fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage) -> Result<()> {
     let runtime_dir = env::var_os("XDG_RUNTIME_DIR").map_or_else(cache_dir, PathBuf::from);
     let socket = runtime_dir.join(format!("starlight-{}.sock", std::process::id()));
-    let control = match session::Control::listen(&socket) {
+    let control = match session::Control::listen(&socket, from_runtime) {
         Ok(c) => {
             cmd.env("STARLIGHT_CONTROL", &socket);
             c
@@ -520,6 +615,7 @@ fn run_game(config: &Config, mut cmd: Command) -> Result<()> {
     };
     let since = std::time::SystemTime::now();
     let mut child = cmd.spawn().map_err(|e| format!("start {:?}: {e}", cmd.get_program()))?;
+    *session::ACTIVE.lock().unwrap() = Some(control.clone());
     let debug = env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
     let logs = guest_home(config).join("Library/Logs/Roblox");
     session::watch(&logs, since, || matches!(child.try_wait(), Ok(None)), |event| {
@@ -534,6 +630,7 @@ fn run_game(config: &Config, mut cmd: Command) -> Result<()> {
         }
     });
     let _ = fs::remove_file(&socket);
+    *session::ACTIVE.lock().unwrap() = None;
     match child.wait() {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("the game exited: {s}")),
@@ -561,6 +658,16 @@ fn desktop_entry(exe: &std::path::Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Roblox (Starlight)\nComment=Play Roblox through Starlight\n\
          Exec=\"{quoted}\" launch %u\nTerminal=false\nNoDisplay=true\nCategories=Game;\nMimeType={mimes}\n"
+    )
+}
+const MENU_FILE: &str = "starlight.desktop";
+fn menu_entry(exe: &std::path::Path) -> String {
+    let quoted: String = exe.display().to_string().chars().flat_map(|c| if "\\\"`$".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    let icon = gui::install_icon().join("starlight.svg");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Starlight\nGenericName=Roblox launcher\nComment=Play Roblox through Starlight\n\
+         Exec=\"{quoted}\"\nIcon={}\nTerminal=false\nCategories=Game;\nStartupWMClass=starlight\n",
+        icon.display()
     )
 }
 fn handler_of(scheme: &str) -> Option<String> {
@@ -596,6 +703,8 @@ fn register() -> Result<()> {
     let apps = applications_dir();
     fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
     fs::write(apps.join(DESKTOP_FILE), desktop_entry(&exe)).map_err(|e| e.to_string())?;
+    // The app-menu entry for the launcher window (the name matches the GUI's Wayland app id).
+    fs::write(apps.join(MENU_FILE), menu_entry(&exe)).map_err(|e| e.to_string())?;
     let mut previous = String::new();
     for scheme in SCHEMES {
         match handler_of(scheme) {
@@ -623,6 +732,7 @@ fn unregister() -> Result<()> {
     }
     let apps = applications_dir();
     let _ = fs::remove_file(apps.join(DESKTOP_FILE));
+    let _ = fs::remove_file(apps.join(MENU_FILE));
     let _ = fs::remove_file(previous_handlers_path());
     if let Ok(copy) = fs::read_to_string(data_dir().join("installed-launcher")) {
         let _ = fs::remove_file(copy.trim());
@@ -651,6 +761,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = parse_options(&args).and_then(|(rest, opts)| load_config().map(|c| (rest, opts, c))).and_then(|(rest, opts, config)| match rest[..] {
+        [] if gui::init() => gui::run(&config),
         [] | ["launch"] => launch(&config, None, &opts),
         ["launch", target] => launch(&config, Some(target), &opts),
         [target] if is_target(target) => launch(&config, Some(target), &opts),
@@ -687,6 +798,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_links() {
+        assert_eq!(web_link("https://www.roblox.com/share?code=abc123&type=Server").as_deref(), Some("roblox://navigation/share_links?code=abc123&type=Server"));
+        assert_eq!(web_link("https://www.roblox.com/games/734159876/SharkBite-2").as_deref(), Some("roblox://experiences/start?placeId=734159876"));
+        assert_eq!(web_link("roblox.com/games/1818?privateServerLinkCode=42").as_deref(), Some("roblox://experiences/start?placeId=1818&linkCode=42"));
+        assert_eq!(web_link("https://example.com/games/1"), None);
+    }
 
     #[test]
     fn default_config_and_flag_values() {
