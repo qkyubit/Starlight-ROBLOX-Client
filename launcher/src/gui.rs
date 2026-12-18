@@ -308,6 +308,20 @@ const INDEX: &str = include_str!("../ui/index.html");
 const STYLE: &str = include_str!("../ui/style.css");
 pub const ICON: &str = include_str!("../ui/icon.svg");
 
+/// The theme's colours for the in-game overlay ("bg=#..,fg=#..,dim=#..,a1=#..,a2=#.."): the built-in theme's custom
+/// properties, then custom.css's on top (hex colours only).
+pub fn overlay_theme() -> String {
+    let custom = fs::read_to_string(custom_css_path()).unwrap_or_default();
+    let var = |name: &str| {
+        [STYLE, custom.as_str()].iter().filter_map(|css| {
+            css.rmatch_indices(&format!("{name}:")).next().map(|(i, _)| css[i + name.len() + 1..].trim_start())
+                .and_then(|v| v.split([';', '}', '\n']).next()).map(str::trim).filter(|v| v.starts_with('#')).map(str::to_owned)
+        }).next_back()
+    };
+    [("bg", "--bg-1"), ("fg", "--text"), ("dim", "--text-dim"), ("a1", "--accent-1"), ("a2", "--accent-2")]
+        .iter().filter_map(|(k, css)| var(css).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join(",")
+}
+
 fn custom_css_path() -> PathBuf {
     config_path().with_file_name("custom.css")
 }
@@ -364,6 +378,11 @@ fn state(config: &Config) -> Value {
         "mods": mods,
         "custom": customise::gui_state(&current_app()),
         "about": about,
+        "servers": crate::servers::recent(40).into_iter().map(|mut v| {
+            let (place, job) = (v["place"].as_u64().unwrap_or(0), v["job"].as_str().unwrap_or_default().to_owned());
+            v["link"] = json!(crate::servers::join_link(place, &job));
+            v
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -419,6 +438,24 @@ fn editor(config: &Config) -> Value {
                 number("upscaling.dlss_sharpness", "DLSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
             ]
         }),
+        group("Overlay", vec![
+            set("overlay.hotkey", "Overlay key", "Shows or hides the in-game overlay. Click, then press the key (with Ctrl, Shift, Alt if you like).", "key"),
+            choice("overlay.position", "Stats position", "Corner of the game window for the stats panel.", &[("top-left", "Top left"), ("top-right", "Top right"), ("bottom-left", "Bottom left"), ("bottom-right", "Bottom right")]),
+            set("overlay.fps", "Frame rate", "Frames per second.", "bool"),
+            set("overlay.frame_time", "Frame time", "Average milliseconds per frame.", "bool"),
+            set("overlay.server", "Server location", "Where the game server is (geo-IP).", "bool"),
+            set("overlay.memory", "Memory", "Memory Roblox uses.", "bool"),
+        ]),
+        group("Region", vec![
+            set("region.toast", "Server location toast", "Says where the server is when you join a game.", "bool"),
+            set("region.country", "Your country", "Two-letter code (DE, US, GB). When a server is elsewhere, a toast offers one rejoin through Roblox's matchmaking. Empty: no offers.", "text"),
+            set("region.rejoin_key", "Rejoin key", "Takes the rejoin offer while its toast shows.", "key"),
+        ]),
+        group("Discord", vec![
+            set("discord.enabled", "Rich Presence", "Shows the game you play on your Discord profile.", "bool"),
+            set("discord.application_id", "Application ID", "Starlight's Discord application (discord.com/developers). Empty: off.", "text"),
+            choice("discord.buttons", "Profile buttons", "Join server lets friends join your exact server.", &[("game", "View game"), ("game_and_server", "View game + Join server"), ("none", "None")]),
+        ]),
         group("Network", vec![
             set("block_telemetry", "Block telemetry", "Refuse Roblox's telemetry and analytics hosts.", "bool"),
             set("auto_mtu", "Use measured MTU", "Cap Roblox's packets to your connection's MTU (fewer lost packets on VPNs).", "bool"),
@@ -678,17 +715,25 @@ fn start_game(target: Option<String>, opts: RunOptions) {
             to_popup(m);
         };
         let config = load_config().unwrap_or_default();
-        let result = prepare_launch(&config, target.as_deref(), &opts, &progress).and_then(|cmd| {
-            progress("Loading Roblox", "waiting for Roblox's first frame");
-            run_game(&config, cmd, std::sync::Arc::new(|m: Value| {
-                if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
-                    eprintln!("starlight: from runtime {m}");
-                }
-                if m["first_frame"].as_bool() == Some(true) {
-                    on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));
-                }
-            }))
-        });
+        let mut target = target;
+        let result = loop {
+            let run = prepare_launch(&config, target.as_deref(), &opts, &progress).and_then(|cmd| {
+                progress("Loading Roblox", "waiting for Roblox's first frame");
+                run_game(&config, cmd, std::sync::Arc::new(|m: Value| {
+                    if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
+                        eprintln!("starlight: from runtime {m}");
+                    }
+                    if m["first_frame"].as_bool() == Some(true) {
+                        on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));
+                    }
+                }))
+            });
+            match run {
+                Ok(Some(link)) => target = Some(link), // the player took a rejoin offer: launch again
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
         on_main(move || game_exited(result));
     });
 }

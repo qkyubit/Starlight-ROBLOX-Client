@@ -241,3 +241,15 @@ body.verbose.popup .window { align-items: flex-start; padding-top: 24px; }
 /* Eye candy off: no motion, no blur, no glow. */
 body.lite *, body.lite *::before, body.lite *::after { animation: none !important; transition: none !important; backdrop-filter: none !important; box-shadow: none !important; filter: none !important; }
 body.lite .stars { display: none; }
+
+/* Servers page: one card per joined server. */
+.servers { display: flex; flex-direction: column; gap: 10px; }
+.card.server { display: flex; align-items: center; gap: 10px; padding: 14px 18px; }
+.card.server .info { flex: 1; min-width: 0; }
+.card.server .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card.server .meta { color: var(--text-dim); font-size: 13px; }
+.card.empty { color: var(--text-dim); }
+.btn.ghost { background: transparent; }
+.btn.keycap { min-width: 92px; font-weight: 600; letter-spacing: .02em; }
+.btn.keycap.listening { border-color: var(--accent-1); box-shadow: 0 0 0 3px rgba(166,139,255,.25); }
+.servers .card { margin: 0; }

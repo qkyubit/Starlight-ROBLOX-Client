@@ -25,6 +25,7 @@
       <div class="subnav" data-for="mods"></div>
       <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Settings</button>
       <div class="subnav" data-for="settings"></div>
+      <button data-page="servers"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><path d="M8 7h.01M8 17h.01"/></svg>Servers</button>
       <button data-page="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>About</button>
       <div class="grow"></div>
       <div class="version" id="version"></div>
@@ -163,6 +164,12 @@
         </div>
       </section>
 
+      <section id="servers">
+        <h1>Servers</h1>
+        <p class="lead">Servers you joined, newest first. Rejoin takes you back to that exact server while it is still running.</p>
+        <div class="servers" id="server-list"></div>
+      </section>
+
       <section id="about">
         <h1>About</h1>
         <p class="lead">Starlight runs the unmodified macOS Roblox client on Linux.</p>
@@ -241,6 +248,19 @@ function toast(text, bad) {
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), bad ? 6000 : 1600);
 }
 
+// KeyboardEvent.code -> SDL key name (what the runtime's SDL_GetScancodeFromName reads).
+function sdlKey(code) {
+  const named = { ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Backquote: '`', Minus: '-', Equal: '=',
+    BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+    Insert: 'Insert', Delete: 'Delete', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown', Space: 'Space',
+    Tab: 'Tab', Enter: 'Return', Backspace: 'Backspace', Pause: 'Pause', ScrollLock: 'ScrollLock', PrintScreen: 'PrintScreen' };
+  if (named[code]) return named[code];
+  let m;
+  if ((m = code.match(/^Key([A-Z])$/)) || (m = code.match(/^Digit(\d)$/)) || (m = code.match(/^(F\d{1,2})$/))) return m[1];
+  if ((m = code.match(/^Numpad(\d)$/))) return 'Keypad ' + m[1];
+  return null;
+}
+
 // One editor row. Item ids: set:<config key>, client:<Roblox setting>, flag:<FastFlag>, action:<name>.
 function control(it, locked) {
   const row = document.createElement('div'); row.className = 'setting'; row.dataset.id = it.id;
@@ -262,6 +282,20 @@ function control(it, locked) {
   } else if (it.kind === 'choice') {
     input = document.createElement('div'); input.className = 'segmented';
     for (const [v, l] of it.options) { const b = document.createElement('button'); b.textContent = l; b.classList.toggle('on', v === it.value); b.onclick = () => edit(v); input.append(b); }
+  } else if (it.kind === 'key') {
+    input = document.createElement('button'); input.className = 'btn keycap'; input.textContent = it.value || 'None';
+    input.onclick = () => {
+      input.textContent = 'Press a key…'; input.classList.add('listening');
+      const done = name => { document.removeEventListener('keydown', grab, true); input.classList.remove('listening'); input.textContent = name || it.value; if (name) edit(name); };
+      const grab = e => {
+        e.preventDefault(); e.stopPropagation();
+        if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;      // wait for the main key
+        if (e.key === 'Escape') return done(null);
+        const name = sdlKey(e.code); if (!name) return;
+        done([e.ctrlKey && 'Ctrl', e.shiftKey && 'Shift', e.altKey && 'Alt', e.metaKey && 'Super', name].filter(Boolean).join('+'));
+      };
+      document.addEventListener('keydown', grab, true);
+    };
   } else if (it.kind === 'action') {
     input = document.createElement('button'); input.className = 'btn'; input.textContent = it.value; input.onclick = () => send('action', { id: it.id });
   } else if (it.kind === 'number' && it.percent) {
@@ -327,6 +361,7 @@ function render() {
   renderMods();
   subnav();
   const kv = $('#about-kv'); kv.innerHTML = '';
+  renderServers();
   for (const [k, v] of state.about || []) { const a = document.createElement('span'); a.textContent = k; const b = document.createElement('span'); b.textContent = v; kv.append(a, b); }
 }
 
@@ -334,6 +369,27 @@ function render() {
 const SKY = [['up', 'Top'], ['dn', 'Bottom'], ['lf', 'Left'], ['rt', 'Right'], ['ft', 'Front'], ['bk', 'Back']];
 const CURSORS = [['ArrowFarCursor', 'Pointer'], ['ArrowCursor', 'Pointer over something clickable'], ['IBeamCursor', 'Text']];
 const picked = {};   // slot -> data URL chosen this session (previews)
+function ago(t) {
+  const s = Date.now() / 1000 - t;
+  return s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : s < 129600 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' days ago';
+}
+function renderServers() {
+  const list = $('#server-list'); list.innerHTML = '';
+  const rows = state.servers || [];
+  if (!rows.length) { list.innerHTML = '<div class="card empty">No servers yet. Join a game and it appears here.</div>'; return; }
+  for (const r of rows) {
+    const card = document.createElement('div'); card.className = 'card server';
+    const info = document.createElement('div'); info.className = 'info';
+    const name = document.createElement('div'); name.className = 'name'; name.textContent = r.name || ('Place ' + r.place);
+    const meta = document.createElement('div'); meta.className = 'meta'; meta.textContent = [r.location, ago(r.time)].filter(Boolean).join(' · ');
+    info.append(name, meta);
+    const rejoin = document.createElement('button'); rejoin.className = 'btn'; rejoin.textContent = 'Rejoin';
+    rejoin.onclick = () => send('launch', { target: r.link });
+    const play = document.createElement('button'); play.className = 'btn ghost'; play.textContent = 'New server';
+    play.onclick = () => send('launch', { target: String(r.place) });
+    card.append(info, play, rejoin); list.append(card);
+  }
+}
 function renderMods() {
   const s = state.settings, c = state.custom; if (!c) return;
   $$('[data-show]').forEach(el => { const [k, v] = el.dataset.show.split('='); el.style.display = s[k] === v ? '' : 'none'; });

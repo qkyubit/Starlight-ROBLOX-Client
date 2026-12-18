@@ -306,6 +306,7 @@ extern "C" fn ctx_flush(this: Id, _: Sel) {
 pub fn fps_tick(n: u64) {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| crate::overlay::notify(r#"{"first_frame":true}"#));
+    crate::overlay::frame();
     static WINDOW_START: std::sync::Mutex<Option<(f64, u64)>> = std::sync::Mutex::new(None);
     // Frame intervals (ms) of the current 5 s window, and the previous present time.
     static INTERVALS: std::sync::Mutex<(Vec<f32>, f64)> = std::sync::Mutex::new((Vec::new(), 0.0));

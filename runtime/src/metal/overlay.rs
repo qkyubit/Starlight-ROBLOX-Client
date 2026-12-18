@@ -19,8 +19,8 @@ struct Resources {
     pipelines: HashMap<u32, Pipeline>,
     layout: u64,
     sampler: u64,
-    /// The uploaded element: (generation, MTLTexture).
-    texture: Option<(u64, Id)>,
+    /// The uploaded elements per slot: (generation, MTLTexture).
+    textures: [Option<(u64, Id)>; crate::overlay::SLOTS],
 }
 
 static RES: Mutex<Option<Resources>> = Mutex::new(None);
@@ -50,7 +50,7 @@ fn resources(g: &Gpu) -> Option<Resources> {
     let sci = SamplerCreateInfo { address_mode_u: 2, address_mode_v: 2, address_mode_w: 2, max_lod: 0.0, ..Default::default() }; // nearest, clamp to edge
     let mut sampler = 0;
     gpu::check("vkCreateSampler", call!(g.f, create_sampler(g.device, &sci, gpu::null(), &mut sampler))).ok()?;
-    Some(Resources { pipelines: HashMap::new(), layout, sampler, texture: None })
+    Some(Resources { pipelines: HashMap::new(), layout, sampler, textures: [None, None] })
 }
 
 fn pipeline(g: &Gpu, layout: u64, format: u32) -> Option<Pipeline> {
@@ -121,7 +121,10 @@ fn upload(img: &crate::overlay::Image) -> Id {
 
 /// Draws the overlay into `view` (a swapchain image in GENERAL layout, `w`×`h`, Vulkan format `format`).
 pub fn draw(g: &Gpu, cmd: usize, view: u64, format: u32, w: u32, h: u32) {
-    let Some((img, opacity)) = crate::overlay::current(w, h) else { return };
+    let elements = crate::overlay::current(w, h);
+    if elements.is_empty() {
+        return;
+    }
     let mut guard = RES.lock().unwrap();
     if guard.is_none() {
         *guard = resources(g);
@@ -131,13 +134,15 @@ pub fn draw(g: &Gpu, cmd: usize, view: u64, format: u32, w: u32, h: u32) {
         let Some(p) = pipeline(g, res.layout, format) else { return };
         res.pipelines.insert(format, p);
     }
-    if res.texture.as_ref().is_none_or(|t| t.0 != img.generation) {
-        if let Some((_, old)) = res.texture.take() {
-            release(old); // freed once the GPU is done with it
+    for (img, _) in &elements {
+        let slot = &mut res.textures[img.slot];
+        if slot.as_ref().is_none_or(|t| t.0 != img.generation) {
+            if let Some((_, old)) = slot.take() {
+                release(old); // freed once the GPU is done with it
+            }
+            *slot = Some((img.generation, upload(img)));
         }
-        res.texture = Some((img.generation, upload(&img)));
     }
-    let Some(tex) = res.texture.as_ref().and_then(|t| texture(t.1)) else { return };
     let p = &res.pipelines[&format];
 
     encode::global_barrier(g, cmd); // after Roblox's last writes to the image
@@ -149,18 +154,21 @@ pub fn draw(g: &Gpu, cmd: usize, view: u64, format: u32, w: u32, h: u32) {
     let viewport = Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 };
     call!(g.f, cmd_set_viewport(cmd, 0, 1, &viewport));
     call!(g.f, cmd_set_scissor(cmd, 0, 1, &area));
-    let ii = DescriptorImageInfo { sampler: res.sampler, image_view: tex.view, image_layout: 1 };
-    let write = WriteDescriptorSet { dst_binding: 0, descriptor_count: 1, descriptor_type: 1, p_image_info: &ii, ..Default::default() };
-    call!(g.f, cmd_push_descriptor_set_khr(cmd, 0, p.layout, 0, 1, &write));
-    let (fw, fh) = (w as f32, h as f32);
-    let rect = [
-        2.0 * img.x as f32 / fw - 1.0,
-        2.0 * img.y as f32 / fh - 1.0,
-        2.0 * (img.x + img.w as i32) as f32 / fw - 1.0,
-        2.0 * (img.y + img.h as i32) as f32 / fh - 1.0,
-        opacity,
-    ];
-    call!(g.f, cmd_push_constants(cmd, p.layout, 0x1 | 0x10, 0, 20, rect.as_ptr().cast()));
-    call!(g.f, cmd_draw(cmd, 4, 1, 0, 0));
+    for (img, opacity) in &elements {
+        let Some(tex) = res.textures[img.slot].as_ref().and_then(|t| texture(t.1)) else { continue };
+        let ii = DescriptorImageInfo { sampler: res.sampler, image_view: tex.view, image_layout: 1 };
+        let write = WriteDescriptorSet { dst_binding: 0, descriptor_count: 1, descriptor_type: 1, p_image_info: &ii, ..Default::default() };
+        call!(g.f, cmd_push_descriptor_set_khr(cmd, 0, p.layout, 0, 1, &write));
+        let (fw, fh) = (w as f32, h as f32);
+        let rect = [
+            2.0 * img.x as f32 / fw - 1.0,
+            2.0 * img.y as f32 / fh - 1.0,
+            2.0 * (img.x + img.w as i32) as f32 / fw - 1.0,
+            2.0 * (img.y + img.h as i32) as f32 / fh - 1.0,
+            *opacity,
+        ];
+        call!(g.f, cmd_push_constants(cmd, p.layout, 0x1 | 0x10, 0, 20, rect.as_ptr().cast()));
+        call!(g.f, cmd_draw(cmd, 4, 1, 0, 0));
+    }
     call!(g.f, cmd_end_rendering(cmd));
 }

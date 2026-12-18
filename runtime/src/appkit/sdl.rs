@@ -100,6 +100,7 @@ pub struct Rect {
 
 #[link(name = "SDL3")]
 unsafe extern "C" {
+    pub fn SDL_GetScancodeFromName(name: *const c_char) -> u32;
     pub fn SDL_Init(flags: u32) -> bool;
     pub fn SDL_InitSubSystem(flags: u32) -> bool;
     pub fn SDL_OpenGamepad(id: u32) -> *mut c_void;

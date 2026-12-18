@@ -4,7 +4,9 @@
 mod catalog;
 mod client_settings;
 mod customise;
+mod discord;
 mod gui;
+mod servers;
 mod session;
 
 use serde::Deserialize;
@@ -109,6 +111,36 @@ dlss_preset = "K"
 # Sharpening after DLSS in stops: 0 = sharpest, 2 = mild.
 dlss_sharpness = 0.0
 
+# The in-game overlay (Metal renderer): a stats panel and toasts, in the launcher's theme colours.
+[overlay]
+# Shows or hides the whole overlay in a game (SDL key names: "F7", "Insert", "Ctrl+Shift+O", ...).
+hotkey = "F7"
+# Stats panel corner: "top-left", "top-right", "bottom-left" or "bottom-right".
+position = "top-left"
+# What the panel shows (all false: no panel).
+fps = true
+frame_time = false
+server = true
+memory = false
+
+# Where game servers are: a toast with the server's location when you join, and a rejoin offer when it is outside
+# your country. Each server's IP goes to the geo-IP service.
+[region]
+toast = true
+# Your country as a two-letter code ("DE", "US"); empty: no rejoin offers.
+country = ""
+# Takes the rejoin offer: Starlight quits and rejoins the game once through Roblox's matchmaking.
+rejoin_key = "F8"
+geoip_url = "https://ipinfo.io/{ip}/json"
+
+# Discord Rich Presence: the game you play on your Discord profile (needs Discord running).
+[discord]
+enabled = true
+# Starlight's Discord application ID (discord.com/developers); empty: presence off.
+application_id = ""
+# Profile buttons: "game" (View game), "game_and_server" (also Join server, which shares your server), "none".
+buttons = "game"
+
 # The launcher window and loading popup. Custom CSS: custom.css beside this file.
 [launcher]
 # Animations, star field, blur and glow; false makes the launcher lighter.
@@ -137,8 +169,54 @@ struct Config {
     client_pins: BTreeMap<String, String>,
     customise: CustomiseConfig,
     upscaling: UpscalingConfig,
+    overlay: OverlayConfig,
+    region: RegionConfig,
+    discord: DiscordConfig,
     launcher: LauncherConfig,
     env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct OverlayConfig {
+    hotkey: String,
+    position: String,
+    fps: bool,
+    frame_time: bool,
+    server: bool,
+    memory: bool,
+}
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        OverlayConfig { hotkey: "F7".into(), position: "top-left".into(), fps: true, frame_time: false, server: true, memory: false }
+    }
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct RegionConfig {
+    toast: bool,
+    country: String,
+    rejoin_key: String,
+    geoip_url: String,
+}
+impl Default for RegionConfig {
+    fn default() -> Self {
+        RegionConfig { toast: true, country: String::new(), rejoin_key: "F8".into(), geoip_url: "https://ipinfo.io/{ip}/json".into() }
+    }
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct DiscordConfig {
+    enabled: bool,
+    application_id: String,
+    buttons: String,
+}
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        DiscordConfig { enabled: true, application_id: String::new(), buttons: "game".into() }
+    }
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -218,6 +296,9 @@ impl Default for Config {
             client_pins: BTreeMap::new(),
             customise: CustomiseConfig::default(),
             upscaling: UpscalingConfig::default(),
+            overlay: OverlayConfig::default(),
+            region: RegionConfig::default(),
+            discord: DiscordConfig::default(),
             launcher: LauncherConfig::default(),
             env: BTreeMap::new(),
         }
@@ -248,6 +329,18 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("upscaling.fsr_sharpness", Kind::Number(0.0, 2.0)),
     ("upscaling.dlss_preset", Kind::Choice(&["K", "M", "L", "J", "default"])),
     ("upscaling.dlss_sharpness", Kind::Number(0.0, 2.0)),
+    ("overlay.hotkey", Kind::Text),
+    ("overlay.position", Kind::Choice(&["top-left", "top-right", "bottom-left", "bottom-right"])),
+    ("overlay.fps", Kind::Bool),
+    ("overlay.frame_time", Kind::Bool),
+    ("overlay.server", Kind::Bool),
+    ("overlay.memory", Kind::Bool),
+    ("region.toast", Kind::Bool),
+    ("region.country", Kind::Text),
+    ("region.rejoin_key", Kind::Text),
+    ("discord.enabled", Kind::Bool),
+    ("discord.application_id", Kind::Text),
+    ("discord.buttons", Kind::Choice(&["game", "game_and_server", "none"])),
     ("launcher.eye_candy", Kind::Bool),
     ("launcher.loading_detail", Kind::Choice(&["low", "detailed", "verbose"])),
     ("customise.death_sound", Kind::Choice(&["default", "oof", "custom"])),
@@ -261,6 +354,7 @@ const SETTINGS: &[(&str, Kind)] = &[
 
 fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
     let (a, l, c, u) = (&config.audio, &config.launcher, &config.customise, &config.upscaling);
+    let (o, r, d) = (&config.overlay, &config.region, &config.discord);
     [
         ("block_telemetry", Value::from(config.block_telemetry)),
         ("auto_mtu", Value::from(config.auto_mtu)),
@@ -277,6 +371,18 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("upscaling.fsr_sharpness", Value::from(u.fsr_sharpness)),
         ("upscaling.dlss_preset", Value::from(u.dlss_preset.as_str())),
         ("upscaling.dlss_sharpness", Value::from(u.dlss_sharpness)),
+        ("overlay.hotkey", Value::from(o.hotkey.as_str())),
+        ("overlay.position", Value::from(o.position.as_str())),
+        ("overlay.fps", Value::from(o.fps)),
+        ("overlay.frame_time", Value::from(o.frame_time)),
+        ("overlay.server", Value::from(o.server)),
+        ("overlay.memory", Value::from(o.memory)),
+        ("region.toast", Value::from(r.toast)),
+        ("region.country", Value::from(r.country.as_str())),
+        ("region.rejoin_key", Value::from(r.rejoin_key.as_str())),
+        ("discord.enabled", Value::from(d.enabled)),
+        ("discord.application_id", Value::from(d.application_id.as_str())),
+        ("discord.buttons", Value::from(d.buttons.as_str())),
         ("launcher.eye_candy", Value::from(l.eye_candy)),
         ("launcher.loading_detail", Value::from(l.loading_detail.as_str())),
         ("customise.death_sound", Value::from(c.death_sound.as_str())),
@@ -604,6 +710,14 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         // DLSS falls back to FSR 1 when its files are missing, so FSR's sharpness always goes along.
         env.insert("STARLIGHT_UPSCALE_SHARPNESS".into(), u.fsr_sharpness.to_string());
     }
+    let o = &config.overlay;
+    let stats: Vec<&str> = [("fps", o.fps), ("frametime", o.frame_time), ("server", o.server), ("memory", o.memory)]
+        .into_iter().filter(|s| s.1).map(|s| s.0).collect();
+    env.insert("STARLIGHT_OVERLAY_STATS".into(), stats.join(","));
+    env.insert("STARLIGHT_OVERLAY_POS".into(), o.position.clone());
+    env.insert("STARLIGHT_OVERLAY_KEY".into(), o.hotkey.clone());
+    env.insert("STARLIGHT_REJOIN_KEY".into(), config.region.rejoin_key.clone());
+    env.insert("STARLIGHT_OVERLAY_THEME".into(), gui::overlay_theme());
     env.extend(config.env.clone());
     env
 }
@@ -841,8 +955,14 @@ fn launch(config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()
     if gui::init() {
         return gui::launch(config, target, opts);
     }
-    let cmd = prepare_launch(config, target, opts, &|_, _| {})?;
-    run_game(config, cmd, std::sync::Arc::new(|_| {}))
+    let mut target = target.map(str::to_owned);
+    loop {
+        let cmd = prepare_launch(config, target.as_deref(), opts, &|_, _| {})?;
+        match run_game(config, cmd, std::sync::Arc::new(|_| {}))? {
+            Some(link) => target = Some(link), // the player took a rejoin offer
+            None => return Ok(()),
+        }
+    }
 }
 
 /// Launch progress for the loading popup: (one-line step, detail for the verbose log).
@@ -897,13 +1017,28 @@ fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, prog
     Ok(cmd)
 }
 
-/// Runs the game and stays beside it: follows Roblox's log for session events and keeps the runtime's control
-/// socket (in-game toasts; `from_runtime` gets its messages, e.g. `{"first_frame": true}`). Returns when the
-/// game exits.
-fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage) -> Result<()> {
+/// Runs the game and stays beside it: follows Roblox's log for session events (server location toast and rejoin
+/// offer, server history, Discord presence) and keeps the runtime's control socket (`from_runtime` gets its
+/// messages, e.g. `{"first_frame": true}`). Returns when the game exits: Some(link) when the player took a rejoin
+/// offer, to launch again with that link.
+fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage) -> Result<Option<String>> {
     let runtime_dir = env::var_os("XDG_RUNTIME_DIR").map_or_else(cache_dir, PathBuf::from);
     let socket = runtime_dir.join(format!("starlight-{}.sock", std::process::id()));
-    let control = match session::Control::listen(&socket, from_runtime) {
+    let rejoin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on_message: session::OnMessage = {
+        let rejoin = rejoin.clone();
+        std::sync::Arc::new(move |m: Value| {
+            if m["rejoin"].as_bool() == Some(true) {
+                // The player took the rejoin offer: quit the game normally; we launch it again once it has exited.
+                rejoin.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(c) = session::ACTIVE.lock().unwrap().as_ref() {
+                    c.send(&serde_json::json!({ "quit": true }));
+                }
+            }
+            from_runtime(m)
+        })
+    };
+    let control = match session::Control::listen(&socket, on_message) {
         Ok(c) => {
             cmd.env("STARLIGHT_CONTROL", &socket);
             c
@@ -921,23 +1056,126 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
     }
     let debug = env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
     let logs = guest_home(config).join("Library/Logs/Roblox");
+    let mut s = Session::new(config, control.clone());
     session::watch(&logs, since, || matches!(child.try_wait(), Ok(None)), |event| {
         let text = match &event {
             session::Event::Joining { place, job } => format!("joining place {place} (server {job})"),
             session::Event::Server { ip, port } => format!("server address {ip}:{port}"),
             session::Event::Left => "left the game".to_owned(),
         };
-        eprintln!("starlight: {text}");
+        eprintln!("starlight: +{:.1}s {text}", since.elapsed().map_or(0.0, |d| d.as_secs_f64()));
         if debug {
             control.toast(&text, 10.0);
         }
+        s.on(event);
     });
+    s.ended();
     let _ = fs::remove_file(&socket);
     *session::ACTIVE.lock().unwrap() = None;
-    match child.wait() {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("the game exited: {s}")),
-        Err(e) => Err(e.to_string()),
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if rejoin.load(std::sync::atomic::Ordering::Relaxed) {
+        let place = s.place.ok_or("rejoin: no game joined")?;
+        REJOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(Some(format!("roblox://experiences/start?placeId={place}")));
+    }
+    REJOINS.store(0, std::sync::atomic::Ordering::Relaxed);
+    if status.success() { Ok(None) } else { Err(format!("the game exited: {status}")) }
+}
+
+/// Rejoins taken in a row (the region toast words its result after one).
+static REJOINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the launcher does with session events: server location (toast, stats panel, rejoin offer), the server
+/// history and Discord presence.
+struct Session<'a> {
+    config: &'a Config,
+    control: session::Control,
+    place: Option<u64>,
+    job: String,
+    info: servers::Place,
+    joined_at: u64,
+    discord: Option<discord::Discord>,
+}
+
+impl<'a> Session<'a> {
+    fn new(config: &'a Config, control: session::Control) -> Self {
+        Session { config, control, place: None, job: String::new(), info: servers::Place::default(), joined_at: 0, discord: None }
+    }
+
+    fn on(&mut self, event: session::Event) {
+        match event {
+            session::Event::Joining { place, job } => {
+                self.place = Some(place);
+                self.job = job;
+                self.info = servers::place(place).unwrap_or_default();
+                self.joined_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                self.presence(None);
+            }
+            session::Event::Server { ip, .. } => {
+                let Some(place) = self.place else { return };
+                let geo = servers::geo(&ip, &self.config.region.geoip_url);
+                servers::record(place, &self.info.name, &self.job, &ip, geo.as_ref());
+                let location = geo.as_ref().map(servers::Geo::short);
+                self.control.send(&serde_json::json!({ "stats": { "server": location.clone().unwrap_or_else(|| "unknown".into()) } }));
+                self.presence(location.as_deref());
+                if let Some(g) = &geo {
+                    self.region_toast(g);
+                }
+                eprintln!("starlight: server in {}", location.as_deref().unwrap_or("unknown"));
+            }
+            session::Event::Left => {
+                self.place = None;
+                if let Some(d) = self.discord.as_mut() {
+                    d.set_activity(None);
+                }
+            }
+        }
+    }
+
+    fn region_toast(&self, g: &servers::Geo) {
+        let r = &self.config.region;
+        let mine = r.country.trim().to_ascii_uppercase();
+        let far = !mine.is_empty() && g.country != mine;
+        let rejoined = REJOINS.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let place = g.short();
+        let key = &r.rejoin_key;
+        let (text, offer) = match (far, rejoined) {
+            (false, false) if r.toast => (format!("Server: {place}"), false),
+            (false, false) => return,
+            (false, true) => (format!("Rejoined: server in {place}"), false),
+            (true, false) => (format!("Server in {place}, outside {mine}. Press {key} to rejoin"), true),
+            (true, true) => (format!("Still outside {mine}: {place}. Press {key} to try again"), true),
+        };
+        let secs = if offer { 15.0 } else { 5.0 };
+        self.control.toast(&text, secs);
+        if offer {
+            self.control.send(&serde_json::json!({ "rejoin_offer": secs }));
+        }
+    }
+
+    /// Discord: the game being played (and, once known, where its server is).
+    fn presence(&mut self, location: Option<&str>) {
+        let d = &self.config.discord;
+        let Some(place) = self.place else { return };
+        if !d.enabled || d.application_id.trim().is_empty() {
+            return;
+        }
+        if self.discord.is_none() {
+            self.discord = discord::Discord::connect(d.application_id.trim());
+        }
+        let name = if self.info.name.is_empty() { "Roblox".to_owned() } else { self.info.name.clone() };
+        let activity = discord::activity(&name, &self.info.icon, place, &self.job, self.joined_at, location, &d.buttons);
+        if let Some(c) = self.discord.as_mut()
+            && !c.set_activity(Some(activity))
+        {
+            self.discord = None; // Discord went away; try again at the next event
+        }
+    }
+
+    fn ended(&mut self) {
+        if let Some(d) = self.discord.as_mut() {
+            d.set_activity(None);
+        }
     }
 }
 
