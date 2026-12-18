@@ -99,7 +99,8 @@ system_cursor = false
 # scene is rendered smaller and upscaled to the screen (faster in GPU-heavy games); Roblox's UI stays native.
 render_scale = "native"
 # How a smaller scene is upscaled: "fsr1" (AMD FSR 1, any GPU), "dlss" (NVIDIA RTX; needs NVIDIA's DLSS files
-# in the data folder's dlss/) or "bilinear" (Roblox's own stretch).
+# in the data folder's dlss/; also turns Roblox's MSAA off, unless [fflags] sets FIntDebugForceMSAASamples)
+# or "bilinear" (Roblox's own stretch).
 upscaler = "fsr1"
 # FSR 1 sharpening in stops: 0 = sharpest, 2 = mild.
 fsr_sharpness = 0.25
@@ -468,6 +469,10 @@ fn write_flags(config: &Config, extra: &BTreeMap<String, String>) -> Result<()> 
     }
     let mut flags: BTreeMap<String, String> =
         config.fflags.iter().map(|(k, v)| (k.clone(), flag_string(v))).collect();
+    if dlss_upscales(config) {
+        // DLSS anti-aliases better than Roblox's MSAA, which would only cost time (a config value wins).
+        flags.entry("FIntDebugForceMSAASamples".into()).or_insert_with(|| "1".into());
+    }
     flags.extend(extra.clone());
     match &allowlist() {
         Some(allowed) => flags.retain(|name, _| {
@@ -601,6 +606,12 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     }
     env.extend(config.env.clone());
     env
+}
+
+/// DLSS will upscale this run: Metal, a scene below native, DLSS chosen and its files present.
+fn dlss_upscales(config: &Config) -> bool {
+    let u = &config.upscaling;
+    config.renderer != "gl" && u.render_scale != "native" && u.upscaler == "dlss" && dlss_dir().join("libstarlight-ngx.so").exists()
 }
 
 /// NVIDIA's DLSS files (the model library and our locally linked NGX shim; never shipped by Starlight).
