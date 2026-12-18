@@ -1056,8 +1056,12 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
     }
     let debug = env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
     let logs = guest_home(config).join("Library/Logs/Roblox");
-    let mut s = Session::new(config, control.clone());
-    session::watch(&logs, since, || matches!(child.try_wait(), Ok(None)), |event| {
+    let s = std::cell::RefCell::new(Session::new(config, control.clone()));
+    let running = || {
+        s.borrow_mut().tick();
+        matches!(child.try_wait(), Ok(None))
+    };
+    session::watch(&logs, since, running, |event| {
         let text = match &event {
             session::Event::Joining { place, job } => format!("joining place {place} (server {job})"),
             session::Event::Server { ip, port } => format!("server address {ip}:{port}"),
@@ -1067,8 +1071,9 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
         if debug {
             control.toast(&text, 10.0);
         }
-        s.on(event);
+        s.borrow_mut().on(event);
     });
+    let mut s = s.into_inner();
     s.ended();
     let _ = fs::remove_file(&socket);
     *session::ACTIVE.lock().unwrap() = None;
@@ -1094,12 +1099,15 @@ struct Session<'a> {
     job: String,
     info: servers::Place,
     joined_at: u64,
+    location: Option<String>,
     discord: Option<discord::Discord>,
+    /// Last Discord (re)connect or refresh: Discord may start, or restart, while the game runs.
+    discord_at: Option<std::time::Instant>,
 }
 
 impl<'a> Session<'a> {
     fn new(config: &'a Config, control: session::Control) -> Self {
-        Session { config, control, place: None, job: String::new(), info: servers::Place::default(), joined_at: 0, discord: None }
+        Session { config, control, place: None, job: String::new(), info: servers::Place::default(), joined_at: 0, location: None, discord: None, discord_at: None }
     }
 
     fn on(&mut self, event: session::Event) {
@@ -1109,7 +1117,8 @@ impl<'a> Session<'a> {
                 self.job = job;
                 self.info = servers::place(place).unwrap_or_default();
                 self.joined_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                self.presence(None);
+                self.location = None;
+                self.presence();
             }
             session::Event::Server { ip, .. } => {
                 let Some(place) = self.place else { return };
@@ -1117,7 +1126,8 @@ impl<'a> Session<'a> {
                 servers::record(place, &self.info.name, &self.job, &ip, geo.as_ref());
                 let location = geo.as_ref().map(servers::Geo::short);
                 self.control.send(&serde_json::json!({ "stats": { "server": location.clone().unwrap_or_else(|| "unknown".into()) } }));
-                self.presence(location.as_deref());
+                self.location = location.clone();
+                self.presence();
                 if let Some(g) = &geo {
                     self.region_toast(g);
                 }
@@ -1153,18 +1163,27 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Every 15 s in a game: connect to Discord if it was not running yet, or refresh the activity (which also
+    /// notices a Discord that went away).
+    fn tick(&mut self) {
+        if self.place.is_some() && self.discord_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15)) {
+            self.presence();
+        }
+    }
+
     /// Discord: the game being played (and, once known, where its server is).
-    fn presence(&mut self, location: Option<&str>) {
+    fn presence(&mut self) {
         let d = &self.config.discord;
         let Some(place) = self.place else { return };
         if !d.enabled || d.application_id.trim().is_empty() {
             return;
         }
+        self.discord_at = Some(std::time::Instant::now());
         if self.discord.is_none() {
             self.discord = discord::Discord::connect(d.application_id.trim());
         }
         let name = if self.info.name.is_empty() { "Roblox".to_owned() } else { self.info.name.clone() };
-        let activity = discord::activity(&name, &self.info.icon, place, &self.job, self.joined_at, location, &d.buttons);
+        let activity = discord::activity(&name, &self.info.icon, place, &self.job, self.joined_at, self.location.as_deref(), &d.buttons);
         if let Some(c) = self.discord.as_mut()
             && !c.set_activity(Some(activity))
         {
