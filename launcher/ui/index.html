@@ -475,7 +475,7 @@ $('#ce-save').onclick = () => {
 function progress(p) {
   if (p.heading) $('#load-heading').textContent = p.heading;
   if (p.line) $('#load-status').textContent = p.line;
-  if (p.detail) { const d = document.createElement('div'); d.textContent = p.detail; $('#load-log').append(d); d.scrollIntoView(); }
+  if (p.detail) { const d = document.createElement('div'); d.textContent = p.detail; const log = $('#load-log'); log.append(d); log.scrollTop = log.scrollHeight; }
   if (p.failed) { $('#loader').classList.add('failed'); $('#load-status').textContent += ' (click to close)'; document.onclick = () => send('close'); }
 }
 
@@ -496,7 +496,8 @@ function subnav() {
       box.dataset.key = key; box.innerHTML = '';
       for (const h of list) {
         const b = document.createElement('button'); b.textContent = h.textContent;
-        b.onclick = () => h.scrollIntoView({ behavior: document.body.classList.contains('lite') ? 'auto' : 'smooth', block: 'start' });
+        // Scroll main only: scrollIntoView also scrolls the overflow:hidden window and body, shifting the whole UI.
+        b.onclick = () => { const m = $('main'); m.scrollTo({ top: m.scrollTop + h.getBoundingClientRect().top - m.getBoundingClientRect().top, behavior: document.body.classList.contains('lite') ? 'auto' : 'smooth' }); };
         box.append(b);
       }
     }
@@ -508,8 +509,10 @@ function subnav() {
 // Highlight the section being read.
 function spy() {
   const page = $('section.active'), box = page && $(`.subnav[data-for="${page.id}"]`); if (!box) return;
-  const top = $('main').getBoundingClientRect().top + 24;
-  let at = 0; heads(page).forEach((h, i) => { if (h.getBoundingClientRect().top <= top) at = i; });
+  const m = $('main'), top = m.getBoundingClientRect().top + 24, list = heads(page);
+  let at = 0; list.forEach((h, i) => { if (h.getBoundingClientRect().top <= top) at = i; });
+  // Scrolled to the end: the last sections can't reach the top, so the last one is current.
+  if (m.scrollTop > 0 && m.scrollTop + m.clientHeight >= m.scrollHeight - 2) at = list.length - 1;
   $$('button', box).forEach((b, i) => b.classList.toggle('on', i === at));
 }
 $('main').addEventListener('scroll', spy, { passive: true });
