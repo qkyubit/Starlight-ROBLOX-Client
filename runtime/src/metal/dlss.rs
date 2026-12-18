@@ -208,8 +208,18 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
             (n.SetUI)(params, c"Height".as_ptr(), size.1);
             (n.SetUI)(params, c"OutWidth".as_ptr(), size.2);
             (n.SetUI)(params, c"OutHeight".as_ptr(), size.3);
-            // PerfQuality: 0 MaxPerf, 1 Balanced, 2 MaxQuality, 5 DLAA (only a hint here: we pass the real sizes).
-            (n.SetI)(params, c"PerfQualityValue".as_ptr(), if size.0 == size.2 { 5 } else { 0 });
+            // PerfQuality picks NVIDIA's default model for the ratio (we pass the real sizes): 0 MaxPerf (preset M),
+            // 1 Balanced, 2 MaxQuality (K), 3 UltraPerformance (L), 5 DLAA (K).
+            let r = size.0 as f32 / size.2 as f32;
+            let pq = if r > 0.99 { 5 } else if r >= 0.66 { 2 } else if r >= 0.57 { 1 } else if r >= 0.49 { 0 } else { 3 };
+            (n.SetI)(params, c"PerfQualityValue".as_ptr(), pq);
+            // STARLIGHT_DLSS_PRESET=J|K|L|M forces a model for every mode.
+            if let Some(p) = preset() {
+                for k in [c"DLSS.Hint.Render.Preset.DLAA", c"DLSS.Hint.Render.Preset.Quality", c"DLSS.Hint.Render.Preset.Balanced",
+                          c"DLSS.Hint.Render.Preset.Performance", c"DLSS.Hint.Render.Preset.UltraPerformance"] {
+                    (n.SetUI)(params, k.as_ptr(), p);
+                }
+            }
             // Flags: MVLowRes (1<<1) | DepthInverted (1<<3). Not HDR, motion vectors without jitter.
             (n.SetI)(params, c"DLSS.Feature.Create.Flags".as_ptr(), (1 << 1) | (1 << 3));
             (n.SetI)(params, c"DLSS.Enable.Output.Subrects".as_ptr(), 0);
@@ -221,7 +231,7 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
             st.0 = Some(None);
             return false;
         }
-        eprintln!("starlight-rt: DLSS: {}x{} -> {}x{}", size.0, size.1, size.2, size.3);
+        eprintln!("starlight-rt: DLSS: {}x{} -> {}x{} (texture LOD bias {:.2})", size.0, size.1, size.2, size.3, super::upscale::lod_bias());
         st.1 = Some(Feature { handle, params, size });
         fresh = true;
         super::encode::global_barrier(g, cmd);
@@ -250,6 +260,18 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
         return false;
     }
     true
+}
+
+/// Preset number for `STARLIGHT_DLSS_PRESET` (J 10, K 11, L 12, M 13; NVSDK_NGX_DLSS_Hint_Render_Preset).
+fn preset() -> Option<u32> {
+    let v = std::env::var("STARLIGHT_DLSS_PRESET").ok()?;
+    match v.to_ascii_uppercase().as_str() {
+        "J" => Some(10),
+        "K" => Some(11),
+        "L" => Some(12),
+        "M" => Some(13),
+        _ => None,
+    }
 }
 
 /// Our jitter is the viewport shift (pixels, x right, y down). `STARLIGHT_DLSS_JITTER=-` flips it (for testing which

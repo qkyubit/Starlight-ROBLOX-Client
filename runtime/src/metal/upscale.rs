@@ -69,6 +69,27 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| std::env::var("STARLIGHT_UPSCALE").map_or(true, |v| v != "0"))
 }
 
+/// Texture LOD bias while the scene renders at 1/k of the drawable: textures then pick the mips they would at the
+/// output size (log2(1/k), AMD's FSR 1 values and NVIDIA's DLSS guidance). Without it distant textures blur.
+/// `STARLIGHT_LOD_BIAS` overrides it.
+pub fn lod_bias() -> f32 {
+    static B: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let k = crate::appkit::point_scale();
+        let auto = if enabled() && k > 1.0 { -(k.log2() as f32) } else { 0.0 };
+        std::env::var("STARLIGHT_LOD_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(auto)
+    })
+}
+
+/// RCAS after DLSS, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0.5; `off` skips it.
+fn dlss_sharpness() -> Option<f32> {
+    static S: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| match std::env::var("STARLIGHT_DLSS_SHARPNESS") {
+        Ok(v) => v.parse().ok(),
+        Err(_) => Some(0.5),
+    })
+}
+
 fn sharpness() -> f32 {
     std::env::var("STARLIGHT_UPSCALE_SHARPNESS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25)
 }
@@ -166,13 +187,23 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
         return Some((scene.view, t.motion.view));
     }
     let (p, mid, out) = (st.pipes.as_ref()?, texture(st.mid)?, texture(st.out)?);
-    if let Some(t) = &temporal && !super::temporal::showing_mv()
-        && super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, out, t.jitter, t.reset) {
-        super::encode::global_barrier(g, cmd); // DLSS's writes → Roblox's final pass
-        return Some((scene.view, out.view));
+    let f = f32::to_bits;
+    if let Some(t) = &temporal {
+        // DLSS into `mid`, then RCAS into `out` (DLSS 2.5+ has no sharpening of its own); without it, into `out`.
+        let sharp = dlss_sharpness();
+        let dst: &Texture = if sharp.is_some() { &*mid } else { &*out };
+        if super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, t.reset) {
+            super::encode::global_barrier(g, cmd); // DLSS's writes → RCAS / Roblox's final pass
+            if let Some(s) = sharp {
+                let mut rcas = [0u32; 16];
+                rcas[0] = f((-s).exp2());
+                dispatch(g, cmd, p, (p.rcas, p.nearest), mid, out, &rcas);
+                super::encode::global_barrier(g, cmd);
+            }
+            return Some((scene.view, out.view));
+        }
     }
     let (iw, ih, ow, oh) = (scene.width as f32, scene.height as f32, w as f32, h as f32);
-    let f = f32::to_bits;
     let easu = [
         f(iw / ow), f(ih / oh), f(0.5 * iw / ow - 0.5), f(0.5 * ih / oh - 0.5),
         f(1.0 / iw), f(1.0 / ih), f(1.0 / iw), f(-1.0 / ih),

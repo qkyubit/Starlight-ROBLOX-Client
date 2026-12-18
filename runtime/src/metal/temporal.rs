@@ -13,7 +13,7 @@ use super::gpu::{self, Gpu, call};
 use super::objects::{self, Texture, new_of, texture};
 use super::vk::*;
 use crate::objc::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub fn enabled() -> bool {
@@ -61,9 +61,12 @@ pub fn halton(mut i: u32, base: u32) -> f32 {
     r
 }
 
-/// This frame's jitter in pixels (x right, y down), within ±0.5. 8 phases (DLSS / FSR use 8 or more; fine at 2x).
+/// This frame's jitter in pixels (x right, y down), within ±0.5. 8·k² phases (NVIDIA's DLSS guide: enough samples
+/// to cover every output pixel of a scene rendered at 1/k; 32 at k = 2).
 pub fn jitter() -> (f32, f32) {
-    let i = (frame() % 8) as u32 + 1;
+    static N: OnceLock<u64> = OnceLock::new();
+    let n = *N.get_or_init(|| (8.0 * crate::appkit::point_scale().powi(2)).round().max(8.0) as u64);
+    let i = (frame() % n) as u32 + 1;
     (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
 }
 

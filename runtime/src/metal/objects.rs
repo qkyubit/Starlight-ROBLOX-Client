@@ -642,6 +642,7 @@ extern "C" fn dev_new_sampler(_: Id, _: Sel, desc: Id) -> Id {
         compare_op: format::compare(compare),
         min_lod: d.f("lodMinClamp") as f32,
         max_lod: if d.u("mipFilter") == 0 { 0.25 } else { d.f("lodMaxClamp").min(1000.0) as f32 },
+        mip_lod_bias: if d.u("mipFilter") == 0 { 0.0 } else { super::upscale::lod_bias() },
         border_color: border,
         unnormalized_coordinates: (d.u("normalizedCoordinates") == 0) as u32,
         ..Default::default()
