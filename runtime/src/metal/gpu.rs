@@ -82,10 +82,18 @@ impl Gpu {
         let app = ApplicationInfo { api_version: (1 << 22) | (3 << 12), p_application_name: c"Roblox".as_ptr(), ..Default::default() };
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
         let validate = std::env::var("STARLIGHT_VK_VALIDATE").is_ok_and(|v| v == "1");
+        // NGX (DLSS) may need more; only when DLSS is on.
+        let (ngx_inst, ngx_dev) = super::dlss::extensions();
+        let mut inst_ext: Vec<*const c_char> = unsafe { std::slice::from_raw_parts(exts, n as usize) }.to_vec();
+        for e in ngx_inst {
+            if !inst_ext.iter().any(|&x| unsafe { CStr::from_ptr(x) == CStr::from_ptr(e) }) {
+                inst_ext.push(e);
+            }
+        }
         let ici = InstanceCreateInfo {
             p_application_info: &app,
-            enabled_extension_count: n,
-            pp_enabled_extension_names: exts as *mut *const c_char,
+            enabled_extension_count: inst_ext.len() as u32,
+            pp_enabled_extension_names: inst_ext.as_ptr() as *mut *const c_char,
             enabled_layer_count: validate as u32,
             pp_enabled_layer_names: layers.as_ptr() as *mut *const c_char,
             ..Default::default()
@@ -129,6 +137,12 @@ impl Gpu {
         }
         if eds3 {
             ext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
+        }
+        for e in ngx_dev {
+            let name = unsafe { CStr::from_ptr(e) };
+            if has(name) && !ext.iter().any(|&x| unsafe { CStr::from_ptr(x) } == name) {
+                ext.push(e);
+            }
         }
 
         // Features: ask for what Roblox's Metal tier uses, where the device has it.

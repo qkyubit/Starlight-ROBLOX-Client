@@ -329,6 +329,8 @@ pub struct Encoder {
     /// Drawable pass: (Roblox's scene view, our upscaled view) to swap when sampled (`upscale`).
     upscale: Option<(u64, u64)>,
     drawable: bool,
+    /// A 3D geometry pass: jittered viewport, camera read from `Globals` (`temporal`).
+    jitter: bool,
 }
 
 fn enc(obj: Id) -> &'static mut Encoder {
@@ -343,7 +345,7 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
-                             upscale: None, drawable: false });
+                             upscale: None, drawable: false, jitter: false });
     (autorelease(obj), enc(obj))
 }
 
@@ -459,6 +461,8 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
     let color0 = if n > 0 { bag(objects::item(ca, 0)).o("texture") } else { 0 };
     e.drawable = texture(color0).is_some_and(|t| t.borrowed);
     e.upscale = super::upscale::before_pass(g, e.cmd, color0, w, h);
+    let depth_tex = { let a = objects::o(desc, "depthAttachment"); if a != 0 { bag(a).o("texture") } else { 0 } };
+    e.jitter = super::temporal::pass(g, e.cmd, super::upscale::scene_size(), w, h, !colors.is_empty(), depth_tex);
     call!(g.f, cmd_begin_rendering(e.cmd, &ri));
     // Metal's defaults for per-encoder state.
     set_viewport_rect(e, Viewport { x: 0.0, y: 0.0, w: w as f64, h: h as f64, znear: 0.0, zfar: 1.0 });
@@ -496,7 +500,12 @@ pub struct Viewport {
     zfar: f64,
 }
 /// Metal's NDC has y up, Vulkan's y down: a negative-height viewport flips it back.
-fn set_viewport_rect(e: &Encoder, v: Viewport) {
+fn set_viewport_rect(e: &Encoder, mut v: Viewport) {
+    if e.jitter {
+        let (jx, jy) = super::temporal::jitter();
+        v.x += jx as f64;
+        v.y += jy as f64;
+    }
     let vp = vk::Viewport { x: v.x as f32, y: (v.y + v.h) as f32, width: v.w as f32, height: -v.h as f32, min_depth: v.znear as f32, max_depth: v.zfar as f32 };
     call!(gpu().f, cmd_set_viewport(e.cmd, 0, 1, &vp));
 }
@@ -526,6 +535,9 @@ extern "C" fn re_set_pipeline(this: Id, _: Sel, p: Id) {
 }
 fn set_buffer(this: Id, stage: usize, buf: Id, offset: u64, index: u64) {
     let e = enc(this);
+    if e.jitter && stage == 0 && index == 0 && let Some(b) = buffer(buf) && !b.ptr.is_null() && offset + 64 <= b.size {
+        super::temporal::camera(unsafe { b.ptr.add(offset as usize) }.cast());
+    }
     let Some(i) = (index as usize).checked_sub(0).filter(|&i| i < 31) else { return };
     let new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size) });
     if e.b.bufs[stage][i] != new {

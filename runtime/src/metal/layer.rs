@@ -319,8 +319,9 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     Some(Present { acquired: sc.waiting[d.index as usize].take(), rendered: sc.rendered[d.index as usize], swapchain: sc.swapchain, index: d.index, dump })
 }
 
+/// Frames presented so far (jitter sequence, debugging).
+pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn present(g: &Gpu, mut p: Present, value: u64) {
-    static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     crate::appkit::gl::fps_tick(FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
     if let Some((b, w, h)) = p.dump.take() {
         g.after(value, Box::new(move || write_dump(&b, w, h)));

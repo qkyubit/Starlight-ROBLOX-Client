@@ -1,6 +1,7 @@
 //! Metal on Vulkan (milestone 7). Off unless `STARLIGHT_METAL=1`: without a device Roblox stays on its GL path.
 //! Shaders come pre-translated by `air2spv` (shaders.rs); see docs/ROADMAP.md "Resume here".
 
+mod dlss;
 mod encode;
 mod format;
 mod gpu;
@@ -9,6 +10,7 @@ mod objects;
 mod overlay;
 mod pipeline;
 mod shaders;
+mod temporal;
 mod upscale;
 mod vk;
 

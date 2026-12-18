@@ -161,7 +161,16 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
         st.mid = target(w, h);
         st.out = target(w, h);
     }
+    let temporal = super::temporal::inputs();
+    if let Some(t) = &temporal && super::temporal::showing_mv() {
+        return Some((scene.view, t.motion.view));
+    }
     let (p, mid, out) = (st.pipes.as_ref()?, texture(st.mid)?, texture(st.out)?);
+    if let Some(t) = &temporal && !super::temporal::showing_mv()
+        && super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, out, t.jitter, t.reset) {
+        super::encode::global_barrier(g, cmd); // DLSS's writes → Roblox's final pass
+        return Some((scene.view, out.view));
+    }
     let (iw, ih, ow, oh) = (scene.width as f32, scene.height as f32, w as f32, h as f32);
     let f = f32::to_bits;
     let easu = [
@@ -178,6 +187,12 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     dispatch(g, cmd, p, (p.rcas, p.nearest), mid, out, &rcas);
     super::encode::global_barrier(g, cmd); // our writes → Roblox's final pass
     Some((scene.view, out.view))
+}
+
+/// The size of Roblox's scene image (when smaller than the drawable), from the last frame.
+pub fn scene_size() -> Option<(u32, u32)> {
+    let st = STATE.lock().unwrap();
+    texture(st.scene).map(|t| (t.width, t.height))
 }
 
 /// A texture bound for sampling in a drawable pass (`w`×`h`): remember it if it is a smaller scene image.
