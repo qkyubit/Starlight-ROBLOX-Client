@@ -9,6 +9,7 @@ mod objects;
 mod overlay;
 mod pipeline;
 mod shaders;
+mod upscale;
 mod vk;
 
 use crate::objc::*;

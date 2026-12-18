@@ -499,7 +499,7 @@ extern "C" fn win_init(this: Id, _: Sel, content: Rect, style: usize, _backing: 
     let title = c"Roblox";
     let api = if crate::metal::enabled() { sdl::WINDOW_VULKAN } else { sdl::WINDOW_OPENGL };
     let flags = api | sdl::WINDOW_HIDDEN | sdl::WINDOW_HIGH_PIXEL_DENSITY | if style & 8 != 0 { sdl::WINDOW_RESIZABLE } else { 0 };
-    let win = unsafe { sdl::SDL_CreateWindow(title.as_ptr(), content.size.w as i32, content.size.h as i32, flags) };
+    let win = unsafe { sdl::SDL_CreateWindow(title.as_ptr(), (content.size.w * point_scale()) as i32, (content.size.h * point_scale()) as i32, flags) };
     if win.is_null() {
         eprintln!("starlight-rt: SDL_CreateWindow: {}", sdl::error());
     }
@@ -568,7 +568,7 @@ extern "C" fn win_content_layout_rect(this: Id, _: Sel) -> Rect {
 }
 extern "C" fn win_set_frame(this: Id, _: Sel, f: Rect, _display: bool) {
     let st = w(this);
-    unsafe { sdl::SDL_SetWindowSize(st.sdl, f.size.w as i32, (f.size.h - TITLE_BAR) as i32) };
+    unsafe { sdl::SDL_SetWindowSize(st.sdl, (f.size.w * point_scale()) as i32, ((f.size.h - TITLE_BAR) * point_scale()) as i32) };
     resized(this, f);
 }
 extern "C" fn win_set_frame_animate(this: Id, s_: Sel, f: Rect, display: bool, _animate: bool) {
@@ -577,7 +577,7 @@ extern "C" fn win_set_frame_animate(this: Id, s_: Sel, f: Rect, display: bool, _
 extern "C" fn win_set_content_size(this: Id, _: Sel, size: Size) {
     let mut f = w(this).frame;
     f.size = Size { w: size.w, h: size.h + TITLE_BAR };
-    unsafe { sdl::SDL_SetWindowSize(w(this).sdl, size.w as i32, size.h as i32) };
+    unsafe { sdl::SDL_SetWindowSize(w(this).sdl, (size.w * point_scale()) as i32, (size.h * point_scale()) as i32) };
     resized(this, f);
 }
 extern "C" fn win_set_min_size(this: Id, _: Sel, size: Size) {
@@ -665,6 +665,12 @@ extern "C" fn win_make_first_responder(this: Id, _: Sel, r: Id) -> bool {
     }
     true
 }
+/// Points per SDL window unit: `STARLIGHT_POINT_SCALE=k` reports a Retina-style screen (points = pixels / k,
+/// backing scale × k) so Roblox's own high-DPI logic applies. Default 1.
+pub fn point_scale() -> f64 {
+    static K: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("STARLIGHT_POINT_SCALE").ok().and_then(|v| v.parse().ok()).filter(|k: &f64| *k >= 1.0).unwrap_or(1.0))
+}
 pub fn backing_scale(this: Id) -> f64 {
     let st = w(this);
     let (mut pw, mut lw, mut h) = (0, 0, 0);
@@ -672,7 +678,7 @@ pub fn backing_scale(this: Id) -> f64 {
         sdl::SDL_GetWindowSizeInPixels(st.sdl, &mut pw, &mut h);
         sdl::SDL_GetWindowSize(st.sdl, &mut lw, &mut h);
     }
-    if lw > 0 { pw as f64 / lw as f64 } else { 1.0 }
+    point_scale() * if lw > 0 { pw as f64 / lw as f64 } else { 1.0 }
 }
 extern "C" fn win_backing_scale(this: Id, _: Sel) -> f64 {
     backing_scale(this)
@@ -1090,7 +1096,7 @@ pub fn display_bounds(usable: bool) -> Rect {
         let d = sdl::SDL_GetPrimaryDisplay();
         if usable { sdl::SDL_GetDisplayUsableBounds(d, &mut r) } else { sdl::SDL_GetDisplayBounds(d, &mut r) };
     }
-    Rect::new(0.0, 0.0, r.w as f64, r.h as f64)
+    Rect::new(0.0, 0.0, r.w as f64 / point_scale(), r.h as f64 / point_scale())
 }
 extern "C" fn screen_main(_cls: Id, _: Sel) -> Id {
     main_screen()
@@ -1106,7 +1112,7 @@ extern "C" fn screen_visible_frame(_this: Id, _: Sel) -> Rect {
 }
 extern "C" fn screen_scale(_this: Id, _: Sel) -> f64 {
     let k = unsafe { sdl::SDL_GetDisplayContentScale(sdl::SDL_GetPrimaryDisplay()) } as f64;
-    if k > 0.0 { k.round().max(1.0) } else { 1.0 }
+    point_scale() * if k > 0.0 { k.round().max(1.0) } else { 1.0 }
 }
 extern "C" fn screen_description(_this: Id, _: Sel) -> Id {
     let (k, v_) = (nsstring("NSScreenNumber"), number(Num::Int(1)));
@@ -1368,10 +1374,11 @@ fn dispatch(mut event: Id) {
 fn sync_size(window: Id) -> f64 {
     let (mut ww, mut hh) = (0, 0);
     unsafe { sdl::SDL_GetWindowSize(w(window).sdl, &mut ww, &mut hh) };
+    let (ww, hh) = (ww as f64 / point_scale(), hh as f64 / point_scale());
     let size = content_size(window);
-    if ww > 0 && hh > 0 && (size.w != ww as f64 || size.h != hh as f64) {
+    if ww > 0.0 && hh > 0.0 && (size.w != ww || size.h != hh) {
         let mut f = w(window).frame;
-        f.size = Size { w: ww as f64, h: hh as f64 + TITLE_BAR };
+        f.size = Size { w: ww, h: hh + TITLE_BAR };
         resized(window, f);
         gl::window_resized(window);
     }
@@ -1398,7 +1405,7 @@ pub fn handle_sdl_event(e: &sdl::Event) {
             let (mut ww, mut hh) = (0, 0);
             unsafe { sdl::SDL_GetWindowSize(w(window).sdl, &mut ww, &mut hh) };
             let mut f = w(window).frame;
-            f.size = Size { w: ww as f64, h: hh as f64 + TITLE_BAR };
+            f.size = Size { w: ww as f64 / point_scale(), h: hh as f64 / point_scale() + TITLE_BAR };
             resized(window, f);
             gl::window_resized(window);
         }
@@ -1438,7 +1445,8 @@ pub fn handle_sdl_event(e: &sdl::Event) {
             dispatch(make_event(event));
         }
         sdl::EVENT_MOUSE_MOTION if window != 0 => {
-            let (x, y, dx, dy) = (e.f32(28) as f64, e.f32(32) as f64, e.f32(36) as f64, e.f32(40) as f64);
+            let k = point_scale();
+            let (x, y, dx, dy) = (e.f32(28) as f64 / k, e.f32(32) as f64 / k, e.f32(36) as f64 / k, e.f32(40) as f64 / k);
             let p = LOCKED_AT.lock().unwrap().unwrap_or(Point { x, y: height - y });
             *MOUSE.lock().unwrap() = p;
             let buttons = e.u32(24);
@@ -1464,7 +1472,7 @@ pub fn handle_sdl_event(e: &sdl::Event) {
         }
         sdl::EVENT_MOUSE_BUTTON_DOWN | sdl::EVENT_MOUSE_BUTTON_UP if window != 0 => {
             let (button, down, clicks) = (e.0[24], e.0[25] != 0, e.0[26]);
-            let p = LOCKED_AT.lock().unwrap().unwrap_or(Point { x: e.f32(28) as f64, y: height - e.f32(32) as f64 });
+            let p = LOCKED_AT.lock().unwrap().unwrap_or(Point { x: e.f32(28) as f64 / point_scale(), y: height - e.f32(32) as f64 / point_scale() });
             // SDL buttons: 1 left, 2 middle, 3 right. AppKit numbers: 0 left, 1 right, 2 middle.
             let (kind, number_) = match button {
                 1 => (if down { 1 } else { 2 }, 0),
@@ -1552,7 +1560,7 @@ extern "C" fn cg_warp(p: Point) -> i32 {
         let screen_h = display_bounds(false).size.h;
         let top = screen_h - (f.origin.y + f.size.h);
         let (x, y) = (p.x - f.origin.x, p.y - top - TITLE_BAR);
-        unsafe { sdl::SDL_WarpMouseInWindow(w(key).sdl, x as f32, y as f32) };
+        unsafe { sdl::SDL_WarpMouseInWindow(w(key).sdl, (x * point_scale()) as f32, (y * point_scale()) as f32) };
         // The (hidden) cursor now sits at the warp target, also when the pointer is locked.
         let at = Point { x: x.clamp(0.0, f.size.w - 1.0), y: (f.size.h - TITLE_BAR - y).clamp(1.0, f.size.h - TITLE_BAR) };
         *MOUSE.lock().unwrap() = at;

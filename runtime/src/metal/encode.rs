@@ -326,6 +326,9 @@ pub struct Encoder {
     query_open: bool,
     width: u32,
     height: u32,
+    /// Drawable pass: (Roblox's scene view, our upscaled view) to swap when sampled (`upscale`).
+    upscale: Option<(u64, u64)>,
+    drawable: bool,
 }
 
 fn enc(obj: Id) -> &'static mut Encoder {
@@ -339,7 +342,8 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let obj = new_of(class);
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
-                             queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0 });
+                             queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
+                             upscale: None, drawable: false });
     (autorelease(obj), enc(obj))
 }
 
@@ -452,6 +456,9 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
         p_stencil_attachment: if stencil.image_view != 0 { &stencil } else { gpu::null() },
         ..Default::default()
     };
+    let color0 = if n > 0 { bag(objects::item(ca, 0)).o("texture") } else { 0 };
+    e.drawable = texture(color0).is_some_and(|t| t.borrowed);
+    e.upscale = super::upscale::before_pass(g, e.cmd, color0, w, h);
     call!(g.f, cmd_begin_rendering(e.cmd, &ri));
     // Metal's defaults for per-encoder state.
     set_viewport_rect(e, Viewport { x: 0.0, y: 0.0, w: w as f64, h: h as f64, znear: 0.0, zfar: 1.0 });
@@ -555,8 +562,14 @@ extern "C" fn re_fragment_offset(this: Id, _: Sel, offset: u64, index: u64) {
 }
 fn set_texture(this: Id, stage: usize, tex: Id, index: u64) {
     let e = enc(this);
+    if stage == 1 && index == 0 && e.drawable {
+        super::upscale::seen(tex, e.width, e.height);
+    }
     if let Some(v) = e.b.views[stage].get_mut(index as usize) {
-        let new = texture(tex).map_or(0, |t| t.view);
+        let mut new = texture(tex).map_or(0, |t| t.view);
+        if let Some((scene, ours)) = e.upscale && new == scene {
+            new = ours;
+        }
         if *v != new {
             *v = new;
             e.b.dirty = true;
@@ -971,12 +984,12 @@ pub fn register_classes() {
         "addCompletedHandler:" => cb_add_completed, "addScheduledHandler:" => cb_add_scheduled, "commit" => cb_commit,
         "enqueue" => cb_ignore0, "waitUntilCompleted" => cb_wait, "waitUntilScheduled" => cb_ignore0, "status" => cb_status,
         "error" => cb_zero, "GPUStartTime" => cb_time, "GPUEndTime" => cb_time, "kernelStartTime" => cb_time,
-        "kernelEndTime" => cb_time, "setLabel:" => cb_ignore1, "label" => cb_zero, "pushDebugGroup:" => cb_ignore1,
+        "kernelEndTime" => cb_time, "setLabel:" => enc_ignore1, "label" => cb_zero, "pushDebugGroup:" => enc_ignore1,
         "popDebugGroup" => cb_ignore0, "commandQueue" => cb_queue, "device" => super::device_imp,
         "retainedReferences" => cb_zero,
     }, &[]);
     let common: &[(&str, usize)] = m! {
-        "endEncoding" => enc_end, "setLabel:" => enc_ignore1, "label" => enc_zero, "pushDebugGroup:" => enc_ignore1,
+        "endEncoding" => enc_end, "setLabel:" => cb_ignore1, "label" => enc_zero, "pushDebugGroup:" => cb_ignore1,
         "popDebugGroup" => enc_ignore0, "insertDebugSignpost:" => enc_ignore1, "device" => super::device_imp,
         "useResource:usage:" => enc_ignore2,
     };
