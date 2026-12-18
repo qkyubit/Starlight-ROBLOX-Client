@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub fn enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "1" || v == "mv") || super::dlss::enabled())
+    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "1" || v == "mv") || super::dlss::available())
 }
 fn show_mv() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

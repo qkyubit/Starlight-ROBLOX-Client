@@ -187,10 +187,11 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, old: Option<Swapchain>) -> 
     call!(g.f, get_swapchain_images_khr(g.device, swapchain, &mut ni, std::ptr::null_mut()));
     let mut images = vec![0u64; ni as usize];
     call!(g.f, get_swapchain_images_khr(g.device, swapchain, &mut ni, images.as_mut_ptr()));
+    super::vres::set_screen(extent.width, extent.height);
     let textures = images.iter().map(|&image| {
         let mut t = Texture { image, view: 0, mem: 0, format: if pf == 0 { 80 } else { pf }, vk_format: vkf, ty: 2,
                               width: extent.width, height: extent.height, depth: 1, mips: 1, layers: 1, samples: 1, usage: 4,
-                              aspect: 1, borrowed: true, storage: 2 };
+                              aspect: 1, borrowed: true, storage: 2, virt: None };
         t.view = make_view(g, &t, t.format, 2, (0, 1), (0, 1));
         let obj = new_of("StarlightMTLTexture");
         set_state(obj, t);
@@ -368,6 +369,7 @@ extern "C" fn set_drawable_size(this: Id, _: Sel, s: CgSize) {
     if super::objects::debug() {
         eprintln!("starlight-rt: Metal setDrawableSize {}x{}", s.w, s.h);
     }
+    super::vres::set_screen(s.w as u32, s.h as u32);
     let b = bag(this);
     b.vals.insert("drawableWidth".into(), s.w.to_bits());
     b.vals.insert("drawableHeight".into(), s.h.to_bits());

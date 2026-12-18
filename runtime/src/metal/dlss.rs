@@ -66,6 +66,11 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| std::env::var("STARLIGHT_DLSS").is_ok_and(|v| v == "1"))
 }
 
+/// DLSS is on and its library loaded (without it the jitter would only add shimmer: FSR 1 takes over).
+pub fn available() -> bool {
+    ngx().is_some()
+}
+
 fn dir() -> std::path::PathBuf {
     std::env::var_os("STARLIGHT_DLSS_DIR").map(Into::into).unwrap_or_else(|| {
         std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/starlight/dlss")
@@ -213,7 +218,7 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
             let r = size.0 as f32 / size.2 as f32;
             let pq = if r > 0.99 { 5 } else if r >= 0.66 { 2 } else if r >= 0.57 { 1 } else if r >= 0.49 { 0 } else { 3 };
             (n.SetI)(params, c"PerfQualityValue".as_ptr(), pq);
-            // STARLIGHT_DLSS_PRESET=J|K|L|M forces a model for every mode.
+            // One model for every mode (STARLIGHT_DLSS_PRESET, default K).
             if let Some(p) = preset() {
                 for k in [c"DLSS.Hint.Render.Preset.DLAA", c"DLSS.Hint.Render.Preset.Quality", c"DLSS.Hint.Render.Preset.Balanced",
                           c"DLSS.Hint.Render.Preset.Performance", c"DLSS.Hint.Render.Preset.UltraPerformance"] {
@@ -262,9 +267,10 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
     true
 }
 
-/// Preset number for `STARLIGHT_DLSS_PRESET` (J 10, K 11, L 12, M 13; NVSDK_NGX_DLSS_Hint_Render_Preset).
+/// Preset number for `STARLIGHT_DLSS_PRESET` (J 10, K 11, L 12, M 13; NVSDK_NGX_DLSS_Hint_Render_Preset). Default K,
+/// NVIDIA's best-quality model (user's pick on Pressure, 2026-12-18); `default` leaves the choice to NVIDIA (M at k=2).
 fn preset() -> Option<u32> {
-    let v = std::env::var("STARLIGHT_DLSS_PRESET").ok()?;
+    let v = std::env::var("STARLIGHT_DLSS_PRESET").unwrap_or_else(|_| "K".into());
     match v.to_ascii_uppercase().as_str() {
         "J" => Some(10),
         "K" => Some(11),

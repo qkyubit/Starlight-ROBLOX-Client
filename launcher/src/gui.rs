@@ -409,6 +409,16 @@ fn editor(config: &Config) -> Value {
             set("gamemode", "GameMode", "Ask Feral GameMode to optimise the system while Roblox runs.", "bool"),
             number("memory_cap_gb", "Memory cap", "GiB of RAM Roblox is told it has, so it keeps its caches smaller. 0 = off.", (0.0, 256.0, 1.0), false),
         ]),
+        group("Upscaling", {
+            let dlss = if crate::dlss_dir().join("libstarlight-ngx.so").exists() { "DLSS files found." } else { "DLSS needs NVIDIA's DLSS files in the data folder's dlss/ (falls back to FSR 1)." };
+            vec![
+                choice("upscaling.render_scale", "Render scale", "Renders the 3D scene smaller and upscales it: Quality 67 %, Balanced 58 %, Performance 50 %. Faster when the GPU is the limit; the UI stays sharp. Metal only.", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance")]),
+                choice("upscaling.upscaler", "Upscaler", &format!("For a scene below native. FSR 1 works on any GPU; DLSS needs an NVIDIA RTX GPU. {dlss}"), &[("fsr1", "FSR 1"), ("dlss", "DLSS"), ("bilinear", "Bilinear")]),
+                number("upscaling.fsr_sharpness", "FSR sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
+                choice("upscaling.dlss_preset", "DLSS model", "K: best quality. M: NVIDIA's pick for performance mode. Default: NVIDIA chooses.", &[("K", "K"), ("M", "M"), ("L", "L"), ("J", "J"), ("default", "Default")]),
+                number("upscaling.dlss_sharpness", "DLSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
+            ]
+        }),
         group("Network", vec![
             set("block_telemetry", "Block telemetry", "Refuse Roblox's telemetry and analytics hosts.", "bool"),
             set("auto_mtu", "Use measured MTU", "Cap Roblox's packets to your connection's MTU (fewer lost packets on VPNs).", "bool"),

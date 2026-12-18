@@ -104,8 +104,17 @@ fn copy_region(t: &Texture, r: Region, level: u32, slice: u32, bpr: u64, bpi: u6
     let three_d = t.ty == 7;
     let aspect = if t.aspect == 6 { 2 } else { t.aspect };
     let sub = ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: if three_d { 0 } else { slice }, layer_count: 1 };
-    let off = Offset3D { x: r.x as i32, y: r.y as i32, z: r.z as i32 };
-    let ext = Extent3D { width: r.w as u32, height: r.h as u32, depth: r.d.max(1) as u32 };
+    let (mut x, mut y, mut w, mut h) = (r.x as u32, r.y as u32, r.w as u32, r.h as u32);
+    if let Some((vw, vh)) = t.virt {
+        // A texture `vres` made smaller: Roblox's region scaled to it (a readback gets the smaller image, top left).
+        let (sx, sy) = (t.width as f32 / vw as f32, t.height as f32 / vh as f32);
+        let f = |v: u32, s: f32| (v as f32 * s).round() as u32;
+        let (lw, lh) = ((t.width >> level).max(1), (t.height >> level).max(1));
+        (x, y) = (f(x, sx).min(lw), f(y, sy).min(lh));
+        (w, h) = (f(w, sx).clamp(1, lw - x.min(lw - 1)), f(h, sy).clamp(1, lh - y.min(lh - 1)));
+    }
+    let off = Offset3D { x: x as i32, y: y as i32, z: r.z as i32 };
+    let ext = Extent3D { width: w, height: h, depth: r.d.max(1) as u32 };
     (row_texels, image_rows, sub, off, ext)
 }
 
@@ -148,7 +157,16 @@ pub struct CmdBuf {
     /// Transient resources (setBytes copies, attachment views) freed after completion.
     pub transient: Vec<Box<dyn FnOnce(&Gpu) + Send>>,
     pub queue: Id,
+    /// Ring for `vres`'s patched constant blocks: (VkBuffer, mapping, bytes used); returned to `RINGS` after completion.
+    ring: Option<(u64, usize, u64)>,
+    /// `vres` patches per (buffer, offset, slot): Some(copy) or None (not a block to patch). Roblox's buffers sit in
+    /// GPU memory the CPU reads uncached, so each is looked at once per command buffer.
+    vcache: std::collections::HashMap<(Id, u64, usize), Option<BufBind>>,
 }
+
+/// Host-visible rings of `RING` bytes, reused across command buffers.
+static RINGS: Mutex<Vec<objects::Buffer>> = Mutex::new(Vec::new());
+const RING: u64 = 1 << 20;
 unsafe impl Send for CmdBuf {}
 
 pub extern "C" fn dev_new_queue(_: Id, _: Sel) -> Id {
@@ -162,7 +180,7 @@ extern "C" fn queue_command_buffer(this: Id, _: Sel) -> Id {
     let obj = new_of("StarlightMTLCommandBuffer");
     g.open_command_buffer(obj);
     set_state(obj, CmdBuf { pool, cmd: pool.1, completed: Vec::new(), scheduled: Vec::new(), presents: Vec::new(), waits: Vec::new(), desc_pools: Vec::new(), status: 1, value: 0,
-                            transient: Vec::new(), queue: this });
+                            transient: Vec::new(), queue: this, ring: None, vcache: Default::default() });
     autorelease(obj)
 }
 pub fn cb(obj: Id) -> &'static mut CmdBuf {
@@ -331,6 +349,12 @@ pub struct Encoder {
     drawable: bool,
     /// A 3D geometry pass: jittered viewport, camera read from `Globals` (`temporal`).
     jitter: bool,
+    /// Into (render) or reading (compute) targets `vres` made smaller: real / Roblox's size.
+    vscale: Option<(f32, f32)>,
+    /// Buffers bound at slots 0 and 1 per stage (for offset-only rebinds).
+    vsrc: [[Id; 2]; 2],
+    /// Not a geometry pass (post effect, depth-only) or compute: slot 1 may hold a post-effect block.
+    post: bool,
 }
 
 fn enc(obj: Id) -> &'static mut Encoder {
@@ -345,7 +369,7 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
-                             upscale: None, drawable: false, jitter: false });
+                             upscale: None, drawable: false, jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c' });
     (autorelease(obj), enc(obj))
 }
 
@@ -436,6 +460,11 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
     }
     e.width = w;
     e.height = h;
+    let first = (0..n).map(|i| bag(objects::item(ca, i)).o("texture")).find(|&t| t != 0)
+        .or_else(|| { let a = objects::o(desc, "depthAttachment"); (a != 0).then(|| bag(a).o("texture")) });
+    // Not a geometry pass (colour and depth): post effects, and depth-only passes such as the depth resolve.
+    e.post = colors.is_empty() || depth.image_view == 0;
+    e.vscale = first.and_then(texture).and_then(|t| t.virt.map(|v| (t.width as f32 / v.0 as f32, t.height as f32 / v.1 as f32)));
 
     // Occlusion queries (visibility result buffer): reset outside rendering.
     let vis = bag(desc).o("visibilityResultBuffer");
@@ -539,7 +568,13 @@ fn set_buffer(this: Id, stage: usize, buf: Id, offset: u64, index: u64) {
         super::temporal::camera(unsafe { b.ptr.add(offset as usize) }.cast());
     }
     let Some(i) = (index as usize).checked_sub(0).filter(|&i| i < 31) else { return };
-    let new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size) });
+    let mut new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size) });
+    if (i == 0 || i == 1 && e.post) && scaled_globals(e) {
+        e.vsrc[stage][i] = buf;
+        if let Some(c) = patched_copy(e, buf, offset, i) {
+            new = c;
+        }
+    }
     if e.b.bufs[stage][i] != new {
         e.b.bufs[stage][i] = new;
         e.b.dirty = true;
@@ -548,8 +583,73 @@ fn set_buffer(this: Id, stage: usize, buf: Id, offset: u64, index: u64) {
         }
     }
 }
+/// Passes into `vres` targets, and every compute pass while `vres` is on (their textures may be bound later).
+fn scaled_globals(e: &Encoder) -> bool {
+    e.vscale.is_some() && e.kind == b'r' || e.kind == b'c' && super::vres::scale() < 1.0
+}
+/// A scaled pass binds Roblox's `Globals` (slot 0, `CB0`) and post-effect constants (slot 1, `CB1`) as copies with
+/// the sizes of the smaller targets (`vres`), from a ring of ours.
+fn patched_copy(e: &mut Encoder, buf: Id, offset: u64, slot: usize) -> Option<BufBind> {
+    let c = cb(e.cmdbuf);
+    if let Some(hit) = c.vcache.get(&(buf, offset, slot)) {
+        return *hit;
+    }
+    let made = patch_new(c, buf, offset, slot);
+    c.vcache.insert((buf, offset, slot), made);
+    made
+}
+/// Copies out of host-visible VRAM (write-combined: plain loads are uncached) with streaming loads.
+unsafe fn read_uncached(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if (src as usize).is_multiple_of(16) && std::is_x86_feature_detected!("sse4.1") {
+        unsafe { stream_copy(src, dst, len) };
+        return;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_copy(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    for i in (0..len).step_by(16) {
+        unsafe { _mm_storeu_si128(dst.add(i).cast::<__m128i>(), _mm_stream_load_si128(src.add(i).cast::<__m128i>().cast_mut())) };
+    }
+}
+fn patch_new(c: &mut CmdBuf, buf: Id, offset: u64, slot: usize) -> Option<BufBind> {
+    let b = buffer(buf)?;
+    let len = if slot == 0 { 992 } else { 288 };
+    if b.ptr.is_null() || offset + len > b.size {
+        return None;
+    }
+    let src = unsafe { b.ptr.add(offset as usize) };
+    let mut block = [0f32; 248];
+    if slot == 0 {
+        let inv = super::vres::globals(src)?;
+        unsafe { read_uncached(src, block.as_mut_ptr().cast(), 992) };
+        (block[200], block[201]) = (inv[0], inv[1]);
+    } else {
+        if !super::vres::is_post(unsafe { std::ptr::read_unaligned(src.cast::<[f32; 4]>()) }) {
+            return None;
+        }
+        unsafe { read_uncached(src, block.as_mut_ptr().cast(), 288) };
+        super::vres::patch_post(&mut block[..72]);
+    }
+    if c.ring.is_none_or(|r| r.2 + len > RING) {
+        let ring = RINGS.lock().unwrap().pop().unwrap_or_else(|| objects::make_buffer(gpu(), RING, 0x10 | 0x20, true));
+        c.ring = Some((ring.buf, ring.ptr as usize, 0));
+        c.transient.push(Box::new(move |_| RINGS.lock().unwrap().push(ring)));
+    }
+    let (ring, ptr, used) = c.ring.unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(block.as_ptr().cast::<u8>(), (ptr as *mut u8).add(used as usize), len as usize) };
+    c.ring = Some((ring, ptr, used + len.next_multiple_of(256)));
+    Some(BufBind { buf: ring, offset: used, size: len })
+}
 fn set_offset(this: Id, stage: usize, offset: u64, index: u64) {
     let e = enc(this);
+    if index < 2 && scaled_globals(e) && e.vsrc[stage][index as usize] != 0 {
+        let buf = e.vsrc[stage][index as usize];
+        return set_buffer(this, stage, buf, offset, index);
+    }
     if let Some(bb) = e.b.bufs[stage].get_mut(index as usize).filter(|bb| bb.offset != offset) {
         let total = bb.offset + bb.size;
         bb.offset = offset;
@@ -574,6 +674,9 @@ extern "C" fn re_fragment_offset(this: Id, _: Sel, offset: u64, index: u64) {
 }
 fn set_texture(this: Id, stage: usize, tex: Id, index: u64) {
     let e = enc(this);
+    if e.kind == b'c' && let Some(t) = texture(tex) && let Some(v) = t.virt {
+        e.vscale = Some((t.width as f32 / v.0 as f32, t.height as f32 / v.1 as f32));
+    }
     if stage == 1 && index == 0 && e.drawable {
         super::upscale::seen(tex, e.width, e.height);
     }
@@ -642,8 +745,12 @@ extern "C" fn re_depth_clip(this: Id, _: Sel, mode: u64) {
         call!(g.f, cmd_set_depth_clamp_enable_ext(enc(this).cmd, (mode == 1) as u32)); // Clip 0, Clamp 1
     }
 }
-extern "C" fn re_viewport(this: Id, _: Sel, v: Viewport) {
-    set_viewport_rect(enc(this), v);
+extern "C" fn re_viewport(this: Id, _: Sel, mut v: Viewport) {
+    let e = enc(this);
+    if let Some((sx, sy)) = e.vscale {
+        (v.x, v.w, v.y, v.h) = (v.x * sx as f64, v.w * sx as f64, v.y * sy as f64, v.h * sy as f64);
+    }
+    set_viewport_rect(e, v);
 }
 #[repr(C)]
 pub struct Scissor {
@@ -654,7 +761,13 @@ pub struct Scissor {
 }
 extern "C" fn re_scissor(this: Id, _: Sel, s: Scissor) {
     let e = enc(this);
-    let r = Rect2D { offset: Offset2D { x: s.x as i32, y: s.y as i32 }, extent: Extent2D { width: s.w as u32, height: s.h as u32 } };
+    let (mut x, mut y, mut w, mut h) = (s.x as u32, s.y as u32, s.w as u32, s.h as u32);
+    if let Some((sx, sy)) = e.vscale {
+        let f = |v: u32, s: f32| (v as f32 * s).round() as u32;
+        (x, y, w, h) = (f(x, sx).min(e.width), f(y, sy).min(e.height), f(w, sx), f(h, sy));
+        (w, h) = (w.min(e.width - x), h.min(e.height - y));
+    }
+    let r = Rect2D { offset: Offset2D { x: x as i32, y: y as i32 }, extent: Extent2D { width: w, height: h } };
     call!(gpu().f, cmd_set_scissor(e.cmd, 0, 1, &r));
 }
 extern "C" fn re_visibility(this: Id, _: Sel, mode: u64, offset: u64) {
@@ -853,6 +966,9 @@ extern "C" fn ce_bytes(this: Id, _: Sel, bytes: *const u8, len: u64, index: u64)
     let e = enc(this);
     let b = objects::make_buffer(g, len, 0x10 | 0x20, true);
     unsafe { std::ptr::copy_nonoverlapping(bytes, b.ptr, len as usize) };
+    if index == 0 && len >= 816 && let Some(inv) = super::vres::globals(b.ptr) {
+        unsafe { std::ptr::write_unaligned(b.ptr.add(800).cast::<[f32; 2]>(), inv) };
+    }
     e.b.bufs[0][(index as usize).min(30)] = BufBind { buf: b.buf, offset: 0, size: len.max(16) };
     e.b.dirty = true;
     cb(e.cmdbuf).transient.push(Box::new(move |_| drop(b)));
@@ -878,7 +994,11 @@ extern "C" fn ce_dispatch(this: Id, _: Sel, groups: Size3, threads: Size3) {
     call!(g.f, cmd_bind_pipeline(e.cmd, 1, pipeline));
     e.b.dirty = true; // push descriptors are per bind point; re-push after a pipeline change
     flush(g, e);
-    call!(g.f, cmd_dispatch(e.cmd, groups.w as u32, groups.h as u32, groups.d as u32));
+    let (mut gx, mut gy) = (groups.w as u32, groups.h as u32);
+    if let Some((sx, sy)) = e.vscale {
+        (gx, gy) = ((gx as f32 * sx).ceil() as u32, (gy as f32 * sy).ceil() as u32);
+    }
+    call!(g.f, cmd_dispatch(e.cmd, gx, gy, groups.d as u32));
 }
 
 // Blit
@@ -919,6 +1039,7 @@ extern "C" fn be_texture_to_texture(this: Id, _: Sel, src: Id, ss: u64, sl: u64,
     let c = ImageCopy {
         src_subresource: sub(s, ss, sl), src_offset: Offset3D { x: so.w as i32, y: so.h as i32, z: so.d as i32 },
         dst_subresource: sub(d, ds, dl), dst_offset: Offset3D { x: d_o.w as i32, y: d_o.h as i32, z: d_o.d as i32 },
+        // (Copies into or out of `vres` textures are clamped below to their real size.)
         // Metal gives block-rounded sizes for compressed mips smaller than a block; Vulkan wants the mip edge.
         extent: Extent3D {
             width: (size.w as u32).min((s.width >> sl).max(1).saturating_sub(so.w as u32)).min((d.width >> dl).max(1).saturating_sub(d_o.w as u32)),

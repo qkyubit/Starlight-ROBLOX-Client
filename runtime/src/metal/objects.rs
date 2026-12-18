@@ -442,6 +442,8 @@ pub struct Texture {
     /// Swapchain image: owned by the swapchain.
     pub borrowed: bool,
     pub storage: u64,
+    /// Size Roblox asked for when `vres` made it smaller (Roblox keeps seeing this one).
+    pub virt: Option<(u32, u32)>,
 }
 impl Drop for Texture {
     fn drop(&mut self) {
@@ -495,7 +497,8 @@ pub fn make_view(g: &Gpu, t: &Texture, format: u64, ty: u64, mips: (u32, u32), l
     view
 }
 
-pub extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
+/// `device` 0: one of our own textures (upscale, temporal, overlay), which `vres` leaves at the size asked for.
+pub extern "C" fn dev_new_texture(device: Id, _: Sel, desc: Id) -> Id {
     let _t = slow("newTexture");
     let g = gpu();
     let d = bag(desc);
@@ -514,6 +517,8 @@ pub extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
     let (w, h, dep) = (d.u("width").max(1) as u32, d.u("height").max(1) as u32, d.u("depth").max(1) as u32);
     let mips = d.u("mipmapLevelCount").max(1) as u32;
     let usage_mtl = d.u("usage");
+    let virt = super::vres::shrink(w, h, usage_mtl).filter(|_| device != 0 && dep == 1 && mips == 1).map(|real| (real, (w, h)));
+    let (w, h) = virt.map_or((w, h), |v| v.0);
     let depth = format::is_depth(format) || format::has_stencil(format);
     // Every texture can be sampled, copied and (by format) rendered to; storage only when asked.
     let mut usage = 0x1 | 0x2 | 0x4; // transfer src/dst, sampled
@@ -551,7 +556,7 @@ pub extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
     call!(g.f, bind_image_memory(g.device, image, mem, 0));
     let mut t = Texture { image, view: 0, mem, format, vk_format: vkf, ty, width: w, height: h, depth: dep, mips, layers,
                           samples, usage: usage_mtl, aspect: format::aspect(format), borrowed: false,
-                          storage: d.u("storageMode") };
+                          storage: d.u("storageMode"), virt: virt.map(|v| v.1) };
     t.view = make_view(g, &t, format, ty, (0, mips), (0, layers));
     super::encode::initial_layout(g, &t, host_copy);
     let obj = new_of("StarlightMTLTexture");
@@ -560,10 +565,10 @@ pub extern "C" fn dev_new_texture(_: Id, _: Sel, desc: Id) -> Id {
 }
 
 extern "C" fn tex_width(this: Id, _: Sel) -> u64 {
-    texture(this).map_or(0, |t| t.width as u64)
+    texture(this).map_or(0, |t| t.virt.map_or(t.width, |v| v.0) as u64)
 }
 extern "C" fn tex_height(this: Id, _: Sel) -> u64 {
-    texture(this).map_or(0, |t| t.height as u64)
+    texture(this).map_or(0, |t| t.virt.map_or(t.height, |v| v.1) as u64)
 }
 extern "C" fn tex_depth(this: Id, _: Sel) -> u64 {
     texture(this).map_or(0, |t| t.depth as u64)

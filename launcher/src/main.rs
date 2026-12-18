@@ -93,6 +93,21 @@ sky = "default"
 cursors = "default"
 system_cursor = false
 
+# Upscaling (Metal renderer only).
+[upscaling]
+# Size of the 3D scene: "native", "quality" (67 %), "balanced" (58 %) or "performance" (50 %). Below native the
+# scene is rendered smaller and upscaled to the screen (faster in GPU-heavy games); Roblox's UI stays native.
+render_scale = "native"
+# How a smaller scene is upscaled: "fsr1" (AMD FSR 1, any GPU), "dlss" (NVIDIA RTX; needs NVIDIA's DLSS files
+# in the data folder's dlss/) or "bilinear" (Roblox's own stretch).
+upscaler = "fsr1"
+# FSR 1 sharpening in stops: 0 = sharpest, 2 = mild.
+fsr_sharpness = 0.25
+# DLSS model: "K" (best quality), "M", "L", "J", or "default" (NVIDIA picks per mode).
+dlss_preset = "K"
+# Sharpening after DLSS in stops: 0 = sharpest, 2 = mild.
+dlss_sharpness = 0.0
+
 # The launcher window and loading popup. Custom CSS: custom.css beside this file.
 [launcher]
 # Animations, star field, blur and glow; false makes the launcher lighter.
@@ -120,8 +135,24 @@ struct Config {
     audio: AudioConfig,
     client_pins: BTreeMap<String, String>,
     customise: CustomiseConfig,
+    upscaling: UpscalingConfig,
     launcher: LauncherConfig,
     env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct UpscalingConfig {
+    render_scale: String,
+    upscaler: String,
+    fsr_sharpness: f64,
+    dlss_preset: String,
+    dlss_sharpness: f64,
+}
+impl Default for UpscalingConfig {
+    fn default() -> Self {
+        UpscalingConfig { render_scale: "native".into(), upscaler: "fsr1".into(), fsr_sharpness: 0.25, dlss_preset: "K".into(), dlss_sharpness: 0.0 }
+    }
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -185,6 +216,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             client_pins: BTreeMap::new(),
             customise: CustomiseConfig::default(),
+            upscaling: UpscalingConfig::default(),
             launcher: LauncherConfig::default(),
             env: BTreeMap::new(),
         }
@@ -210,6 +242,11 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("audio.input", Kind::Text),
     ("audio.input_volume", Kind::Number(0.0, 2.0)),
     ("audio.microphone", Kind::Bool),
+    ("upscaling.render_scale", Kind::Choice(&["native", "quality", "balanced", "performance"])),
+    ("upscaling.upscaler", Kind::Choice(&["fsr1", "dlss", "bilinear"])),
+    ("upscaling.fsr_sharpness", Kind::Number(0.0, 2.0)),
+    ("upscaling.dlss_preset", Kind::Choice(&["K", "M", "L", "J", "default"])),
+    ("upscaling.dlss_sharpness", Kind::Number(0.0, 2.0)),
     ("launcher.eye_candy", Kind::Bool),
     ("launcher.loading_detail", Kind::Choice(&["low", "detailed", "verbose"])),
     ("customise.death_sound", Kind::Choice(&["default", "oof", "custom"])),
@@ -222,7 +259,7 @@ const SETTINGS: &[(&str, Kind)] = &[
 ];
 
 fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
-    let (a, l, c) = (&config.audio, &config.launcher, &config.customise);
+    let (a, l, c, u) = (&config.audio, &config.launcher, &config.customise, &config.upscaling);
     [
         ("block_telemetry", Value::from(config.block_telemetry)),
         ("auto_mtu", Value::from(config.auto_mtu)),
@@ -234,6 +271,11 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("audio.input", Value::from(a.input.as_str())),
         ("audio.input_volume", Value::from(a.input_volume)),
         ("audio.microphone", Value::from(a.microphone)),
+        ("upscaling.render_scale", Value::from(u.render_scale.as_str())),
+        ("upscaling.upscaler", Value::from(u.upscaler.as_str())),
+        ("upscaling.fsr_sharpness", Value::from(u.fsr_sharpness)),
+        ("upscaling.dlss_preset", Value::from(u.dlss_preset.as_str())),
+        ("upscaling.dlss_sharpness", Value::from(u.dlss_sharpness)),
         ("launcher.eye_candy", Value::from(l.eye_candy)),
         ("launcher.loading_detail", Value::from(l.loading_detail.as_str())),
         ("customise.death_sound", Value::from(c.death_sound.as_str())),
@@ -533,8 +575,37 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     if config.customise.system_cursor {
         env.insert("STARLIGHT_SYSTEM_CURSOR".into(), "1".into());
     }
+    let u = &config.upscaling;
+    let scale = match u.render_scale.as_str() {
+        "quality" => Some("0.6667"),
+        "balanced" => Some("0.58"),
+        "performance" => Some("0.5"),
+        _ => None,
+    };
+    if let Some(scale) = scale {
+        env.insert("STARLIGHT_RENDER_SCALE".into(), scale.into());
+        match u.upscaler.as_str() {
+            "bilinear" => {
+                env.insert("STARLIGHT_UPSCALE".into(), "0".into());
+            }
+            "dlss" => {
+                env.insert("STARLIGHT_DLSS".into(), "1".into());
+                env.insert("STARLIGHT_DLSS_DIR".into(), dlss_dir().display().to_string());
+                env.insert("STARLIGHT_DLSS_PRESET".into(), u.dlss_preset.clone());
+                env.insert("STARLIGHT_DLSS_SHARPNESS".into(), u.dlss_sharpness.to_string());
+            }
+            _ => {}
+        }
+        // DLSS falls back to FSR 1 when its files are missing, so FSR's sharpness always goes along.
+        env.insert("STARLIGHT_UPSCALE_SHARPNESS".into(), u.fsr_sharpness.to_string());
+    }
     env.extend(config.env.clone());
     env
+}
+
+/// NVIDIA's DLSS files (the model library and our locally linked NGX shim; never shipped by Starlight).
+fn dlss_dir() -> PathBuf {
+    data_dir().join("dlss")
 }
 
 /// The runtime beside this launcher, else the one `register` recorded (the launcher copy in

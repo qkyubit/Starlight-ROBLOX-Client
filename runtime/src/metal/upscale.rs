@@ -76,17 +76,19 @@ pub fn lod_bias() -> f32 {
     static B: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
         let k = crate::appkit::point_scale();
+        let k = k * (1.0 / super::vres::scale()) as f64;
         let auto = if enabled() && k > 1.0 { -(k.log2() as f32) } else { 0.0 };
         std::env::var("STARLIGHT_LOD_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(auto)
     })
 }
 
-/// RCAS after DLSS, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0.5; `off` skips it.
+/// RCAS after DLSS, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0 (user's pick on
+/// Pressure, 2026-12-18); `off` skips it.
 fn dlss_sharpness() -> Option<f32> {
     static S: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *S.get_or_init(|| match std::env::var("STARLIGHT_DLSS_SHARPNESS") {
         Ok(v) => v.parse().ok(),
-        Err(_) => Some(0.5),
+        Err(_) => Some(0.0),
     })
 }
 

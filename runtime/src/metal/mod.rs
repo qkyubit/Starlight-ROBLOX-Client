@@ -12,6 +12,7 @@ mod pipeline;
 mod shaders;
 mod temporal;
 mod upscale;
+mod vres;
 mod vk;
 
 use crate::objc::*;
