@@ -9,6 +9,7 @@ use super::objects::{self, Texture, new_of, texture};
 use super::vk::*;
 use crate::objc::*;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 const FFX_A: &str = include_str!("fsr1/ffx_a.h");
 const FFX_FSR1: &str = include_str!("fsr1/ffx_fsr1.h");
@@ -30,8 +31,9 @@ void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
 ",
     };
     let call = match pass {
-        "easu" => "AF3 c; FsrEasuF(c, p, pc.con0, pc.con1, pc.con2, pc.con3); imageStore(dst, ASU2(p), AF4(c, 1.0));",
-        _ => "AF3 c; FsrRcasF(c.r, c.g, c.b, p, pc.con0); imageStore(dst, ASU2(p), AF4(c, 1.0));",
+        "easu" => "AF3 c; FsrEasuF(c, p, pc.con0, pc.con1, pc.con2, pc.con3); \
+                   imageStore(dst, ASU2(p), AF4(c, textureLod(src, (AF2(p) + 0.5) / AF2(imageSize(dst)), 0.0).a));",
+        _ => "AF3 c; FsrRcasF(c.r, c.g, c.b, p, pc.con0); imageStore(dst, ASU2(p), AF4(c, texelFetch(src, ASU2(p), 0).a));",
     };
     format!(
         "#version 450\n#define A_GPU 1\n#define A_GLSL 1\n\
@@ -63,6 +65,31 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State { pipes: None, tried: false, scene: 0, mid: 0, out: 0 });
+
+/// Debug: 0 = DLSS when available, 1 = FSR 1 only, 2 = off (Roblox's own stretch). `cycle` (F9) steps through them;
+/// entering DLSS again drops its history.
+static MODE: AtomicU8 = AtomicU8::new(0);
+static RESET: AtomicBool = AtomicBool::new(false);
+pub fn cycle() -> &'static str {
+    let m = (MODE.load(Relaxed) + 1) % 3;
+    MODE.store(m, Relaxed);
+    if m == 0 {
+        RESET.store(true, Relaxed);
+    }
+    ["DLSS (history reset)", "FSR 1", "off (Roblox's stretch)"][m as usize]
+}
+
+/// Debug: logs the path the drawable pass takes, each time it changes.
+fn path(what: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    if objects::debug() {
+        let mut last = LAST.lock().unwrap();
+        if *last != what {
+            eprintln!("starlight-rt: upscale: {what}");
+            *last = what.into();
+        }
+    }
+}
 
 pub fn enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -165,9 +192,17 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     if !enabled() || !texture(color0).is_some_and(|t| t.borrowed) {
         return None;
     }
+    if MODE.load(Relaxed) == 2 {
+        path("off (debug key)");
+        return None;
+    }
     let mut st = STATE.lock().unwrap();
-    let scene = texture(st.scene)?;
+    let Some(scene) = texture(st.scene) else {
+        path("none: no scene texture seen yet");
+        return None;
+    };
     if scene.width >= w || scene.height >= h {
+        path(&format!("none: scene {}x{} not smaller than drawable {w}x{h}", scene.width, scene.height));
         return None;
     }
     if !st.tried {
@@ -184,7 +219,7 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
         st.mid = target(w, h);
         st.out = target(w, h);
     }
-    let temporal = super::temporal::inputs();
+    let temporal = super::temporal::inputs().filter(|_| MODE.load(Relaxed) == 0);
     if let Some(t) = &temporal && super::temporal::showing_mv() {
         return Some((scene.view, t.motion.view));
     }
@@ -194,7 +229,9 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
         // DLSS into `mid`, then RCAS into `out` (DLSS 2.5+ has no sharpening of its own); without it, into `out`.
         let sharp = dlss_sharpness();
         let dst: &Texture = if sharp.is_some() { &*mid } else { &*out };
-        if super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, t.reset) {
+        let reset = t.reset || RESET.swap(false, Relaxed);
+        if super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, reset) {
+            path(&format!("DLSS {}x{} -> {w}x{h} (depth {}x{}, motion {}x{})", scene.width, scene.height, t.depth.width, t.depth.height, t.motion.width, t.motion.height));
             super::encode::global_barrier(g, cmd); // DLSS's writes → RCAS / Roblox's final pass
             if let Some(s) = sharp {
                 let mut rcas = [0u32; 16];
@@ -214,6 +251,7 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     ];
     let mut rcas = [0u32; 16];
     rcas[0] = f((-sharpness()).exp2());
+    path(&format!("FSR 1 {}x{} -> {w}x{h}{}", scene.width, scene.height, if temporal.is_none() && MODE.load(Relaxed) == 0 && super::temporal::enabled() { " (no temporal inputs this frame)" } else { "" }));
     super::encode::global_barrier(g, cmd); // Roblox's scene writes → our reads
     dispatch(g, cmd, p, (p.easu, p.linear), scene, mid, &easu);
     super::encode::global_barrier(g, cmd);
@@ -229,16 +267,38 @@ pub fn scene_size() -> Option<(u32, u32)> {
 }
 
 /// A texture bound for sampling in a drawable pass (`w`×`h`): remember it if it is a smaller scene image.
+/// The first texture sampled in a drawable pass (`w`×`h`): Roblox's scene, upscaled from the next frame on, if it is
+/// a smaller render target; otherwise the scene is forgotten (no stale scene after a teleport or a size change).
 pub fn seen(tex: Id, w: u32, h: u32) {
     let Some(t) = texture(tex) else { return };
-    // The scene colour: smaller than the drawable but over a quarter of its width (bloom levels are smaller), same
-    // aspect within 1 %, single-sampled.
+    // The scene colour: a render target (UI images are not), smaller than the drawable but over a quarter of its
+    // width (bloom levels are smaller), same aspect within 1 %, single-sampled.
     let (a, b) = (t.width as u64 * h as u64, t.height as u64 * w as u64);
-    if t.width >= w || t.height >= h || t.width * 4 <= w || t.samples > 1 || a.abs_diff(b) * 100 > a {
+    let mut st = STATE.lock().unwrap();
+    if t.usage & 4 == 0 || t.width >= w || t.height >= h || t.width * 4 <= w || t.samples > 1 || a.abs_diff(b) * 100 > a {
+        if st.scene != 0 {
+            if objects::debug() {
+                eprintln!("starlight-rt: upscale: first texture {}x{} (usage {:#x}) is no scene: upscaling stops", t.width, t.height, t.usage);
+            }
+            release(st.scene);
+            st.scene = 0;
+        }
         return;
     }
-    let mut st = STATE.lock().unwrap();
     if st.scene != tex && tex != st.out {
+        if objects::debug() {
+            // Size changes at once; switches between same-size textures as a count every 5 s.
+            static SWITCHES: Mutex<(u32, Option<std::time::Instant>)> = Mutex::new((0, None));
+            let old = texture(st.scene).map(|o| (o.width, o.height));
+            let mut sw = SWITCHES.lock().unwrap();
+            sw.0 += 1;
+            if old != Some((t.width, t.height)) {
+                eprintln!("starlight-rt: upscale: scene texture {:#x} {}x{} (drawable {w}x{h}; was {old:?})", tex, t.width, t.height);
+            } else if sw.1.is_none_or(|at| at.elapsed().as_secs() >= 5) {
+                eprintln!("starlight-rt: upscale: {} scene texture switches (same size {}x{}) since the last report", sw.0, t.width, t.height);
+                *sw = (0, Some(std::time::Instant::now()));
+            }
+        }
         if st.scene != 0 {
             release(st.scene);
         }

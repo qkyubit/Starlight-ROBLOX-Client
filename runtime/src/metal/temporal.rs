@@ -81,6 +81,10 @@ pub fn pass(g: &Gpu, cmd: usize, scene: Option<(u32, u32)>, w: u32, h: u32, has_
     let mut st = STATE.lock().unwrap();
     if scene == Some((w, h)) && has_color && texture(depth).is_some() {
         if st.depth != depth {
+            if objects::debug() {
+                let d = texture(depth).unwrap();
+                eprintln!("starlight-rt: temporal: scene depth {:#x} {}x{} samples {} (geometry pass {w}x{h})", depth, d.width, d.height, d.samples);
+            }
             if st.depth != 0 {
                 release(st.depth);
             }
@@ -255,6 +259,13 @@ fn motion(g: &Gpu, cmd: usize, st: &mut State) -> Option<()> {
         (Some(prev), Some(inv)) if current => mul(&prev, &inv),
         _ => std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 }), // identity: zero motion
     };
+    if objects::debug() {
+        static BAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let bad = !reproj.iter().chain(st.vp.iter()).all(|v| v.is_finite());
+        if BAD.swap(bad, Relaxed) != bad {
+            eprintln!("starlight-rt: temporal: camera matrices {} (vp {:?})", if bad { "NOT finite" } else { "finite again" }, &st.vp[..4]);
+        }
+    }
     let mut pc = [0f32; 21];
     for r in 0..4 {
         for c in 0..4 {

@@ -324,13 +324,12 @@ static SLABS: std::sync::LazyLock<Mutex<FreeSlots>> = std::sync::LazyLock::new(D
 const SLAB_BLOCK: u64 = 1 << 20;
 const SLAB_MAX: u64 = 64 << 10;
 
-fn slab_slot(g: &Gpu, ty: u32, class: u64, host: bool) -> (u64, u64, usize) {
+/// A free slot of `class` bytes for buffers that want memory type `ty` (a full VRAM puts new blocks in RAM: same key).
+fn slab_slot(g: &Gpu, bits: u32, ty: u32, class: u64, host: bool) -> (u64, u64, usize) {
     let mut slabs = SLABS.lock().unwrap();
     let free = slabs.entry((ty, class)).or_default();
     if free.is_empty() {
-        let ai = MemoryAllocateInfo { allocation_size: SLAB_BLOCK, memory_type_index: ty, ..Default::default() };
-        let mut mem = 0;
-        gpu::check("vkAllocateMemory", call!(g.f, allocate_memory(g.device, &ai, gpu::null(), &mut mem))).unwrap();
+        let mem = g.allocate_in(SLAB_BLOCK, bits, ty);
         let mut ptr = std::ptr::null_mut::<c_void>();
         if host {
             call!(g.f, map_memory(g.device, mem, 0, u64::MAX, 0, &mut ptr));
@@ -357,7 +356,7 @@ pub fn make_buffer(g: &Gpu, size: u64, usage: u32, host: bool) -> Buffer {
     let class = req.size.next_power_of_two().max(256);
     if class <= SLAB_MAX && req.alignment <= class {
         let ty = g.memory_type(req.memory_type_bits, want, fallback);
-        let (mem, offset, ptr) = slab_slot(g, ty, class, host);
+        let (mem, offset, ptr) = slab_slot(g, req.memory_type_bits, ty, class, host);
         if ptr != 0 {
             // New Metal buffers read as zero; a reused slot holds the last owner's data.
             unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, class as usize) };

@@ -65,6 +65,15 @@ pub fn layer_attached(layer: Id, view: Id) {
     }
 }
 
+/// Debug key (dev builds with `STARLIGHT_DEBUG_METAL`): cycles the upscaler (DLSS → FSR 1 → Roblox's own stretch).
+/// Returns the new mode's name.
+pub fn cycle_upscaler() -> &'static str {
+    upscale::cycle()
+}
+pub fn debug() -> bool {
+    objects::debug()
+}
+
 pub fn symbols() -> Vec<(&'static str, usize)> {
     vec![
         ("_MTLCreateSystemDefaultDevice", mtl_create_system_default_device as *const () as usize),

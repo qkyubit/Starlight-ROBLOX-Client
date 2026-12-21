@@ -108,6 +108,15 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
         }
         return true;
     }
+    // F9 (dev builds, STARLIGHT_DEBUG_METAL): cycle the upscaler live, to tell which stage a broken picture comes from.
+    if cfg!(feature = "dev") && scancode == 66 && held == 0 && crate::metal::debug() {
+        if down {
+            let mode = crate::metal::cycle_upscaler();
+            eprintln!("starlight-rt: upscaler mode: {mode}");
+            toast(&format!("Upscaler: {mode}"), 3.0);
+        }
+        return true;
+    }
     if !is(keys[0]) {
         return false;
     }

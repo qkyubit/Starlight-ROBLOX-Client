@@ -25,7 +25,10 @@ pub fn scale() -> f32 {
 static SCREEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_screen(w: u32, h: u32) {
-    SCREEN.store((w as u64) << 32 | h as u64, Relaxed);
+    let old = SCREEN.swap((w as u64) << 32 | h as u64, Relaxed);
+    if super::objects::debug() && old != ((w as u64) << 32 | h as u64) {
+        eprintln!("starlight-rt: vres: screen {}x{} -> {w}x{h} (scale {})", old >> 32, old as u32, scale());
+    }
 }
 fn screen() -> (u32, u32) {
     let s = SCREEN.load(Relaxed);
@@ -42,7 +45,11 @@ pub fn shrink(w: u32, h: u32, usage: u64) -> Option<(u32, u32)> {
     // Render targets down to 1/32 (bloom chain); shader-written ones down to 1/4 (AO output; not the 1/32 light grid).
     let max = if usage & 4 != 0 { 5 } else if usage & 2 != 0 { 2 } else { return None };
     let n = (0..=max).find(|&n| w == (sw >> n).max(1) && h == (sh >> n).max(1))?;
-    Some(sized((sw, sh), r, n))
+    let real = sized((sw, sh), r, n);
+    if super::objects::debug() {
+        eprintln!("starlight-rt: vres: target {w}x{h} (screen/{}, usage {usage:#x}) made {}x{}", 1 << n, real.0, real.1);
+    }
+    Some(real)
 }
 fn sized((sw, sh): (u32, u32), r: f32, n: u32) -> (u32, u32) {
     (((sw as f32 * r).round() as u32 >> n).max(1), ((sh as f32 * r).round() as u32 >> n).max(1))

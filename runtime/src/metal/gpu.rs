@@ -219,13 +219,32 @@ impl Gpu {
     }
 
     pub fn allocate(&self, req: &MemoryRequirements, want: u32, fallback: u32) -> u64 {
-        let ai = MemoryAllocateInfo { allocation_size: req.size, memory_type_index: self.memory_type(req.memory_type_bits, want, fallback), ..Default::default() };
-        let mut mem = 0;
-        let r = call!(self.f, allocate_memory(self.device, &ai, std::ptr::null(), &mut mem));
-        if r != 0 {
-            panic!("starlight-rt: vkAllocateMemory({} bytes) failed ({})", req.size, r as i32);
+        self.allocate_in(req.size, req.memory_type_bits, self.memory_type(req.memory_type_bits, want, fallback))
+    }
+
+    /// Allocates `size` bytes of memory type `ty` (one of `bits`). When video memory is full it takes a type in system
+    /// RAM with the same host access instead: slower for the GPU to read, but no crash. On a Mac, Metal's memory is
+    /// one pool with RAM, so Roblox never budgets for this: other programs can hold most of the VRAM, and on joining
+    /// a game Roblox creates hundreds of 12 MB upload buffers at once (Pressure: 4.6 GiB, 2026-12-21).
+    pub fn allocate_in(&self, size: u64, bits: u32, ty: u32) -> u64 {
+        let alloc = |ty: u32| {
+            let ai = MemoryAllocateInfo { allocation_size: size, memory_type_index: ty, ..Default::default() };
+            let mut mem = 0;
+            let r = call!(self.f, allocate_memory(self.device, &ai, std::ptr::null(), &mut mem));
+            (r == 0).then_some(mem)
+        };
+        if let Some(mem) = alloc(ty) {
+            return mem;
         }
-        mem
+        let flags = |i: u32| self.mem.memory_types[i as usize].property_flags;
+        let host = flags(ty) & (MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT);
+        let ram = (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && flags(i) & MEMORY_DEVICE_LOCAL == 0 && flags(i) & host == host);
+        if let Some(mem) = ram.filter(|&i| i != ty).and_then(alloc) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("starlight-rt: video memory is full: new GPU memory comes from system RAM while it is (slower; programs holding VRAM, e.g. local AI models, cause this)"));
+            return mem;
+        }
+        panic!("starlight-rt: vkAllocateMemory({size} bytes) failed: video memory and system RAM are both full");
     }
 
     pub fn is_host_visible(&self, bits: u32, want: u32, fallback: u32) -> bool {

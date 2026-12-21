@@ -347,6 +347,10 @@ pub struct Encoder {
     /// Drawable pass: (Roblox's scene view, our upscaled view) to swap when sampled (`upscale`).
     upscale: Option<(u64, u64)>,
     drawable: bool,
+    /// The drawable pass's first sampled texture was looked at (only it can be the scene, see `set_texture`).
+    scene_checked: bool,
+    /// Debug: the first textures sampled in a drawable pass (size, usage, format), logged when the list changes.
+    bound: Vec<(u32, u32, u64, u64)>,
     /// A 3D geometry pass: jittered viewport, camera read from `Globals` (`temporal`).
     jitter: bool,
     /// Into (render) or reading (compute) targets `vres` made smaller: real / Roblox's size.
@@ -369,7 +373,7 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
-                             upscale: None, drawable: false, jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c' });
+                             upscale: None, drawable: false, scene_checked: false, bound: Vec::new(), jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c' });
     (autorelease(obj), enc(obj))
 }
 
@@ -677,7 +681,16 @@ fn set_texture(this: Id, stage: usize, tex: Id, index: u64) {
     if e.kind == b'c' && let Some(t) = texture(tex) && let Some(v) = t.virt {
         e.vscale = Some((t.width as f32 / v.0 as f32, t.height as f32 / v.1 as f32));
     }
-    if stage == 1 && index == 0 && e.drawable {
+    // Roblox's final pass draws the scene composite first, then the UI, whose textures can match the scene's size
+    // (full-screen CanvasGroups render to textures at the scene's resolution): only the first one is a candidate.
+    if stage == 1 && index == 0 && e.drawable && objects::debug() && e.bound.len() < 6 && let Some(t) = texture(tex) {
+        let k = (t.width, t.height, t.usage, t.format);
+        if e.bound.last() != Some(&k) {
+            e.bound.push(k);
+        }
+    }
+    if stage == 1 && index == 0 && e.drawable && !e.scene_checked && texture(tex).is_some() {
+        e.scene_checked = true;
         super::upscale::seen(tex, e.width, e.height);
     }
     if let Some(v) = e.b.views[stage].get_mut(index as usize) {
@@ -927,6 +940,15 @@ extern "C" fn re_draw_indexed_base(this: Id, _: Sel, prim: u64, count: u64, ty: 
 extern "C" fn enc_end(this: Id, _: Sel) {
     let g = gpu();
     let e = enc(this);
+    if e.drawable && objects::debug() {
+        static LAST: Mutex<Vec<(u32, u32, u64, u64)>> = Mutex::new(Vec::new());
+        let mut last = LAST.lock().unwrap();
+        if *last != e.bound {
+            let list: Vec<String> = e.bound.iter().map(|(w, h, u, f)| format!("{w}x{h} usage {u:#x} format {f}")).collect();
+            eprintln!("starlight-rt: drawable pass samples (in order): {}", list.join(", "));
+            *last = std::mem::take(&mut e.bound);
+        }
+    }
     match e.kind {
         b'r' => {
             if e.query_open {
