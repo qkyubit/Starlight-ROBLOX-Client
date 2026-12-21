@@ -349,10 +349,10 @@ fn frame_hooks(window: *mut sdl::Window) {
     static DUMPED_AT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let n = FRAMES.fetch_add(1, Relaxed) + 1;
     let first = *FIRST.get_or_init(super::runloop::now);
-    let due_at = DUMP_AT.get_or_init(|| std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok()))
+    let due_at = DUMP_AT.get_or_init(|| if cfg!(feature = "dev") { std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok()) } else { None })
         .is_some_and(|at| super::runloop::now() - first >= at && !DUMPED_AT.swap(true, Relaxed));
     fps_tick(n);
-    if due_at || *DUMP.get_or_init(|| std::env::var("STARLIGHT_DUMP_FRAME").ok().and_then(|v| v.parse().ok())) == Some(n) {
+    if due_at || *DUMP.get_or_init(|| if cfg!(feature = "dev") { std::env::var("STARLIGHT_DUMP_FRAME").ok().and_then(|v| v.parse().ok()) } else { None }) == Some(n) {
         let (mut w, mut h) = (0, 0);
         unsafe { sdl::SDL_GetWindowSizeInPixels(window, &mut w, &mut h) };
         let mut px = vec![0u8; (w * h * 3) as usize];

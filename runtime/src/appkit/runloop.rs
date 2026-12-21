@@ -180,7 +180,7 @@ fn run_sources() {
 pub fn run_main_once(max_wait: f64) {
     PUMPING.store(true, Release);
     static DEBUG_OPEN: std::sync::Once = std::sync::Once::new();
-    if let Ok(url) = std::env::var("STARLIGHT_DEBUG_WEBVIEW_OPEN")
+    if cfg!(feature = "dev") && let Ok(url) = std::env::var("STARLIGHT_DEBUG_WEBVIEW_OPEN")
         && now() - START.get_or_init(now).to_owned() > 8.0
     {
         DEBUG_OPEN.call_once(|| super::webview::debug_open(&url));
@@ -227,53 +227,55 @@ fn probe_input(e: &sdl::Event) -> bool {
         if on {
             // STARLIGHT_DEBUG_INPUT=poke replays a short script: pointer sweep 12-13 s, click Log In (500,390) at 15 s,
             // click the username field (500,317) at 16 s, type "test" from 17 s (never submitted).
-            let poke = std::env::var("STARLIGHT_DEBUG_INPUT").is_ok_and(|v| v == "poke");
+            let poke = cfg!(feature = "dev") && std::env::var("STARLIGHT_DEBUG_INPUT").is_ok_and(|v| v == "poke");
             std::thread::spawn(move || {
                 type Step = (f64, u32, [u32; 2], (f32, f32)); // time, SDL event, [scancode, key], (x, y)
                 let mut script: Vec<Step> = Vec::new();
-                for i in 0..50 {
-                    // Pointer sweeping across the window 12-13 s (after the idle throttle starts).
-                    script.push((12.0 + i as f64 * 0.02, sdl::EVENT_MOUSE_MOTION, [0, 0], (200.0 + i as f32 * 12.0, 500.0)));
-                }
-                // STARLIGHT_POKE_CLICK="x,y;x,y;..." replaces the clicks (one per second from 15 s);
-                // with it, typing happens only when STARLIGHT_POKE_TYPE is set.
-                let custom: Option<Vec<(f32, f32)>> = std::env::var("STARLIGHT_POKE_CLICK").ok().map(|v| {
-                    v.split(';')
-                        .filter_map(|p| {
-                            let (x, y) = p.split_once(',')?;
-                            Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
-                        })
-                        .collect()
-                });
-                if custom.is_some() {
-                    script.clear();
-                }
-                // STARLIGHT_POKE_TYPE=each types after every click but the first (clicks 2.5 s apart).
-                let each = std::env::var("STARLIGHT_POKE_TYPE").is_ok_and(|v| v == "each");
-                let gap = if each { 2.5 } else { 1.0 };
-                let clicks: Vec<(f64, f32, f32)> = match &custom {
-                    Some(list) => list.iter().enumerate().map(|(i, &(x, y))| (15.0 + i as f64 * gap, x, y)).collect(),
-                    None => vec![(15.0, 500.0, 390.0), (16.0, 500.0, 317.0)],
-                };
-                let type_at: Vec<f64> = if each { clicks.iter().skip(1).map(|c| c.0 + 0.5).collect() } else { vec![15.0 + clicks.len() as f64 + 0.5] };
-                let typing = custom.is_none() || std::env::var_os("STARLIGHT_POKE_TYPE").is_some();
-                for (t0, x, y) in clicks {
-                    script.push((t0, sdl::EVENT_MOUSE_MOTION, [0, 0], (x, y)));
-                    script.push((t0 + 0.02, sdl::EVENT_MOUSE_BUTTON_DOWN, [0, 0], (x, y)));
-                    script.push((t0 + 0.04, sdl::EVENT_MOUSE_BUTTON_UP, [0, 0], (x, y)));
-                }
-                let typed: &[(u32, u32)] = if typing { &[(23, 0x74), (8, 0x65), (22, 0x73), (23, 0x74)] } else { &[] };
-                for (t0, &(scan, key)) in type_at.iter().flat_map(|&at| typed.iter().enumerate().map(move |(k, c)| (at + k as f64 * 0.4, c))) {
-                    script.push((t0, sdl::EVENT_KEY_DOWN, [scan, key], (0.0, 0.0)));
-                    script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
-                }
-                // STARLIGHT_POKE_KEYS=<letters>: presses each lowercase letter 0.15 s apart from 20 s
-                // (e.g. "iiiiiiiiii" zooms Roblox's camera into first person).
-                for (k, c) in std::env::var("STARLIGHT_POKE_KEYS").unwrap_or_default().bytes().filter(u8::is_ascii_lowercase).enumerate() {
-                    let t0 = 20.0 + k as f64 * 0.15;
-                    let (scan, key) = (u32::from(c - b'a') + 4, u32::from(c));
-                    script.push((t0, sdl::EVENT_KEY_DOWN, [scan, key], (0.0, 0.0)));
-                    script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
+                if cfg!(feature = "dev") && poke {
+                    for i in 0..50 {
+                        // Pointer sweeping across the window 12-13 s (after the idle throttle starts).
+                        script.push((12.0 + i as f64 * 0.02, sdl::EVENT_MOUSE_MOTION, [0, 0], (200.0 + i as f32 * 12.0, 500.0)));
+                    }
+                    // STARLIGHT_POKE_CLICK="x,y;x,y;..." replaces the clicks (one per second from 15 s);
+                    // with it, typing happens only when STARLIGHT_POKE_TYPE is set.
+                    let custom: Option<Vec<(f32, f32)>> = std::env::var("STARLIGHT_POKE_CLICK").ok().map(|v| {
+                        v.split(';')
+                            .filter_map(|p| {
+                                let (x, y) = p.split_once(',')?;
+                                Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
+                            })
+                            .collect()
+                    });
+                    if custom.is_some() {
+                        script.clear();
+                    }
+                    // STARLIGHT_POKE_TYPE=each types after every click but the first (clicks 2.5 s apart).
+                    let each = std::env::var("STARLIGHT_POKE_TYPE").is_ok_and(|v| v == "each");
+                    let gap = if each { 2.5 } else { 1.0 };
+                    let clicks: Vec<(f64, f32, f32)> = match &custom {
+                        Some(list) => list.iter().enumerate().map(|(i, &(x, y))| (15.0 + i as f64 * gap, x, y)).collect(),
+                        None => vec![(15.0, 500.0, 390.0), (16.0, 500.0, 317.0)],
+                    };
+                    let type_at: Vec<f64> = if each { clicks.iter().skip(1).map(|c| c.0 + 0.5).collect() } else { vec![15.0 + clicks.len() as f64 + 0.5] };
+                    let typing = custom.is_none() || std::env::var_os("STARLIGHT_POKE_TYPE").is_some();
+                    for (t0, x, y) in clicks {
+                        script.push((t0, sdl::EVENT_MOUSE_MOTION, [0, 0], (x, y)));
+                        script.push((t0 + 0.02, sdl::EVENT_MOUSE_BUTTON_DOWN, [0, 0], (x, y)));
+                        script.push((t0 + 0.04, sdl::EVENT_MOUSE_BUTTON_UP, [0, 0], (x, y)));
+                    }
+                    let typed: &[(u32, u32)] = if typing { &[(23, 0x74), (8, 0x65), (22, 0x73), (23, 0x74)] } else { &[] };
+                    for (t0, &(scan, key)) in type_at.iter().flat_map(|&at| typed.iter().enumerate().map(move |(k, c)| (at + k as f64 * 0.4, c))) {
+                        script.push((t0, sdl::EVENT_KEY_DOWN, [scan, key], (0.0, 0.0)));
+                        script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
+                    }
+                    // STARLIGHT_POKE_KEYS=<letters>: presses each lowercase letter 0.15 s apart from 20 s
+                    // (e.g. "iiiiiiiiii" zooms Roblox's camera into first person).
+                    for (k, c) in std::env::var("STARLIGHT_POKE_KEYS").unwrap_or_default().bytes().filter(u8::is_ascii_lowercase).enumerate() {
+                        let t0 = 20.0 + k as f64 * 0.15;
+                        let (scan, key) = (u32::from(c - b'a') + 4, u32::from(c));
+                        script.push((t0, sdl::EVENT_KEY_DOWN, [scan, key], (0.0, 0.0)));
+                        script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
+                    }
                 }
                 script.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let start = std::time::Instant::now();

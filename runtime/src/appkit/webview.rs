@@ -504,7 +504,7 @@ pub fn pump() -> bool {
     }
     // STARLIGHT_DEBUG_WEBVIEW_CLOSE=S: close every web window S seconds after it appears, as if
     // the user pressed its close button (debug aid).
-    if let Some(after) = std::env::var("STARLIGHT_DEBUG_WEBVIEW_CLOSE").ok().and_then(|v| v.parse::<f64>().ok()) {
+    if cfg!(feature = "dev") && let Some(after) = std::env::var("STARLIGHT_DEBUG_WEBVIEW_CLOSE").ok().and_then(|v| v.parse::<f64>().ok()) {
         static SHOWN_AT: Mutex<Vec<(Id, f64)>> = Mutex::new(Vec::new());
         let now = super::runloop::now();
         let mut close = Vec::new();
@@ -570,6 +570,7 @@ extern "C" fn on_load_changed(_view: G, event: u32, this: usize) {
     // STARLIGHT_DEBUG_WEBVIEW_JS: run a script once a page finishes loading (debug aid, e.g.
     // to click a link without a person at the web window).
     if event == 3
+        && cfg!(feature = "dev")
         && let (Ok(js), Some((api, view))) = (std::env::var("STARLIGHT_DEBUG_WEBVIEW_JS"), gview(this))
     {
         if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {

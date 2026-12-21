@@ -1,0 +1,20 @@
+Starlight: play Roblox on Linux.
+Copyright (C) 2026 qkyubit
+
+Starlight is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
+later version. It is distributed WITHOUT ANY WARRANTY; see LICENSE for details.
+Source code: https://github.com/qkyubit/Starlight-ROBLOX-Client
+
+Starlight is not affiliated with or endorsed by Roblox Corporation. It downloads the official Roblox client from
+Roblox's servers and runs it unmodified; Roblox is a trademark of Roblox Corporation.
+
+Bundled third-party software (licenses in licenses/):
+  - SDL3 (lib/libSDL3.so.0), zlib license: licenses/SDL3.txt
+  - LLVM libc++ (darwin/lib/libc++.1.dylib) and LLVM (linked into bin/air2spv), Apache License 2.0 with LLVM
+    Exceptions: licenses/LLVM.txt
+  - SPIRV-Tools (linked into bin/air2spv), Apache License 2.0: licenses/SPIRV-Tools.txt
+  - AMD FidelityFX Super Resolution 1 (compiled into bin/starlight-rt), MIT: licenses/AMD-FSR1.txt
+
+Not bundled: NVIDIA DLSS. When you choose DLSS, Starlight downloads NVIDIA's DLSS SDK files from NVIDIA and you
+accept NVIDIA's DLSS SDK license (saved beside them as LICENSE.txt).

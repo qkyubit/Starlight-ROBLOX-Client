@@ -3,6 +3,13 @@ name = "starlight-rt"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+
+[features]
+# Development tooling (analysis modes, scripted input, frame dumps, scripted web views); release builds turn it
+# off with --no-default-features.
+default = ["dev"]
+dev = []
 
 [dependencies]
 libc = "0.2"

@@ -429,8 +429,13 @@ fn editor(config: &Config) -> Value {
             number("memory_cap_gb", "Memory cap", "GiB of RAM Roblox is told it has, so it keeps its caches smaller. 0 = off.", (0.0, 256.0, 1.0), false),
         ]),
         group("Upscaling", {
-            let dlss = if crate::dlss_dir().join("libstarlight-ngx.so").exists() { "DLSS files found." } else { "DLSS needs NVIDIA's DLSS files in the data folder's dlss/ (falls back to FSR 1)." };
+            let dlss = if crate::dlss::installed() { "DLSS is installed." } else { "DLSS needs NVIDIA's files: use Download DLSS below (falls back to FSR 1 until then)." };
+            let mut download = item("action:dlss".into(), "Download DLSS",
+                &format!("Downloads NVIDIA's DLSS SDK files (about 60 MB) from NVIDIA's GitHub and links them here (needs gcc). By downloading you accept NVIDIA's DLSS SDK license: {}", crate::dlss::LICENSE_URL),
+                "action", json!(if crate::dlss::installed() { "Check again" } else { "Download" }));
+            download["busy"] = json!(false);
             vec![
+                download,
                 choice("upscaling.render_scale", "Render scale", "Renders the 3D scene smaller and upscales it: Quality 67 %, Balanced 58 %, Performance 50 %. Faster when the GPU is the limit; the UI stays sharp. Metal only.", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance")]),
                 choice("upscaling.upscaler", "Upscaler", &format!("For a scene below native. FSR 1 works on any GPU; DLSS needs an NVIDIA RTX GPU and replaces Roblox's MSAA. {dlss}"), &[("fsr1", "FSR 1"), ("dlss", "DLSS"), ("bilinear", "Bilinear")]),
                 number("upscaling.fsr_sharpness", "FSR sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
@@ -598,7 +603,7 @@ fn main_window(config: &Config) -> &'static Page {
         match v["cmd"].as_str() {
             Some("ready") => {
                 page.send(&json!({ "state": state(&config) }));
-                if let Some(js) = std::env::var_os("STARLIGHT_DEBUG_GUI_JS") {
+                if cfg!(feature = "dev") && let Some(js) = std::env::var_os("STARLIGHT_DEBUG_GUI_JS") {
                     page.eval(&js.to_string_lossy());
                 }
             }
@@ -614,6 +619,19 @@ fn main_window(config: &Config) -> &'static Page {
                 Ok(c) => page.send(&json!({ "state": state(&c) })),
                 Err(e) => page.send(&json!({ "error": e })),
             },
+            Some("action") if v["id"] == "action:dlss" => {
+                page.send(&json!({ "busy": "action:dlss" }));
+                std::thread::spawn(move || {
+                    let result = crate::dlss::install(&|_| {});
+                    on_main(move || APP.with(|a| if let Some(p) = a.borrow().main {
+                        let c = load_config().unwrap_or_default();
+                        match result {
+                            Ok(()) => p.send(&json!({ "state": state(&c), "notice": "DLSS ready: choose DLSS as the upscaler." })),
+                            Err(e) => p.send(&json!({ "state": state(&c), "error": e })),
+                        }
+                    }));
+                });
+            }
             Some("action") if v["id"] == "action:mtu" => {
                 page.send(&json!({ "busy": "action:mtu" }));
                 std::thread::spawn(move || {

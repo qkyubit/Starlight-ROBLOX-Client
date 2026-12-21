@@ -140,7 +140,7 @@ fn load(path: &str) -> macho::Result<loader::Loaded> {
 }
 
 fn report(path: &str) -> macho::Result<()> {
-    if std::env::var_os("STARLIGHT_TEST_SLIDE").is_some() {
+    if cfg!(feature = "dev") && std::env::var_os("STARLIGHT_TEST_SLIDE").is_some() {
         // Occupy the link address so the image slides and the rebase pass runs.
         unsafe { libc::mmap(0x1_0000_0000 as *mut _, 4096, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0) };
     }
@@ -164,7 +164,7 @@ fn report(path: &str) -> macho::Result<()> {
     if data.get(off..off + 16) != Some(mem) {
         return Err("entry bytes differ from the file".into());
     }
-    if std::env::var_os("STARLIGHT_LIST_UNRESOLVED").is_some() {
+    if cfg!(feature = "dev") && std::env::var_os("STARLIGHT_LIST_UNRESOLVED").is_some() {
         l.unresolved.iter().for_each(|u| println!("    {u}"));
     }
     Ok(())
@@ -173,11 +173,12 @@ fn report(path: &str) -> macho::Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--imports", path] => imports(path, false),
-        ["--imports", "-v", path] => imports(path, true),
-        ["--binds", path] => binds(path),
-        ["--load", path] => report(path),
-        ["--webview", url] => appkit::webview::selftest(url),
+        // Analysis and self-test modes: development builds only.
+        ["--imports", path] if cfg!(feature = "dev") => imports(path, false),
+        ["--imports", "-v", path] if cfg!(feature = "dev") => imports(path, true),
+        ["--binds", path] if cfg!(feature = "dev") => binds(path),
+        ["--load", path] if cfg!(feature = "dev") => report(path),
+        ["--webview", url] if cfg!(feature = "dev") => appkit::webview::selftest(url),
         ["--audio-devices"] => {
             shims::audio::list_devices();
             Ok(())
@@ -196,7 +197,8 @@ fn main() -> ExitCode {
             overlay::start_control();
             load(path).map(|l| loader::run(&l, &guest_args))
         }
-        _ => Err("usage: starlight-rt --imports [-v] <mach-o> | --binds <mach-o> | --load <mach-o> | --webview <url> | <mach-o> [--url URL]".into()),
+        _ if cfg!(feature = "dev") => Err("usage: starlight-rt --imports [-v] <mach-o> | --binds <mach-o> | --load <mach-o> | --webview <url> | --audio-devices | <mach-o> [--url URL]".into()),
+        _ => Err("usage: starlight-rt --audio-devices | <mach-o> [--url URL]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

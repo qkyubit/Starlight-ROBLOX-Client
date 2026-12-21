@@ -5,6 +5,7 @@ mod catalog;
 mod client_settings;
 mod customise;
 mod discord;
+mod dlss;
 mod gui;
 mod servers;
 mod session;
@@ -725,7 +726,7 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
 /// DLSS will upscale this run: Metal, a scene below native, DLSS chosen and its files present.
 fn dlss_upscales(config: &Config) -> bool {
     let u = &config.upscaling;
-    config.renderer != "gl" && u.render_scale != "native" && u.upscaler == "dlss" && dlss_dir().join("libstarlight-ngx.so").exists()
+    config.renderer != "gl" && u.render_scale != "native" && u.upscaler == "dlss" && dlss::installed()
 }
 
 /// NVIDIA's DLSS files (the model library and our locally linked NGX shim; never shipped by Starlight).
@@ -1054,7 +1055,7 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
     if config.gamemode {
         request_gamemode(child.id());
     }
-    let debug = env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
+    let debug = cfg!(feature = "dev") && env::var_os("STARLIGHT_DEBUG_SESSION").is_some();
     let logs = guest_home(config).join("Library/Logs/Roblox");
     let s = std::cell::RefCell::new(Session::new(config, control.clone()));
     let running = || {
@@ -1329,6 +1330,10 @@ fn main() -> ExitCode {
         ["flags"] => write_flags(&config, &opts.flags),
         ["register"] => register(),
         ["unregister"] => unregister(),
+        ["dlss"] => {
+            println!("Downloading NVIDIA's DLSS SDK files. By continuing you accept NVIDIA's DLSS SDK license: {}", dlss::LICENSE_URL);
+            dlss::install(&|line| println!("{line}…")).map(|()| println!("DLSS ready: choose DLSS under Settings → Upscaling."))
+        }
         ["mtu"] => mtu(&config, None).map(drop),
         ["mtu", host] => mtu(&config, Some(host)).map(drop),
         ["env"] => {

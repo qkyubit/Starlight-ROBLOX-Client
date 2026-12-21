@@ -54,7 +54,7 @@ fn dump_due() -> bool {
     static AT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     static START: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(at) = *AT.get_or_init(|| std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok())) else { return false };
+    let Some(at) = *AT.get_or_init(|| if cfg!(feature = "dev") { std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok()) } else { None }) else { return false };
     let now = crate::appkit::runloop::now();
     let start = *START.get_or_init(|| now);
     now - start >= at && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)

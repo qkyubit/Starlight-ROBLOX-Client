@@ -284,5 +284,5 @@ fn preset() -> Option<u32> {
 /// sign DLSS wants).
 fn jitter_sign(j: (f32, f32)) -> (f32, f32) {
     static FLIP: OnceLock<bool> = OnceLock::new();
-    if *FLIP.get_or_init(|| std::env::var("STARLIGHT_DLSS_JITTER").is_ok_and(|v| v == "-")) { (-j.0, -j.1) } else { j }
+    if *FLIP.get_or_init(|| cfg!(feature = "dev") && std::env::var("STARLIGHT_DLSS_JITTER").is_ok_and(|v| v == "-")) { (-j.0, -j.1) } else { j }
 }

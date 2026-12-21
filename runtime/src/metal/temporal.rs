@@ -22,7 +22,7 @@ pub fn enabled() -> bool {
 }
 fn show_mv() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "mv"))
+    *E.get_or_init(|| cfg!(feature = "dev") && std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "mv"))
 }
 
 struct State {
