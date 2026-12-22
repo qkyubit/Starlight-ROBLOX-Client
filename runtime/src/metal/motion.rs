@@ -269,6 +269,7 @@ struct Stats {
     see_through: usize,
     repeated: usize,
     unknown: usize,
+    late: usize,
     bytes: u64,
     time: std::time::Duration,
 }
@@ -369,8 +370,8 @@ pub fn finish(g: &Gpu, cmd: usize, f: &Frame) {
         let since = *s.since.get_or_insert(start);
         if since.elapsed().as_secs() >= 5 {
             let n = s.frames as usize;
-            eprintln!("starlight-rt: object motion: {} draws a frame ({} see-through), {} repeated, {} new or changed, {} KiB kept, {:.0} us",
-                s.draws / n, s.see_through / n, s.repeated / n, s.unknown / n, s.bytes / 1024 / n as u64, s.time.as_secs_f64() * 1e6 / n as f64);
+            eprintln!("starlight-rt: object motion: {} draws a frame ({} see-through), {} repeated, {} new or changed, {} KiB kept, {:.0} us; {} skipped in all, their pipeline came late",
+                s.draws / n, s.see_through / n, s.repeated / n, s.unknown / n, s.bytes / 1024 / n as u64, s.time.as_secs_f64() * 1e6 / n as f64, s.late);
             *s = Stats::default();
         }
     }
@@ -443,7 +444,11 @@ fn repeat(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipeline, u64)]
         let mut infos = [DescriptorBufferInfo::default(); MAX_BINDS];
         let mut images = [DescriptorImageInfo::default(); MAX_BINDS];
         let mut writes = [WriteDescriptorSet::default(); MAX_BINDS];
-        let (mut found, mut missing) = (false, false);
+        // The builder thread finished the pipeline after the draw was recorded: what its fragment shader reads is not
+        // known. Drawn with descriptors that are not set, it hung the GPU (Xid 109, Pressure, 2026-12-22).
+        let late = solid.is_none() && d.fragment.len() != p.fragment.len();
+        st.stats.late += late as usize;
+        let (mut found, mut missing) = (false, late);
         for (i, b) in p.binds.iter().enumerate() {
             let now = d.bufs[b.slot];
             infos[i] = DescriptorBufferInfo { buffer: now.buf, offset: now.offset, range: if b.uniform { now.size.min(65536) } else { now.size } };
@@ -685,10 +690,6 @@ pub fn selftest() -> Result<(), String> {
         let pipeline = send!(device, "newRenderPipelineStateWithDescriptor:error:", pd => Id, 0 => usize);
         let p = state::<super::pipeline::RenderPipeline>(pipeline).ok_or("no pipeline")?;
         let motion = if see_through { &p.see_through } else { &p.motion }.clone().ok_or("no motion pipeline")?;
-        let start = std::time::Instant::now();
-        while motion.get().is_none() && start.elapsed().as_secs() < 20 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
         let ds = new_of("MTLDepthStencilDescriptor");
         bag(ds).vals.extend([("depthCompareFunction".into(), 6), ("depthWriteEnabled".into(), !see_through as u64)]);
         let ds = send!(device, "newDepthStencilStateWithDescriptor:", ds => Id);
@@ -740,6 +741,12 @@ pub fn selftest() -> Result<(), String> {
             send!(pass(post, 0, 2), "endEncoding");
             send!(cmd, "commit");
             send!(cmd, "waitUntilCompleted");
+            // Only now: the first frame's draws are recorded without their motion pipeline, which is there when they are
+            // repeated (it froze the GPU in games; STARLIGHT_VK_VALIDATE=1 shows descriptors that are not set).
+            let start = std::time::Instant::now();
+            while motion.get().is_none() && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             super::encode::immediate(g, |cmd| super::temporal::finish(g, cmd));
         }
         let mv = super::temporal::inputs().ok_or("no motion vectors")?.motion;
