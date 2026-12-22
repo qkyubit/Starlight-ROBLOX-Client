@@ -197,6 +197,61 @@ for (const b of $$('[data-rs]')) {
   });
 }
 
+for (const b of $$('[data-up]')) {
+  b.addEventListener('click', () => {
+    $('[data-up-note]').textContent = b.dataset.up;
+    $$('[data-up]').forEach(x => x.classList.toggle('on', x === b));
+  });
+}
+
+// ---- demo: visual effects. Presets are the launcher's (launcher/src/effects.rs), drawn here with CSS filters --------
+const FX = {
+  'Off': {},
+  'Vivid': { saturation: 12, vibrance: 40, contrast: 20 },
+  'Cinematic': { saturation: -12, temperature: 12, contrast: 30, vignette: 35 },
+  'Golden hour': { temperature: 45, vibrance: 20 },
+  'Cold': { temperature: -45, saturation: -15, contrast: 15 },
+  'Old photo': { sepia: 85, contrast: -10, brightness: -8, vignette: 45 },
+  'Noir': { black_white: 100, contrast: 65, vignette: 45 },
+};
+const fx = $('.fx'), fxWorld = $('.fx-world'), fxSeg = $('[data-fx-presets]');
+let fxName = 'Off', fxNow = {};
+function drawFx() {
+  const v = k => (fxNow[k] || 0) / 100;
+  fxWorld.style.filter = `sepia(${v('sepia')}) grayscale(${v('black_white')}) saturate(${1 + v('saturation') + v('vibrance') * 0.6}) ` +
+    `contrast(${1 + v('contrast') * 0.8}) brightness(${1 + v('brightness')})`;
+  fx.style.setProperty('--tint', v('temperature') < 0 ? '#2f7dff' : '#ff9a2f');
+  fx.style.setProperty('--tint-o', Math.abs(v('temperature')) * 1.6);
+  fx.style.setProperty('--vig', v('vignette') * 1.6);
+  $('[data-fx-name]').textContent = fxName;
+  for (const b of fxSeg.children) b.classList.toggle('on', b.textContent === fxName);
+  for (const s of $$('input[data-fx]')) s.value = fxNow[s.dataset.fx] || 0;
+}
+function setFx(name) { fxName = name; fxNow = { ...FX[name] }; drawFx(); }
+for (const name of Object.keys(FX)) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = name;
+  b.addEventListener('click', () => setFx(name));
+  fxSeg.append(b);
+}
+for (const s of $$('input[data-fx]')) s.addEventListener('input', () => { fxNow[s.dataset.fx] = +s.value; fxName = 'Your own'; drawFx(); });
+$('[data-fx-next]').addEventListener('click', e => {
+  press(e.currentTarget);
+  const names = Object.keys(FX);
+  setFx(names[(names.indexOf(fxName) + 1) % names.length]);
+});
+setFx('Off');
+
+// ---- demo: frame generation --------------------------------------------------------------------------------------
+for (const b of $$('[data-fg-set]')) {
+  b.addEventListener('click', () => {
+    $('.b-fg').dataset.fg = b.dataset.fgSet;
+    $('[data-fg-fps]').textContent = b.dataset.fgSet === 'on' ? '120 fps' : '60 fps';
+    $$('[data-fg-set]').forEach(x => x.classList.toggle('on', x === b));
+  });
+}
+
 // ---- demo: region toast and one-key rejoin -----------------------------------------------------------------------
 const toastBox = $('.toast-demo'), toastText = $('[data-toast-text]');
 let rejoinTimers = [];

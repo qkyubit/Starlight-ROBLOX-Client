@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Starlight: Roblox on Linux</title>
-<meta name="description" content="Starlight runs the official macOS Roblox client natively on Linux. No Wine, no virtual machine, no modified game. Metal graphics on Vulkan, DLSS, mods and a launcher that gets out of your way.">
+<meta name="description" content="Starlight runs the official macOS Roblox client natively on Linux. No Wine, no virtual machine, no modified game. Metal graphics on Vulkan, DLSS, XeSS and FSR upscaling, frame generation, visual effects, mods and a launcher that gets out of your way.">
 <meta name="theme-color" content="#070a18">
 <meta property="og:title" content="Starlight: Roblox on Linux">
 <meta property="og:description" content="The official macOS Roblox client, running natively on Linux. One command to install.">
@@ -35,10 +35,10 @@
   <!-- ---- hero ---------------------------------------------------------------------------------------------- -->
   <section class="hero">
     <div class="hero-text">
-      <span class="pill"><span class="dot"></span> v0.1.0 · first release</span>
+      <span class="pill"><span class="dot"></span> v0.2.0 · FSR 3.1, XeSS, visual effects</span>
       <h1><span class="glow-text">Roblox on Linux.</span><br>The real client.</h1>
       <p class="lead">Starlight runs the official macOS Roblox client <em>natively</em> on Linux. No Wine, no virtual
-        machine, no modified game: full Metal graphics on Vulkan, DLSS, mods, and a launcher that gets out of your way.</p>
+        machine, no modified game: full Metal graphics on Vulkan, DLSS, XeSS and FSR, mods, and a launcher that gets out of your way.</p>
       <div class="cmd" data-copy="curl -fsSL https://starlight.qkyubit.dev/install.sh | sh">
         <span class="prompt">$</span>
         <code>curl -fsSL https://starlight.qkyubit.dev/install.sh | sh</code>
@@ -68,7 +68,7 @@
         </div>
         <div class="float toast"><div class="bar"></div>Server: Frankfurt, DE</div>
         <div class="float chip c1">Metal → Vulkan</div>
-        <div class="float chip c2">DLSS</div>
+        <div class="float chip c2">DLSS · XeSS · FSR 3.1</div>
         <div class="float chip c3">0 patches</div>
       </div>
     </div>
@@ -151,12 +151,24 @@
           OpenGL tier. OpenGL stays one click away as a fallback.</p>
       </article>
 
+      <!-- region demo -->
+      <article class="card tilt b-region">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></svg>
+        <h3>Region check &amp; rejoin</h3>
+        <p>See where your server is the moment you join. Landed outside your region? One key finds you another.</p>
+        <div class="toast-demo" data-state="offer">
+          <div class="bar"></div>
+          <span data-toast-text>Server: Frankfurt, DE, outside GB. Press <b>F8</b> to rejoin</span>
+        </div>
+        <div class="demo-controls"><button class="key" type="button" data-rejoin aria-label="Take the rejoin offer">F8</button><span class="hint">rejoin</span></div>
+      </article>
+
       <!-- render scale demo -->
       <article class="card tilt b-dlss">
         <div class="card-top">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 15V9l4 3 4-3v6"/></svg>
-          <div><h3>DLSS &amp; FSR upscaling</h3><p>The 3D scene renders smaller and is upscaled by NVIDIA DLSS or AMD
-            FSR. Menus and text stay sharp at native size.</p></div>
+          <div><h3>DLSS, XeSS &amp; FSR 3.1</h3><p>The 3D scene renders smaller and is upscaled. Moving characters and
+            glass get motion data of their own, so they don't ghost. Menus and text stay at native size.</p></div>
         </div>
         <div class="rs">
           <div class="rs-out"><span class="rs-tag">Output <b data-rs-out>2560×1440</b></span>
@@ -168,18 +180,60 @@
           <button type="button" data-rs="1">Native</button><button type="button" data-rs="0.6667" class="on">Quality</button>
           <button type="button" data-rs="0.58">Balanced</button><button type="button" data-rs="0.5">Performance</button>
         </div>
+        <div class="seg" role="group" aria-label="Upscaler">
+          <button type="button" data-up="NVIDIA RTX cards. Downloaded from NVIDIA when you ask." class="on">DLSS</button>
+          <button type="button" data-up="Made for Intel, runs on other recent GPUs too. Downloaded from Intel when you ask.">XeSS</button>
+          <button type="button" data-up="Any GPU, built in. Builds up detail over several frames.">FSR 3.1</button>
+          <button type="button" data-up="Any GPU, built in. Costs the least.">FSR 1</button>
+        </div>
+        <p class="up-note" data-up-note>NVIDIA RTX cards. Downloaded from NVIDIA when you ask.</p>
       </article>
 
-      <!-- region demo -->
-      <article class="card tilt b-region">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></svg>
-        <h3>Region check &amp; rejoin</h3>
-        <p>See where your server is the moment you join. Landed outside your region? One key finds you another.</p>
-        <div class="toast-demo" data-state="offer">
-          <div class="bar"></div>
-          <span data-toast-text>Server: Frankfurt, DE, outside GB. Press <b>F8</b> to rejoin</span>
+      <!-- visual effects demo -->
+      <article class="card tilt b-fx">
+        <div class="card-top">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 8h7.4M12 12h8.5M12 16h7.4"/></svg>
+          <div><h3>Visual effects</h3><p>17 sliders for colour, light, film and detail, eight presets, and profiles you
+            name yourself. Changes show live in the running game, and one key switches profiles.</p></div>
         </div>
-        <div class="demo-controls"><button class="key" type="button" data-rejoin aria-label="Take the rejoin offer">F8</button><span class="hint">rejoin</span></div>
+        <div class="game fx">
+          <div class="fx-world"><div class="game-floor"></div><div class="game-sun"></div></div>
+          <div class="fx-tint"></div><div class="fx-vignette"></div>
+          <div class="fx-hud" aria-hidden="true"><i class="on"></i><i></i><i></i><i></i><i></i></div>
+          <span class="fx-name" data-fx-name>Off</span>
+        </div>
+        <div class="demo-controls">
+          <button class="key" type="button" data-fx-next aria-label="Next effects profile">F6</button>
+          <span class="hint">next profile</span>
+          <span class="sep"></span>
+          <div class="seg" role="group" aria-label="Effects preset" data-fx-presets></div>
+        </div>
+        <div class="fx-sliders">
+          <label>Saturation <input type="range" min="-100" max="100" value="0" data-fx="saturation"></label>
+          <label>Contrast <input type="range" min="-100" max="100" value="0" data-fx="contrast"></label>
+          <label>Sepia <input type="range" min="0" max="100" value="0" data-fx="sepia"></label>
+        </div>
+      </article>
+
+      <!-- frame generation demo -->
+      <article class="card tilt b-fg" data-fg="on">
+        <div class="card-top">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="9" height="12" rx="2"/><path d="M14 6h1m3 0h2a2 2 0 0 1 2 2v1m0 3v1m0 3a2 2 0 0 1-2 2h-1m-3 0h-2"/></svg>
+          <div><h3>Frame generation</h3><p>NVIDIA's DLSS Frame Generation makes a picture between every two that Roblox
+            draws. Needs an RTX 40 or 50 card.</p></div>
+        </div>
+        <div class="fg-view" aria-hidden="true">
+          <div class="fg-track"><img class="fg-star" src="icon.svg" alt="" width="40" height="40"></div>
+          <div class="fg-strip"><i></i><i class="made"></i><i></i><i class="made"></i><i></i><i class="made"></i><i></i></div>
+          <dl><dt>Drawn by Roblox</dt><dd>60 fps</dd><dt>On your screen</dt><dd data-fg-fps>120 fps</dd></dl>
+        </div>
+        <div class="demo-controls">
+          <div class="seg" role="group" aria-label="Frame generation">
+            <button type="button" data-fg-set="off">Off</button><button type="button" data-fg-set="on" class="on">On</button>
+          </div>
+          <span class="hint">slowed down to show the steps</span>
+        </div>
+        <p class="up-note">Motion looks smoother, but controls react a little later. Off until you turn it on.</p>
       </article>
 
       <!-- discord demo -->
@@ -249,6 +303,21 @@
         <h3>Stays signed in</h3>
         <p>Log in on Roblox's own login screen, captcha included. Your session is kept in your home folder, like on a Mac.</p>
       </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M6.5 6.5h.01M9.5 6.5h.01"/></svg>
+        <h3>Web pages in the game</h3>
+        <p>A game's Servers tab and other Roblox pages open inside the game window, already signed in. Join from there.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
+        <h3>Copy and paste</h3>
+        <p>Your desktop's clipboard works in Roblox's text boxes and on its web pages.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z"/></svg>
+        <h3>Light or dark</h3>
+        <p>Roblox follows your desktop's theme, and switches with it while it runs.</p>
+      </article>
     </div>
   </section>
 
@@ -257,7 +326,7 @@
     <div class="section-head">
       <span class="kicker">Under the hood</span>
       <h2>Written from scratch, all the way down.</h2>
-      <p>No Wine, no borrowed runtime, no prebuilt third-party binaries. Here's what it takes to make a Mac app feel at
+      <p>No Wine, no borrowed runtime, and no prebuilt third-party binaries in the download. Here's what it takes to make a Mac app feel at
         home on Linux.</p>
     </div>
     <div class="spec-grid">
@@ -274,13 +343,21 @@
       <div class="spec"><code>air2spv</code><b>Shader translator</b><p>Turns Roblox's Metal shaders into Vulkan
         SPIR-V once per Roblox version, then caches them.</p></div>
       <div class="spec"><code>upscale</code><b>DLSS without TAA</b><p>Roblox has no temporal AA, so Starlight
-        supplies the jitter, depth and motion vectors DLSS needs.</p></div>
+        supplies the jitter, depth and motion vectors that DLSS, XeSS and FSR 3.1 need.</p></div>
+      <div class="spec"><code>motion</code><b>Motion of its own</b><p>Moving objects are drawn once more with last frame's
+        positions, so the upscaler knows where each one went.</p></div>
+      <div class="spec"><code>pacer</code><b>Even frame pacing</b><p>With frame generation on, a thread of its own shows
+        real and made-up pictures at equal distances.</p></div>
+      <div class="spec"><code>pe</code><b>XeSS on Linux</b><p>Intel ships XeSS for Windows only. A small loader runs that
+        one library, and FSR 1 takes over if it ever fails.</p></div>
+      <div class="spec"><code>effects</code><b>One pass, or none</b><p>All 17 visual effects share a single compute pass.
+        With every slider at neutral, it isn't there at all.</p></div>
       <div class="spec"><code>appkit</code><b>Windows &amp; input</b><p>AppKit windows, views and events on SDL3,
         with macOS key codes and relative mouse.</p></div>
       <div class="spec"><code>audio</code><b>CoreAudio on SDL3</b><p>Roblox's sound and microphone paths, routed
         to the devices you choose.</p></div>
-      <div class="spec"><code>webview</code><b>Web views</b><p>Roblox's captcha and web pages open in WebKitGTK,
-        talking to the game as they would on a Mac.</p></div>
+      <div class="spec"><code>webview</code><b>Web views</b><p>Roblox's captcha and web pages run in WebKitGTK,
+        drawn inside the game window.</p></div>
       <div class="spec"><code>net</code><b>Network tuning</b><p>Telemetry hosts are refused inside the game,
         and the path MTU is probed and applied for you.</p></div>
       <div class="spec"><code>mods</code><b>File overlay</b><p>Your mod files replace Roblox's as the game opens
@@ -297,8 +374,9 @@
     </div>
     <div class="flow" aria-roledescription="carousel">
       <figure class="slide"><img src="img/play.webp" alt="Starlight's Play page" width="980" height="640" loading="lazy"><figcaption>Play: a place ID or any Roblox link</figcaption></figure>
-      <figure class="slide"><img src="img/settings.webp" alt="Settings: renderer, GameMode and memory cap" width="980" height="640" loading="lazy"><figcaption>Settings: renderer, GameMode, memory</figcaption></figure>
-      <figure class="slide"><img src="img/upscaling.webp" alt="Settings: render scale, upscaler and DLSS model" width="980" height="640" loading="lazy"><figcaption>Upscaling: render scale, DLSS model, sharpening</figcaption></figure>
+      <figure class="slide"><img src="img/settings.webp" alt="Settings: updates, renderer, GameMode and memory cap" width="980" height="640" loading="lazy"><figcaption>Settings: updates, renderer, GameMode, memory</figcaption></figure>
+      <figure class="slide"><img src="img/upscaling.webp" alt="Settings: DLSS and XeSS downloads, render scale and upscaler" width="980" height="640" loading="lazy"><figcaption>Upscaling: DLSS and XeSS downloads, render scale, upscaler</figcaption></figure>
+      <figure class="slide"><img src="img/effects.webp" alt="Effects: presets and sliders" width="980" height="640" loading="lazy"><figcaption>Effects: presets, sliders and your own profiles</figcaption></figure>
       <figure class="slide"><img src="img/overlay.webp" alt="Settings: overlay key, position and stats" width="980" height="640" loading="lazy"><figcaption>Overlay: key, corner and stats</figcaption></figure>
       <figure class="slide"><img src="img/region.webp" alt="Settings: region toast and Discord presence" width="980" height="640" loading="lazy"><figcaption>Region and Discord</figcaption></figure>
       <figure class="slide"><img src="img/flags.webp" alt="Settings: FastFlags with labels" width="980" height="640" loading="lazy"><figcaption>FastFlags, labelled</figcaption></figure>
@@ -348,10 +426,10 @@
         </div>
         <div class="tilt card">
           <h3>Update</h3>
-          <p>Run the same command again. Your settings, mods and Roblox login stay as they are.</p>
-          <h3>DLSS</h3>
-          <p>On an NVIDIA RTX card, press <em>Download DLSS</em> in Settings. The files come from NVIDIA; Starlight
-            never ships them.</p>
+          <p>Press <em>Update</em> in Settings, or run the same command again. Your settings, mods and Roblox login stay as they are.</p>
+          <h3>DLSS and XeSS</h3>
+          <p>Press <em>Download DLSS</em> or <em>Download XeSS</em> in Settings. The files come from NVIDIA and Intel;
+            Starlight never ships them. FSR is built in.</p>
         </div>
         <div class="tilt card">
           <h3>Remove</h3>
@@ -406,13 +484,14 @@
       </details>
       <details>
         <summary>Is my login safe?</summary>
-        <p>You sign in on Roblox's own login screen; its captcha opens in a web window. Starlight never stores your password; Roblox's
+        <p>You sign in on Roblox's own login screen; its captcha opens inside the game window. Starlight never stores your password; Roblox's
           session is kept in your home folder, readable only by you, as it would be on a Mac.</p>
       </details>
       <details>
         <summary>Which graphics cards work?</summary>
-        <p>Any GPU with a current Vulkan driver should work. Starlight is developed on NVIDIA, so reports from AMD
-          and Intel users are very welcome. DLSS needs an NVIDIA RTX card; everyone else gets AMD FSR.</p>
+        <p>Any GPU with a current Vulkan driver should work. Starlight is developed on NVIDIA and also tested on Intel
+          Panther Lake graphics; reports from AMD users are very welcome. FSR 3.1 works on any GPU. DLSS needs an NVIDIA
+          RTX card, and frame generation an RTX 40 or 50.</p>
       </details>
       <details>
         <summary>Where are my files?</summary>
@@ -443,7 +522,8 @@
   <p><b>Starlight</b> · free software under the GPL-3.0 ·
     <a href="https://github.com/qkyubit/Starlight-ROBLOX-Client">Source on GitHub</a> · no trackers on this page</p>
   <p class="legal">Starlight is not affiliated with, endorsed by or sponsored by Roblox Corporation. Roblox is a
-    trademark of Roblox Corporation. NVIDIA and DLSS are trademarks of NVIDIA Corporation.</p>
+    trademark of Roblox Corporation. NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and XeSS are
+    trademarks of Intel Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc.</p>
 </footer>
 
 <script src="main.js"></script>
