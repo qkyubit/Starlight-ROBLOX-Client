@@ -137,8 +137,9 @@ geoip_url = "https://ipinfo.io/{ip}/json"
 # Discord Rich Presence: the game you play on your Discord profile (needs Discord running).
 [discord]
 enabled = true
-# Starlight's Discord application ID (discord.com/developers); empty: presence off.
-application_id = ""
+# Discord application whose name shows on your profile: Starlight's own. Your own app's ID (discord.com/developers)
+# replaces it; empty: presence off.
+application_id = "1583458379677040775"
 # Profile buttons: "game" (View game), "game_and_server" (also Join server, which shares your server), "none".
 buttons = "game"
 
@@ -214,9 +215,11 @@ struct DiscordConfig {
     application_id: String,
     buttons: String,
 }
+/// Starlight's own Discord application (made by the project's author); a public ID, not a secret.
+const STARLIGHT_DISCORD_APP: &str = "1583458379677040775";
 impl Default for DiscordConfig {
     fn default() -> Self {
-        DiscordConfig { enabled: true, application_id: String::new(), buttons: "game".into() }
+        DiscordConfig { enabled: true, application_id: STARLIGHT_DISCORD_APP.into(), buttons: "game".into() }
     }
 }
 

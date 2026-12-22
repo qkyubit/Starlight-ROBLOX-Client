@@ -458,7 +458,7 @@ fn editor(config: &Config) -> Value {
         ]),
         group("Discord", vec![
             set("discord.enabled", "Rich Presence", "Shows the game you play on your Discord profile.", "bool"),
-            set("discord.application_id", "Application ID", "Starlight's Discord application (discord.com/developers). Empty: off.", "text"),
+            set("discord.application_id", "Application ID", "The Discord application named on your profile: Starlight's own by default, or your own app's ID (discord.com/developers). Empty: off.", "text"),
             choice("discord.buttons", "Profile buttons", "Join server lets friends join your exact server.", &[("game", "View game"), ("game_and_server", "View game + Join server"), ("none", "None")]),
         ]),
         group("Network", vec![
