@@ -245,7 +245,7 @@ window.starlight = {
 
 function toast(text, bad) {
   const t = $('#toast'); t.textContent = text; t.classList.toggle('bad', !!bad); t.classList.add('show');
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), bad ? 6000 : 1600);
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), bad ? 6000 : Math.max(1600, text.length * 55));
 }
 
 // KeyboardEvent.code -> SDL key name (what the runtime's SDL_GetScancodeFromName reads).

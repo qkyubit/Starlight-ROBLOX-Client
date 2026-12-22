@@ -9,6 +9,7 @@ mod dlss;
 mod gui;
 mod servers;
 mod session;
+mod update;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -1313,13 +1314,27 @@ const USAGE: &str = "usage: starlight [launch] [PLACE_ID|LINK] [ff=Name=Value,..
     ff=Name=Value,...     FastFlags for this run (allowlisted ones only)
     --no-fps-cap          lift Roblox's frame-rate cap for this run
     --gl                  use Roblox's OpenGL renderer instead of Metal for this run
-  install | update        install or update the macOS Roblox player
+  install                 install or update the macOS Roblox player
+  update                  update the Roblox player, then Starlight when a newer release is out
   flags                   write FastFlags from the config into the client
   mtu [HOST]              probe the path MTU and remember it
   env                     print the runtime environment
   paths                   print config, data and cache locations
   register                open Roblox links from the browser in Starlight
   unregister              give Roblox links back to the previous handler";
+
+/// `starlight update`, second half: Starlight itself, when a newer release is out.
+fn self_update() -> Result<()> {
+    let latest = update::starlight_latest()?;
+    if !update::newer(&latest, update::VERSION) {
+        println!("Starlight {} is up to date", update::VERSION);
+        return Ok(());
+    }
+    println!("updating Starlight {} to {latest}", update::VERSION);
+    update::update_starlight(&latest)?.iter().for_each(|w| println!("warning: {w}"));
+    println!("installed Starlight {latest}");
+    Ok(())
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1329,7 +1344,8 @@ fn main() -> ExitCode {
         [] | ["launch"] => launch(&config, None, &opts),
         ["launch", target] => launch(&config, Some(target), &opts),
         [target] if is_target(target) => launch(&config, Some(target), &opts),
-        ["install" | "update"] => install(&config),
+        ["install"] => install(&config),
+        ["update"] => install(&config).and_then(|()| self_update()),
         ["flags"] => write_flags(&config, &opts.flags),
         ["register"] => register(),
         ["unregister"] => unregister(),

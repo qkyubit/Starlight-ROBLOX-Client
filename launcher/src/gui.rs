@@ -393,6 +393,58 @@ fn group(name: &str, items: Vec<Value>) -> Value {
     json!({ "name": name, "items": items })
 }
 
+/// The last update check (at start, or Check in Settings → Updates): the newest Roblox and Starlight versions.
+type Check = Option<Result<String>>; // None: not checked yet
+static UPDATES: std::sync::Mutex<(Check, Check)> = std::sync::Mutex::new((None, None));
+static CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Checks Roblox and Starlight for updates; a notice when either has one.
+fn check_updates() -> Option<String> {
+    let (roblox, starlight) = (latest_version(), update::starlight_latest());
+    let mut new = Vec::new();
+    if let (Ok(v), Some(have)) = (&roblox, update::roblox_installed()) && *v != have {
+        new.push("Roblox".to_owned());
+    }
+    if let Ok(v) = &starlight && update::newer(v, update::VERSION) {
+        new.push(format!("Starlight {v}"));
+    }
+    *UPDATES.lock().unwrap() = (Some(roblox), Some(starlight));
+    (!new.is_empty()).then(|| format!("Update available: {}. Install it in Settings → Updates.", new.join(" and ")))
+}
+/// A Roblox update to install: none installed yet, or the last check found a newer one.
+fn roblox_pending() -> bool {
+    let have = update::roblox_installed();
+    have.is_none() || matches!(&UPDATES.lock().unwrap().0, Some(Ok(v)) if have.as_ref() != Some(v))
+}
+/// A newer Starlight release the last check found.
+fn starlight_pending() -> Option<String> {
+    match &UPDATES.lock().unwrap().1 {
+        Some(Ok(v)) if update::newer(v, update::VERSION) => Some(v.clone()),
+        _ => None,
+    }
+}
+fn update_rows() -> Vec<Value> {
+    let (roblox_new, starlight_new) = UPDATES.lock().unwrap().clone();
+    let have = update::roblox_installed();
+    let (desc, button) = match (&have, &roblox_new) {
+        (None, _) => ("Not installed yet: it downloads the first time you play.".to_owned(), "Install"),
+        (Some(h), Some(Ok(v))) if h == v => (format!("{h}: up to date."), "Check again"),
+        (Some(h), Some(Ok(v))) => (format!("Installed: {h}. New: {v}. Close Roblox before you update."), "Update"),
+        (Some(h), Some(Err(e))) => (format!("Installed: {h}. The check failed: {e}"), "Check again"),
+        (Some(h), None) => (format!("Installed: {h}. Checking…"), "Check"),
+    };
+    let roblox = item("action:roblox".into(), "Roblox", &desc, "action", json!(button));
+    let releases = "github.com/qkyubit/Starlight-ROBLOX-Client/releases";
+    let (desc, button) = match &starlight_new {
+        _ if update::release_dir().is_none() => (format!("Development build {}: update it with git.", update::VERSION), "Check again"),
+        Some(Ok(v)) if update::newer(v, update::VERSION) => (format!("Installed: {}. New: {v} (what's new: {releases}). Your settings, mods and login stay.", update::VERSION), "Update"),
+        Some(Ok(_)) => (format!("{}: up to date.", update::VERSION), "Check again"),
+        Some(Err(e)) => (format!("Installed: {}. The check failed: {e}", update::VERSION), "Check again"),
+        None => (format!("Installed: {}. Checking…", update::VERSION), "Check"),
+    };
+    vec![roblox, item("action:starlight".into(), "Starlight", &desc, "action", json!(button))]
+}
+
 /// The Settings page: Starlight's own settings, Roblox's client settings and the allowlisted FastFlags.
 fn editor(config: &Config) -> Value {
     let s = settings_json(config);
@@ -423,6 +475,7 @@ fn editor(config: &Config) -> Value {
     let mut measure = item("action:mtu".into(), "Measure MTU now", &format!("Current: {mtu}. Probes towards {}.", config.mtu_target), "action", json!("Measure"));
     measure["busy"] = json!(false);
     let starlight = vec![
+        group("Updates", update_rows()),
         group("Game", vec![
             choice("renderer", "Renderer", "Metal shows Roblox's full effects tier; OpenGL is its reduced tier.", &[("metal", "Metal"), ("gl", "OpenGL")]),
             set("gamemode", "GameMode", "Ask Feral GameMode to optimise the system while Roblox runs.", "bool"),
@@ -603,6 +656,9 @@ fn main_window(config: &Config) -> &'static Page {
         match v["cmd"].as_str() {
             Some("ready") => {
                 page.send(&json!({ "state": state(&config) }));
+                if !CHECKED.swap(true, Relaxed) {
+                    std::thread::spawn(|| reply(Ok(check_updates().unwrap_or_default())));
+                }
                 if cfg!(feature = "dev") && let Some(js) = std::env::var_os("STARLIGHT_DEBUG_GUI_JS") {
                     page.eval(&js.to_string_lossy());
                 }
@@ -630,6 +686,41 @@ fn main_window(config: &Config) -> &'static Page {
                             Err(e) => p.send(&json!({ "state": state(&c), "error": e })),
                         }
                     }));
+                });
+            }
+            Some("action") if v["id"] == "action:roblox" => {
+                let pending = roblox_pending();
+                if pending && roblox_running() {
+                    return page.send(&json!({ "error": "Close Roblox first: the update replaces the files it is using." }));
+                }
+                page.send(&json!({ "busy": "action:roblox" }));
+                std::thread::spawn(move || {
+                    if pending {
+                        let done = install(&config).map(|()| format!("Roblox updated: {}.", update::roblox_installed().unwrap_or_default()));
+                        check_updates();
+                        reply(done);
+                    } else {
+                        reply(Ok(check_updates().unwrap_or_else(|| "Everything is up to date.".into())));
+                    }
+                });
+            }
+            Some("action") if v["id"] == "action:starlight" => {
+                let pending = starlight_pending();
+                page.send(&json!({ "busy": "action:starlight" }));
+                std::thread::spawn(move || match pending {
+                    None => reply(Ok(check_updates().unwrap_or_else(|| "Everything is up to date.".into()))),
+                    Some(version) => match update::update_starlight(&version) {
+                        Err(e) => reply(Err(e)),
+                        // Installed: start the new launcher in this one's place, unless a game runs or the
+                        // installer had something to say (packages the new release needs).
+                        Ok(warnings) => on_main(move || {
+                            if warnings.is_empty() && !APP.with(|a| a.borrow().game_running) && Command::new(user_bin().join("starlight")).spawn().is_ok() {
+                                std::process::exit(0);
+                            }
+                            let note = warnings.iter().map(|w| format!(" {w}.")).collect::<String>();
+                            show_result(Ok(format!("Starlight {version} is installed and starts the next time you open Starlight.{note}")));
+                        }),
+                    },
                 });
             }
             Some("action") if v["id"] == "action:mtu" => {
@@ -684,6 +775,21 @@ fn main_window(config: &Config) -> &'static Page {
     });
     APP.with(|a| a.borrow_mut().main = Some(main));
     main
+}
+
+/// Sends the fresh state and the outcome of background work (a notice, or an error) to the launcher window.
+fn reply(result: Result<String>) {
+    on_main(move || show_result(result));
+}
+fn show_result(result: Result<String>) {
+    APP.with(|a| if let Some(p) = a.borrow().main {
+        let state = state(&load_config().unwrap_or_default());
+        match result {
+            Ok(n) if n.is_empty() => p.send(&json!({ "state": state })),
+            Ok(n) => p.send(&json!({ "state": state, "notice": n })),
+            Err(e) => p.send(&json!({ "state": state, "error": e })),
+        }
+    });
 }
 
 /// A launch with the loading popup (`starlight <target>`, browser links). Returns when the game exits.

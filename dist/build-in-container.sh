@@ -89,6 +89,7 @@ strip "$pkg/bin/air2spv"   # symbols only; the Starlight binaries keep line tabl
 install -m 755 "$WORK/sdl/lib/libSDL3.so.0" "$pkg/lib/"
 cp "$SRC/target/darwin/lib/libc++.1.dylib" "$pkg/darwin/lib/"   # Mach-O, from sdk/build.sh (LLVM libc++ source)
 cp "$SRC/launcher/uninstall.sh" "$pkg/"
+cp "$SRC/dist/install.sh" "$pkg/"   # the launcher's updater runs it (Settings → Updates, `starlight update`)
 cp "$SRC/LICENSE" "$pkg/"
 cp "$WORK/llvm-src/llvm/LICENSE.TXT" "$pkg/licenses/LLVM.txt"          # air2spv (static LLVM), libc++.1.dylib
 cp "$WORK/sdl-src/LICENSE.txt" "$pkg/licenses/SDL3.txt"

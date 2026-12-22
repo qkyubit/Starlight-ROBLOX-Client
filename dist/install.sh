@@ -6,7 +6,8 @@
 # Downloads the latest release from GitHub, checks it, installs it for the current user (no root needed) into
 # ~/.local/lib/starlight, and registers the app-menu entry and Roblox link handler. Running it again updates
 # Starlight and keeps your settings, mods and Roblox login. STARLIGHT_VERSION=0.1.0 picks a release.
-# Missing system libraries are listed, and installed with sudo only if you agree.
+# Missing system libraries are listed, and installed with sudo only if you agree. The launcher's updater runs the
+# installed copy (~/.local/lib/starlight/install.sh) without a terminal: then it only reports missing packages.
 set -eu
 
 REPO="qkyubit/Starlight-ROBLOX-Client"
@@ -73,7 +74,7 @@ if [ -n "${missing% }" ]; then
         pacman) cmd="sudo pacman -S --needed --noconfirm $missing" ;;
         *) cmd="" ;;
     esac
-    if [ -n "$cmd" ] && ask "Install them now with: $cmd ? [Y/n]" y; then
+    if [ -n "$cmd" ] && [ "$tty" = /dev/tty ] && ask "Install them now with: $cmd ? [Y/n]" y; then
         # Package tools read the terminal, never stdin: with curl | sh, stdin is the rest of this script.
         if [ "$family" = apt ]; then sudo apt-get update <"$tty" || die "apt-get update failed"; fi
         sh -c "$cmd" <"$tty" || die "package installation failed"
@@ -115,7 +116,7 @@ say "Installed Starlight $version in $PREFIX"
 "$PREFIX/bin/starlight" register </dev/null || warn "could not register Roblox links (run: starlight register)"
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
-    *) warn "$HOME/.local/bin is not in your PATH: start Starlight from the app menu, or add it to PATH" ;;
+    *) [ "$tty" = /dev/null ] || warn "$HOME/.local/bin is not in your PATH: start Starlight from the app menu, or add it to PATH" ;;
 esac
 say "Done. Open Starlight from your app menu, or run: starlight"
 say "To remove it completely: $PREFIX/uninstall.sh"
