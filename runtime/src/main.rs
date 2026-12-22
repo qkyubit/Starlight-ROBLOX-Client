@@ -180,14 +180,26 @@ fn main() -> ExitCode {
         ["--binds", path] if cfg!(feature = "dev") => binds(path),
         ["--load", path] if cfg!(feature = "dev") => report(path),
         ["--webview", url] if cfg!(feature = "dev") => appkit::webview::selftest(url),
-        ["--xess", out] if cfg!(feature = "dev") => {
+        [upscaler @ ("--xess" | "--fsr3" | "--dlss"), out] if cfg!(feature = "dev") => {
             fault::install();
-            let r = metal::xess::selftest(out);
+            let r = match upscaler {
+                "--xess" => metal::xess::selftest(out),
+                "--dlss" => metal::dlss::selftest(out),
+                _ => metal::fsr3::selftest(out),
+            };
             if let Err(e) = &r {
                 eprintln!("starlight-rt: {e}");
             }
             // No exit handlers: NVIDIA's driver crashes in its background compiler when a process ends this soon.
             unsafe { libc::_exit(r.is_err() as i32) }
+        }
+        ["--motion"] if cfg!(feature = "dev") => {
+            fault::install();
+            let r = metal::motion::selftest();
+            if let Err(e) = &r {
+                eprintln!("starlight-rt: {e}");
+            }
+            unsafe { libc::_exit(r.is_err() as i32) } // as above
         }
         ["--audio-devices"] => {
             shims::audio::list_devices();

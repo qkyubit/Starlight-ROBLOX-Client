@@ -1,5 +1,5 @@
 //! Translated shaders. `air2spv` turns the client's shaders_metal_osx.pack into SPIR-V once per client version
-//! (~6 s), cached in `$XDG_CACHE_HOME/starlight/metal/<version-…>/`: `<fnv1a64>.spv` + `index.txt`
+//! (~6 s), cached in `$XDG_CACHE_HOME/starlight/metal/<version-…>/`: `<fnv1a64>.spv` + `INDEX`
 //! (`hash packIndex stage bindings…`). The three compute kernels Roblox compiles from MSL source at run time
 //! (Resources/builtins.shaders) are GLSL here, built with the system glslangValidator into the same cache.
 
@@ -11,7 +11,12 @@ use std::sync::{Arc, OnceLock};
 struct Cache {
     dir: PathBuf,
     index: HashMap<u64, (u8, Vec<String>)>,
+    /// Variants for `motion`, `<hash>.<kind>.spv`: 'm' and 'o' of vertex shaders, 'a' of fragment shaders.
+    variants: HashMap<(u8, u64), Vec<String>>,
 }
+
+/// air2spv's index (its number changes with the output's format).
+const INDEX: &str = "index-4.txt";
 
 fn app_contents() -> Option<PathBuf> {
     // The canonical .../version-…/RobloxPlayer.app/Contents/MacOS/RobloxPlayer (Roblox changes directory, so
@@ -30,19 +35,23 @@ fn cache() -> &'static Cache {
             .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
         let dir = std::env::var("STARLIGHT_METAL_SHADERS").map(PathBuf::from)
             .unwrap_or_else(|_| base.join("starlight/metal").join(&version));
-        if !dir.join("index.txt").exists() {
+        if !dir.join(INDEX).exists() {
             translate(&contents, &dir);
         }
-        let mut index = HashMap::new();
-        for line in std::fs::read_to_string(dir.join("index.txt")).unwrap_or_default().lines() {
+        let (mut index, mut variants) = (HashMap::new(), HashMap::new());
+        for line in std::fs::read_to_string(dir.join(INDEX)).unwrap_or_default().lines() {
             let mut w = line.split_whitespace();
             let (Some(h), Some(_n), Some(stage)) = (w.next(), w.next(), w.next()) else { continue };
             if let Ok(h) = u64::from_str_radix(h, 16) {
-                index.insert(h, (stage.as_bytes()[0], w.map(str::to_owned).collect()));
+                let notes = w.map(str::to_owned).collect();
+                match stage.as_bytes()[0] {
+                    kind @ (b'm' | b'o' | b'a') => _ = variants.insert((kind, h), notes),
+                    stage => _ = index.insert(h, (stage, notes)),
+                }
             }
         }
         eprintln!("starlight-rt: Metal shaders: {} in {}", index.len(), dir.display());
-        Cache { dir, index }
+        Cache { dir, index, variants }
     })
 }
 
@@ -69,7 +78,27 @@ pub fn lookup(hash: u64) -> Option<Function> {
     let (stage, notes) = c.index.get(&hash)?;
     let spirv = read_spv(&c.dir.join(format!("{hash:016x}.spv")))?;
     let bindings = notes.iter().filter_map(|n| binding_of(n, *stage)).collect();
-    Some(Function { spirv: Arc::new(spirv), stage: *stage, bindings })
+    Some(Function { spirv: Arc::new(spirv), stage: *stage, bindings, hash })
+}
+
+/// A shader's variant for `motion` (see air2spv), if it has one.
+pub fn variant(kind: u8, hash: u64) -> Option<Arc<super::motion::Shader>> {
+    type Loaded = HashMap<(u8, u64), Option<Arc<super::motion::Shader>>>;
+    static LOADED: std::sync::Mutex<Option<Loaded>> = std::sync::Mutex::new(None);
+    let c = cache();
+    let notes = c.variants.get(&(kind, hash))?;
+    LOADED.lock().unwrap().get_or_insert_default().entry((kind, hash)).or_insert_with(|| {
+        let spirv = read_spv(&c.dir.join(format!("{hash:016x}.{}.spv", kind as char)))?;
+        super::motion::Shader::new(spirv, kind == b'a', notes.iter().map(String::as_str)).map(Arc::new)
+    }).clone()
+}
+
+/// The first shader whose `kind` variant has bindings that `f` accepts (`motion::selftest`).
+pub fn find_variant(kind: u8, f: impl Fn(&[&str], u64) -> bool) -> Option<Function> {
+    let c = cache();
+    let plain = |h: &u64| !c.index.get(h).is_some_and(|i| i.1.iter().any(|n| n == "r3")); // needs one more buffer
+    let hash = c.variants.iter().filter(|((k, h), n)| *k == kind && plain(h) && f(&n.iter().map(String::as_str).collect::<Vec<_>>(), *h)).map(|(k, _)| k.1).min()?;
+    lookup(hash)
 }
 
 /// Roblox's builtins.shaders kernels (MSL source in the app bundle), as GLSL with the same bindings:
@@ -124,5 +153,5 @@ pub fn builtin(name: &str) -> Option<Function> {
     }
     let spirv = read_spv(&out)?;
     let bindings = ["u0", "r1", "i0"].iter().filter_map(|n| binding_of(n, b'c')).collect();
-    Some(Function { spirv: Arc::new(spirv), stage: b'c', bindings })
+    Some(Function { spirv: Arc::new(spirv), stage: b'c', bindings, hash: 0 })
 }

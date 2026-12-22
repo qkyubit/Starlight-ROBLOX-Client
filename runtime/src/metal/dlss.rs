@@ -191,8 +191,7 @@ fn resource(t: &Texture, read_write: bool) -> ResourceVk {
 }
 
 /// Upscales `color` into `out` on `cmd` (outside any render pass). False if DLSS is not usable.
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &Texture, out: &Texture, jitter: (f32, f32), reset: bool) -> bool {
+pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, t: &super::temporal::Inputs, out: &Texture, reset: bool) -> bool {
     let Some(n) = ngx() else { return false };
     let mut st = STATE.lock().unwrap();
     if st.0.is_none() {
@@ -242,8 +241,8 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
         super::encode::global_barrier(g, cmd);
     }
     let f = st.1.as_ref().unwrap();
-    let (mut c, mut d, mut m, mut o) = (resource(color, false), resource(depth, false), resource(motion, false), resource(out, true));
-    let (jx, jy) = jitter_sign(jitter);
+    let (mut c, mut d, mut m, mut o) = (resource(color, false), resource(t.depth, false), resource(t.motion, false), resource(out, true));
+    let (jx, jy) = jitter_sign(t.jitter);
     unsafe {
         (n.SetPtr)(f.params, c"Color".as_ptr(), (&mut c as *mut ResourceVk).cast());
         (n.SetPtr)(f.params, c"Output".as_ptr(), (&mut o as *mut ResourceVk).cast());
@@ -265,6 +264,11 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, depth: &Texture, motion: &
         return false;
     }
     true
+}
+
+/// `--dlss`: `upscale::selftest` for DLSS.
+pub fn selftest(out: &str) -> Result<(), String> {
+    super::upscale::selftest(out, c"STARLIGHT_DLSS", &|_| available(), &evaluate)
 }
 
 /// Preset number for `STARLIGHT_DLSS_PRESET` (J 10, K 11, L 12, M 13; NVSDK_NGX_DLSS_Hint_Render_Preset). Default K,

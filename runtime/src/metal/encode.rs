@@ -308,10 +308,13 @@ extern "C" fn cb_queue(this: Id, _: Sel) -> Id {
 // Encoders
 
 #[derive(Clone, Copy, Default, PartialEq)]
-struct BufBind {
-    buf: u64,
-    offset: u64,
-    size: u64,
+pub struct BufBind {
+    pub buf: u64,
+    pub offset: u64,
+    /// From `offset` to the buffer's end.
+    pub size: u64,
+    /// The buffer's mapping (0: not mapped).
+    ptr: usize,
 }
 
 #[derive(Default)]
@@ -359,6 +362,17 @@ pub struct Encoder {
     vsrc: [[Id; 2]; 2],
     /// Not a geometry pass (post effect, depth-only) or compute: slot 1 may hold a post-effect block.
     post: bool,
+    /// State that `motion` repeats with a draw.
+    viewport: vk::Viewport,
+    scissor: Rect2D,
+    cull: u32,
+    front: u32,
+    depth_write: bool,
+    /// Draws of the scene's geometry whose objects may move; `record` is on in the passes that count, `solid` until the
+    /// motion vectors of the solid ones are built.
+    record: bool,
+    solid: bool,
+    draws: Vec<super::motion::Draw>,
 }
 
 fn enc(obj: Id) -> &'static mut Encoder {
@@ -373,7 +387,8 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
-                             upscale: None, drawable: false, scene_checked: false, bound: Vec::new(), jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c' });
+                             upscale: None, drawable: false, scene_checked: false, bound: Vec::new(), jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c',
+                             viewport: Default::default(), scissor: Default::default(), cull: 0, front: front_face(0), depth_write: false, record: false, solid: false, draws: Vec::new() });
     (autorelease(obj), enc(obj))
 }
 
@@ -496,10 +511,13 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
     e.upscale = super::upscale::before_pass(g, e.cmd, color0, w, h);
     let depth_tex = { let a = objects::o(desc, "depthAttachment"); if a != 0 { bag(a).o("texture") } else { 0 } };
     e.jitter = super::temporal::pass(g, e.cmd, super::upscale::scene_size(), w, h, !colors.is_empty(), depth_tex);
+    e.record = e.jitter && super::motion::wanted();
+    e.solid = e.record && super::temporal::motion_pending();
     call!(g.f, cmd_begin_rendering(e.cmd, &ri));
     // Metal's defaults for per-encoder state.
     set_viewport_rect(e, Viewport { x: 0.0, y: 0.0, w: w as f64, h: h as f64, znear: 0.0, zfar: 1.0 });
     let sc = Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: Extent2D { width: w, height: h } };
+    e.scissor = sc;
     call!(g.f, cmd_set_scissor(e.cmd, 0, 1, &sc));
     call!(g.f, cmd_set_cull_mode(e.cmd, 0));
     call!(g.f, cmd_set_front_face(e.cmd, front_face(0)));
@@ -533,13 +551,14 @@ pub struct Viewport {
     zfar: f64,
 }
 /// Metal's NDC has y up, Vulkan's y down: a negative-height viewport flips it back.
-fn set_viewport_rect(e: &Encoder, mut v: Viewport) {
+fn set_viewport_rect(e: &mut Encoder, mut v: Viewport) {
     if e.jitter {
         let (jx, jy) = super::temporal::jitter();
         v.x += jx as f64;
         v.y += jy as f64;
     }
     let vp = vk::Viewport { x: v.x as f32, y: (v.y + v.h) as f32, width: v.w as f32, height: -v.h as f32, min_depth: v.znear as f32, max_depth: v.zfar as f32 };
+    e.viewport = vp;
     call!(gpu().f, cmd_set_viewport(e.cmd, 0, 1, &vp));
 }
 use super::vk;
@@ -572,7 +591,7 @@ fn set_buffer(this: Id, stage: usize, buf: Id, offset: u64, index: u64) {
         super::temporal::camera(unsafe { b.ptr.add(offset as usize) }.cast());
     }
     let Some(i) = (index as usize).checked_sub(0).filter(|&i| i < 31) else { return };
-    let mut new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size) });
+    let mut new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size), ptr: b.ptr as usize });
     if (i == 0 || i == 1 && e.post) && scaled_globals(e) {
         e.vsrc[stage][i] = buf;
         if let Some(c) = patched_copy(e, buf, offset, i) {
@@ -646,7 +665,7 @@ fn patch_new(c: &mut CmdBuf, buf: Id, offset: u64, slot: usize) -> Option<BufBin
     let (ring, ptr, used) = c.ring.unwrap();
     unsafe { std::ptr::copy_nonoverlapping(block.as_ptr().cast::<u8>(), (ptr as *mut u8).add(used as usize), len as usize) };
     c.ring = Some((ring, ptr, used + len.next_multiple_of(256)));
-    Some(BufBind { buf: ring, offset: used, size: len })
+    Some(BufBind { buf: ring, offset: used, size: len, ptr })
 }
 fn set_offset(this: Id, stage: usize, offset: u64, index: u64) {
     let e = enc(this);
@@ -729,16 +748,21 @@ extern "C" fn re_fragment_sampler(this: Id, _: Sel, s: Id, i: u64) {
 extern "C" fn re_depth_stencil(this: Id, _: Sel, s: Id) {
     let e = enc(this);
     let ds = state::<DepthStencil>(s).copied().unwrap_or(DepthStencil { depth_compare: 7, ..Default::default() });
+    e.depth_write = ds.depth_write;
     apply_depth_stencil(gpu(), e.cmd, &ds);
 }
 extern "C" fn re_stencil_ref(this: Id, _: Sel, v: u32) {
     call!(gpu().f, cmd_set_stencil_reference(enc(this).cmd, 3, v));
 }
 extern "C" fn re_cull(this: Id, _: Sel, m: u64) {
-    call!(gpu().f, cmd_set_cull_mode(enc(this).cmd, m as u32));
+    let e = enc(this);
+    e.cull = m as u32;
+    call!(gpu().f, cmd_set_cull_mode(e.cmd, e.cull));
 }
 extern "C" fn re_winding(this: Id, _: Sel, w: u64) {
-    call!(gpu().f, cmd_set_front_face(enc(this).cmd, front_face(w)));
+    let e = enc(this);
+    e.front = front_face(w);
+    call!(gpu().f, cmd_set_front_face(e.cmd, e.front));
 }
 extern "C" fn re_fill(this: Id, _: Sel, m: u64) {
     let g = gpu();
@@ -781,6 +805,7 @@ extern "C" fn re_scissor(this: Id, _: Sel, s: Scissor) {
         (w, h) = (w.min(e.width - x), h.min(e.height - y));
     }
     let r = Rect2D { offset: Offset2D { x: x as i32, y: y as i32 }, extent: Extent2D { width: w, height: h } };
+    e.scissor = r;
     call!(gpu().f, cmd_set_scissor(e.cmd, 0, 1, &r));
 }
 extern "C" fn re_visibility(this: Id, _: Sel, mode: u64, offset: u64) {
@@ -919,6 +944,40 @@ extern "C" fn re_draw_base(this: Id, _: Sel, prim: u64, start: u64, count: u64, 
     flush(g, e);
     set_topology(g, e, prim as u32);
     call!(g.f, cmd_draw(e.cmd, count as u32, instances.max(1) as u32, start as u32, base_instance as u32));
+    if e.record {
+        record(e, prim, None, [count as u32, instances.max(1) as u32, start as u32, 0, base_instance as u32]);
+    }
+}
+/// Keeps a draw of the scene's geometry for its objects' motion vectors (`motion`).
+fn record(e: &mut Encoder, topology: u64, index: Option<(u64, u64, u32)>, args: [u32; 5]) {
+    let Some(p) = state::<RenderPipeline>(e.render_pipeline) else { return };
+    let solid = e.solid && e.depth_write;
+    let Some(motion) = (if solid { &p.motion } else { &p.see_through }).as_ref().filter(|_| p.vertex_buffers.len() <= 4) else { return };
+    let bufs = &e.b.bufs[0];
+    let mut vertex = [(0, 0, 0); 4];
+    for (v, &b) in vertex.iter_mut().zip(&p.vertex_buffers) {
+        *v = (b, bufs[b as usize].buf, bufs[b as usize].offset);
+    }
+    let instance = p.instance.map_or(0, |(binding, offset, stride)| {
+        let b = bufs[binding as usize];
+        let at = offset as u64 + args[4] as u64 * stride as u64;
+        if b.ptr == 0 || at + 4 > b.size { 0 } else { unsafe { ((b.ptr as u64 + b.offset + at) as *const u32).read_unaligned() } }
+    });
+    let fragment = if solid { &[][..] } else { motion.get().and_then(Option::as_ref).map_or(&[][..], |p| &p.fragment) };
+    let fragment = fragment.iter().map(|&(binding, ty)| {
+        use super::motion::Resource;
+        let slot = binding as usize % 96;
+        match ty {
+            6 | 7 => Resource::Buffer(e.b.bufs[1][slot.min(30)]),
+            0 => Resource::Sampler(e.b.samplers[1][(slot - 64).min(15)]),
+            _ => Resource::Image(e.b.views[1][(slot - 32).min(31)]),
+        }
+    }).collect();
+    e.draws.push(super::motion::Draw {
+        fragment,
+        pipeline: motion.clone(), bufs: super::motion::SLOTS.map(|s| bufs[s]), vertex, index, args, topology: topology as u32,
+        viewport: e.viewport, scissor: e.scissor, cull: e.cull, front: e.front, instance,
+    });
 }
 extern "C" fn re_draw_indexed(this: Id, s: Sel, prim: u64, count: u64, ty: u64, ib: Id, ib_off: u64, instances: u64) {
     re_draw_indexed_base(this, s, prim, count, ty, ib, ib_off, instances, 0, 0);
@@ -935,6 +994,9 @@ extern "C" fn re_draw_indexed_base(this: Id, _: Sel, prim: u64, count: u64, ty: 
         call!(g.f, cmd_bind_index_buffer(e.cmd, b.buf, ib_off, ty as u32));
     }
     call!(g.f, cmd_draw_indexed(e.cmd, count as u32, instances.max(1) as u32, 0, base_vertex as i32, base_instance as u32));
+    if e.record {
+        record(e, prim, Some(e.b.index), [count as u32, instances.max(1) as u32, 0, base_vertex as i32 as u32, base_instance as u32]);
+    }
 }
 
 extern "C" fn enc_end(this: Id, _: Sel) {
@@ -956,6 +1018,7 @@ extern "C" fn enc_end(this: Id, _: Sel) {
                 e.query_open = false;
             }
             call!(g.f, cmd_end_rendering(e.cmd));
+            super::motion::add(&mut e.draws);
             if let Some(vb) = buffer(e.visibility) {
                 for &(q, offset) in &e.pending_queries {
                     call!(g.f, cmd_copy_query_pool_results(e.cmd, e.queries, q, 1, vb.buf, offset, 8, 1 | 2)); // 64-bit, wait
@@ -991,7 +1054,7 @@ extern "C" fn ce_bytes(this: Id, _: Sel, bytes: *const u8, len: u64, index: u64)
     if index == 0 && len >= 816 && let Some(inv) = super::vres::globals(b.ptr) {
         unsafe { std::ptr::write_unaligned(b.ptr.add(800).cast::<[f32; 2]>(), inv) };
     }
-    e.b.bufs[0][(index as usize).min(30)] = BufBind { buf: b.buf, offset: 0, size: len.max(16) };
+    e.b.bufs[0][(index as usize).min(30)] = BufBind { buf: b.buf, offset: 0, size: len.max(16), ptr: b.ptr as usize };
     e.b.dirty = true;
     cb(e.cmdbuf).transient.push(Box::new(move |_| drop(b)));
 }

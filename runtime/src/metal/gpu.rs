@@ -20,6 +20,10 @@ pub struct Gpu {
     pub mem: PhysicalDeviceMemoryProperties,
     pub host_image_copy: bool,
     pub eds3: bool,
+    /// 16-bit float and integer maths in shaders.
+    pub half_float: bool,
+    /// Shaders can drop whole triangles (`motion`).
+    pub cull_distance: bool,
     queue_lock: Mutex<()>,
     timeline: u64,
     /// Last value handed to a submission.
@@ -168,9 +172,9 @@ impl Gpu {
         let mut want: PhysicalDeviceFeatures = unsafe { std::mem::zeroed() };
         macro_rules! opt { ($($f:ident),*) => { $( want.$f = have.$f; )* } }
         opt!(sampler_anisotropy, depth_clamp, fill_mode_non_solid, independent_blend, texture_compression_bc,
-             image_cube_array, shader_storage_image_write_without_format, shader_storage_image_read_without_format,
+             image_cube_array, shader_storage_image_write_without_format, shader_storage_image_read_without_format, shader_storage_image_extended_formats,
              depth_bias_clamp, fragment_stores_and_atomics, vertex_pipeline_stores_and_atomics, full_draw_index_uint32,
-             occlusion_query_precise, sample_rate_shading, dual_src_blend, shader_int64, shader_int16, shader_float64);
+             occlusion_query_precise, sample_rate_shading, dual_src_blend, shader_int64, shader_int16, shader_float64, shader_cull_distance);
         f2.features = want;
         let host_image_copy = host_image_copy && hic.host_image_copy != 0;
         if !host_image_copy {
@@ -205,7 +209,7 @@ impl Gpu {
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
         eprintln!("starlight-rt: Metal on Vulkan: {name} (host image copy {host_image_copy}, dynamic state 3 {eds3}{})",
                   if validate { ", validation on" } else { "" });
-        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, queue_lock: Mutex::new(()),
+        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, half_float: v12.shader_float16 != 0 && want.shader_int16 != 0, cull_distance: want.shader_cull_distance != 0, queue_lock: Mutex::new(()),
                  timeline, submitted: AtomicU64::new(0), waiting: Mutex::new(BTreeMap::new()), wake: Condvar::new(),
                  open: Mutex::new(std::collections::HashMap::new()) })
     }

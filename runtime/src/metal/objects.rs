@@ -712,6 +712,8 @@ pub struct Function {
     pub stage: u8,
     /// (binding, VkDescriptorType)
     pub bindings: Vec<(u32, u32)>,
+    /// Its key in air2spv's cache (0: not one of Roblox's), for its variants (`shaders::variant`).
+    pub hash: u64,
 }
 pub struct Library(pub Option<Function>);
 

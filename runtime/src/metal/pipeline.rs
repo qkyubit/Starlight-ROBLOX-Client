@@ -50,7 +50,7 @@ fn make_layout(g: &Gpu, fns: &[(&Function, u32)]) -> Layout {
     Layout { set_layout, layout, bindings, push }
 }
 
-fn module(g: &Gpu, words: &[u32]) -> u64 {
+pub fn module(g: &Gpu, words: &[u32]) -> u64 {
     let ci = ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: words.as_ptr(), ..Default::default() };
     let mut m = 0;
     gpu::check("vkCreateShaderModule", call!(g.f, create_shader_module(g.device, &ci, gpu::null(), &mut m))).unwrap();
@@ -62,6 +62,12 @@ pub struct RenderPipeline {
     pub layout: Layout,
     /// Metal vertex buffer indices the vertex descriptor reads (bound with vkCmdBindVertexBuffers).
     pub vertex_buffers: Vec<u32>,
+    /// Draws the same objects' motion (`motion`); None for shaders that place no objects.
+    pub motion: Option<std::sync::Arc<super::motion::Slot>>,
+    /// The same for a blended (see-through) surface.
+    pub see_through: Option<std::sync::Arc<super::motion::Slot>>,
+    /// Where the instance number is in the vertex buffers (binding, offset, stride), if `motion` needs it.
+    pub instance: Option<(u32, u32, u32)>,
 }
 impl Drop for RenderPipeline {
     fn drop(&mut self) {
@@ -158,6 +164,18 @@ fn render_pipeline(desc: Id) -> Result<RenderPipeline, String> {
         2 => 1, // line
         _ => 3, // triangle (and unspecified)
     };
+    // Only for what may be scene geometry: a colour and a depth target.
+    let ca = objects::o(desc, "colorAttachments");
+    let blended = ca != 0 && objects::u(objects::item(ca, 0), "blendingEnabled") != 0;
+    let scene = ff.filter(|_| d.u("depthAttachmentPixelFormat") != 0 && super::motion::wanted());
+    let shader = scene.and_then(|_| super::shaders::variant(b'm', vf.hash));
+    let motion = shader.as_ref().map(|s| super::motion::pipeline(s, None, &attrs, &vbinds, topology));
+    let see_through = scene.filter(|_| blended).and_then(|f| {
+        let (v, f) = (super::shaders::variant(b'o', vf.hash)?, super::shaders::variant(b'a', f.hash)?);
+        Some(super::motion::pipeline(&v, Some(&f), &attrs, &vbinds, topology))
+    });
+    let instance = shader.filter(|s| s.needs_instance()).and_then(|_| attrs.iter().find(|a| a.location == 12))
+        .map(|a| (a.binding, a.offset, vbinds.iter().find(|b| b.binding == a.binding).map_or(0, |b| b.stride)));
     let ia = PipelineInputAssemblyStateCreateInfo { topology, ..Default::default() };
     let vp = PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1, ..Default::default() };
     let rs = PipelineRasterizationStateCreateInfo {
@@ -175,7 +193,6 @@ fn render_pipeline(desc: Id) -> Result<RenderPipeline, String> {
     let ds = PipelineDepthStencilStateCreateInfo { ..Default::default() };
 
     // Color attachments: contiguous up to the last one with a format.
-    let ca = objects::o(desc, "colorAttachments");
     let count = if ca != 0 { bag(ca).items.len() } else { 0 };
     let mut formats = Vec::new();
     let mut blends = Vec::new();
@@ -240,7 +257,7 @@ fn render_pipeline(desc: Id) -> Result<RenderPipeline, String> {
         call!(g.f, destroy_shader_module(g.device, fm, gpu::null()));
     }
     gpu::check("vkCreateGraphicsPipelines", r)?;
-    Ok(RenderPipeline { pipeline, layout, vertex_buffers: vbufs })
+    Ok(RenderPipeline { pipeline, layout, vertex_buffers: vbufs, motion, see_through, instance })
 }
 
 pub struct ComputePipeline {

@@ -7,7 +7,7 @@
 //! - **Depth**: the single-sample scene-size depth (Roblox's resolve of its MSAA depth, or the geometry pass depth
 //!   when MSAA is off).
 //! - **Motion vectors**: camera motion rebuilt from depth: unproject with this frame's matrix, project with last
-//!   frame's. Moving objects are not covered (they ghost); Roblox's own motion buffers do not run on desktop.
+//!   frame's. `motion` then adds what moving objects do by themselves; Roblox's own motion buffers do not run on desktop.
 
 use super::gpu::{self, Gpu, call};
 use super::objects::{self, Texture, new_of, texture};
@@ -18,11 +18,11 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub fn enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "1" || v == "mv") || super::dlss::available()) || super::xess::available()
+    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "1" || v == "mv") || super::dlss::available()) || super::xess::available() || super::fsr3::available()
 }
 fn show_mv() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| cfg!(feature = "dev") && std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "mv"))
+    super::upscale::motion_view() || *E.get_or_init(|| cfg!(feature = "dev") && std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "mv"))
 }
 
 struct State {
@@ -42,11 +42,13 @@ struct State {
     /// Last frame with a geometry pass, and with motion vectors built.
     geo_frame: u64,
     mv_frame: u64,
+    /// Last frame's clip space from this frame's (column-major), for the frame's motion vectors.
+    reproj: Option<[f32; 16]>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { frame: u64::MAX, vp: [0.0; 16], prev: None, jitter: (0.0, 0.0), depth: 0, mv: 0, depth_copy: 0, pipes: [None, None], geo_frame: u64::MAX, mv_frame: u64::MAX });
+static STATE: Mutex<State> = Mutex::new(State { frame: u64::MAX, vp: [0.0; 16], prev: None, jitter: (0.0, 0.0), depth: 0, mv: 0, depth_copy: 0, pipes: [None, None], geo_frame: u64::MAX, mv_frame: u64::MAX, reproj: None });
 
-fn frame() -> u64 {
+pub fn frame() -> u64 {
     super::layer::FRAMES.load(Relaxed)
 }
 
@@ -74,7 +76,7 @@ pub fn jitter() -> (f32, f32) {
 /// pass (scene size, colour and depth), which gets jittered and records the scene depth. The first other pass after
 /// a frame's geometry builds the motion vectors: Roblox later re-clears that depth for a second geometry group.
 pub fn pass(g: &Gpu, cmd: usize, scene: Option<(u32, u32)>, w: u32, h: u32, has_color: bool, depth: Id) -> bool {
-    if !enabled() {
+    if !enabled() || !super::upscale::temporal_mode() {
         return false;
     }
     let f = frame();
@@ -99,6 +101,11 @@ pub fn pass(g: &Gpu, cmd: usize, scene: Option<(u32, u32)>, w: u32, h: u32, has_
         motion(g, cmd, &mut st);
     }
     false
+}
+
+/// This frame's motion vectors are still to be built (Roblox's later geometry groups clear the depth they come from).
+pub fn motion_pending() -> bool {
+    STATE.lock().unwrap().mv_frame != frame()
 }
 
 /// Roblox bound its `Globals` block (`ptr`, at least 64 bytes readable) in a geometry pass.
@@ -168,24 +175,17 @@ void main() {
 }
 ";
 
-fn pipeline(g: &Gpu, ms: bool) -> Option<(u64, u64, u64)> {
-    let bindings = [
-        DescriptorSetLayoutBinding { binding: 0, descriptor_type: 1, descriptor_count: 1, stage_flags: 0x20, ..Default::default() },
-        DescriptorSetLayoutBinding { binding: 1, descriptor_type: 3, descriptor_count: 1, stage_flags: 0x20, ..Default::default() },
-        DescriptorSetLayoutBinding { binding: 2, descriptor_type: 3, descriptor_count: 1, stage_flags: 0x20, ..Default::default() },
-    ];
-    let ci = DescriptorSetLayoutCreateInfo { flags: 1, binding_count: 3, p_bindings: bindings.as_ptr(), ..Default::default() };
+/// A compute pipeline of ours: (pipeline, layout). `types`: the VkDescriptorType of bindings 0, 1, …
+pub fn compute(g: &Gpu, name: &str, source: &str, types: &[u32], push_size: u32) -> Option<(u64, u64)> {
+    let bindings: Vec<_> = types.iter().enumerate().map(|(i, &t)| DescriptorSetLayoutBinding { binding: i as u32, descriptor_type: t, descriptor_count: 1, stage_flags: 0x20, ..Default::default() }).collect();
+    let ci = DescriptorSetLayoutCreateInfo { flags: 1, binding_count: bindings.len() as u32, p_bindings: bindings.as_ptr(), ..Default::default() };
     let mut set_layout = 0;
     gpu::check("vkCreateDescriptorSetLayout", call!(g.f, create_descriptor_set_layout(g.device, &ci, gpu::null(), &mut set_layout))).ok()?;
-    let range = PushConstantRange { stage_flags: 0x20, offset: 0, size: 84 };
+    let range = PushConstantRange { stage_flags: 0x20, offset: 0, size: push_size };
     let pci = PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: &set_layout, push_constant_range_count: 1, p_push_constant_ranges: &range, ..Default::default() };
     let mut layout = 0;
     gpu::check("vkCreatePipelineLayout", call!(g.f, create_pipeline_layout(g.device, &pci, gpu::null(), &mut layout))).ok()?;
-    let src = format!("#version 450\n{}{MV}", if ms { "#define MS 1\n" } else { "" });
-    let words = super::shaders::glsl(if ms { "temporal-mv-ms" } else { "temporal-mv" }, "comp", &src)?;
-    let mci = ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: words.as_ptr(), ..Default::default() };
-    let mut m = 0;
-    call!(g.f, create_shader_module(g.device, &mci, gpu::null(), &mut m));
+    let m = super::pipeline::module(g, &super::shaders::glsl(name, "comp", source)?);
     let ci = ComputePipelineCreateInfo {
         stage: PipelineShaderStageCreateInfo { stage: 0x20, module: m, p_name: c"main".as_ptr(), ..Default::default() },
         layout,
@@ -194,7 +194,13 @@ fn pipeline(g: &Gpu, ms: bool) -> Option<(u64, u64, u64)> {
     let mut p = 0;
     let r = call!(g.f, create_compute_pipelines(g.device, 0, 1, &ci, gpu::null(), &mut p));
     call!(g.f, destroy_shader_module(g.device, m, gpu::null()));
-    gpu::check("vkCreateComputePipelines (temporal mv)", r).ok()?;
+    gpu::check("vkCreateComputePipelines", r).map_err(|e| eprintln!("starlight-rt: {name}: {e}")).ok()?;
+    Some((p, layout))
+}
+
+fn pipeline(g: &Gpu, ms: bool) -> Option<(u64, u64, u64)> {
+    let src = format!("#version 450\n{}{MV}", if ms { "#define MS 1\n" } else { "" });
+    let (p, layout) = compute(g, if ms { "temporal-mv-ms" } else { "temporal-mv" }, &src, &[1, 3, 3], 84)?;
     let sci = SamplerCreateInfo { address_mode_u: 2, address_mode_v: 2, address_mode_w: 2, max_lod: 0.0, ..Default::default() };
     let mut s = 0;
     call!(g.f, create_sampler(g.device, &sci, gpu::null(), &mut s));
@@ -202,9 +208,19 @@ fn pipeline(g: &Gpu, ms: bool) -> Option<(u64, u64, u64)> {
 }
 
 pub fn storage_texture(format: u64, w: u32, h: u32) -> Id {
+    storage_mips(format, w, h, 1)
+}
+pub fn storage_mips(format: u64, w: u32, h: u32, mips: u32) -> Id {
+    new_texture(format, w, h, mips, 1 | 2)
+}
+/// A texture that is drawn into and used by compute passes.
+pub fn drawn_texture(format: u64, w: u32, h: u32) -> Id {
+    new_texture(format, w, h, 1, 1 | 2 | 4)
+}
+fn new_texture(format: u64, w: u32, h: u32, mips: u32, usage: u64) -> Id {
     let desc = new_of("MTLTextureDescriptor");
     let b = objects::bag(desc);
-    for (k, v) in [("pixelFormat", format), ("width", w as u64), ("height", h as u64), ("usage", 1 | 2)] {
+    for (k, v) in [("pixelFormat", format), ("width", w as u64), ("height", h as u64), ("mipmapLevelCount", mips as u64), ("usage", usage)] {
         b.vals.insert(k.into(), v);
     }
     let tex = objects::dev_new_texture(0, 0, desc);
@@ -218,6 +234,8 @@ pub struct Inputs {
     pub depth: &'static Texture,
     pub motion: &'static Texture,
     pub jitter: (f32, f32),
+    /// Roblox's `ViewProjection`, row-major, without jitter.
+    pub camera: [f32; 16],
     /// No usable previous frame (first frame, a skipped frame): the upscaler must drop its history.
     pub reset: bool,
 }
@@ -232,7 +250,18 @@ pub fn inputs() -> Option<Inputs> {
         return None;
     }
     let (depth, motion) = (texture(st.depth_copy)?, texture(st.mv)?);
-    Some(Inputs { depth, motion, jitter: st.jitter, reset: st.prev.is_none() || st.frame != frame() })
+    Some(Inputs { depth, motion, jitter: st.jitter, camera: st.vp, reset: st.prev.is_none() || st.frame != frame() })
+}
+
+fn motion_frame(st: &State) -> Option<super::motion::Frame<'_>> {
+    Some(super::motion::Frame { number: frame(), reproj: st.reproj.as_ref(), motion: texture(st.mv)?, depth: texture(st.depth_copy)?, jitter: st.jitter, show: show_mv() })
+}
+/// All of the frame's scene is drawn (outside rendering): completes the motion vectors and depth for the upscaler.
+pub fn finish(g: &Gpu, cmd: usize) {
+    let st = STATE.lock().unwrap();
+    if st.mv_frame == frame() && let Some(f) = motion_frame(&st) {
+        super::motion::finish(g, cmd, &f);
+    }
 }
 
 /// Motion vectors from the scene depth: unproject with this frame's camera, project with the previous one.
@@ -250,7 +279,7 @@ fn motion(g: &Gpu, cmd: usize, st: &mut State) -> Option<()> {
                 release(old);
             }
         }
-        st.mv = storage_texture(115, depth.width, depth.height); // RGBA16Float
+        st.mv = drawn_texture(115, depth.width, depth.height); // RGBA16Float
         st.depth_copy = storage_texture(55, depth.width, depth.height); // R32Float
     }
     let (motion, copy) = (texture(st.mv)?, texture(st.depth_copy)?);
@@ -287,6 +316,8 @@ fn motion(g: &Gpu, cmd: usize, st: &mut State) -> Option<()> {
     call!(g.f, cmd_push_constants(cmd, layout, 0x20, 0, 84, pc.as_ptr().cast()));
     call!(g.f, cmd_dispatch(cmd, depth.width.div_ceil(8), depth.height.div_ceil(8), 1));
     super::encode::global_barrier(g, cmd);
+    st.reproj = (current && st.prev.is_some()).then(|| *pc.first_chunk().unwrap());
+    super::motion::solid(g, cmd, &motion_frame(st)?);
     Some(())
 }
 

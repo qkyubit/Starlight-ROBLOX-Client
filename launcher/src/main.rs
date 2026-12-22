@@ -103,15 +103,16 @@ system_cursor = false
 # Size of the 3D scene: "native", "quality" (67 %), "balanced" (58 %) or "performance" (50 %). Below native the
 # scene is rendered smaller and upscaled to the screen (faster in GPU-heavy games); Roblox's UI stays native.
 render_scale = "native"
-# How a smaller scene is upscaled: "fsr1" (AMD FSR 1, any GPU), "dlss" (NVIDIA RTX; needs NVIDIA's files:
-# `starlight dlss`), "xess" (Intel XeSS, any recent GPU; needs Intel's file: `starlight xess`) or "bilinear"
-# (Roblox's own stretch). DLSS and XeSS also turn Roblox's MSAA off, unless [fflags] sets FIntDebugForceMSAASamples.
+# How a smaller scene is upscaled: "fsr1" (AMD FSR 1, any GPU, cheapest), "fsr3" (AMD FSR 3.1, any GPU, sharper and
+# steadier), "dlss" (NVIDIA RTX; needs NVIDIA's files: `starlight dlss`), "xess" (Intel XeSS, any recent GPU; needs
+# Intel's file: `starlight xess`) or "bilinear" (Roblox's own stretch). FSR 3.1, DLSS and XeSS also turn Roblox's
+# MSAA off, unless [fflags] sets FIntDebugForceMSAASamples.
 upscaler = "fsr1"
 # FSR 1 sharpening in stops: 0 = sharpest, 2 = mild.
 fsr_sharpness = 0.25
 # DLSS model: "K" (best quality), "M", "L", "J", or "default" (NVIDIA picks per mode).
 dlss_preset = "K"
-# Sharpening after DLSS or XeSS in stops: 0 = sharpest, 2 = mild.
+# Sharpening after FSR 3.1, DLSS or XeSS in stops: 0 = sharpest, 2 = mild.
 dlss_sharpness = 0.0
 
 # The in-game overlay (Metal renderer): a stats panel and toasts, in the launcher's theme colours.
@@ -331,7 +332,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("audio.input_volume", Kind::Number(0.0, 2.0)),
     ("audio.microphone", Kind::Bool),
     ("upscaling.render_scale", Kind::Choice(&["native", "quality", "balanced", "performance"])),
-    ("upscaling.upscaler", Kind::Choice(&["fsr1", "dlss", "xess", "bilinear"])),
+    ("upscaling.upscaler", Kind::Choice(&["fsr1", "fsr3", "dlss", "xess", "bilinear"])),
     ("upscaling.fsr_sharpness", Kind::Number(0.0, 2.0)),
     ("upscaling.dlss_preset", Kind::Choice(&["K", "M", "L", "J", "default"])),
     ("upscaling.dlss_sharpness", Kind::Number(0.0, 2.0)),
@@ -705,6 +706,10 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
             "bilinear" => {
                 env.insert("STARLIGHT_UPSCALE".into(), "0".into());
             }
+            "fsr3" => {
+                env.insert("STARLIGHT_FSR3".into(), "1".into());
+                env.insert("STARLIGHT_DLSS_SHARPNESS".into(), u.dlss_sharpness.to_string());
+            }
             "dlss" => {
                 env.insert("STARLIGHT_DLSS".into(), "1".into());
                 env.insert("STARLIGHT_DLSS_DIR".into(), dlss_dir().display().to_string());
@@ -733,11 +738,11 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     env
 }
 
-/// DLSS or XeSS will upscale this run: Metal, a scene below native, one of them chosen and its files present.
+/// FSR 3.1, DLSS or XeSS will upscale this run: Metal, a scene below native, one of them chosen and its files present.
 fn temporal_upscales(config: &Config) -> bool {
     let u = &config.upscaling;
     config.renderer != "gl" && u.render_scale != "native"
-        && (u.upscaler == "dlss" && dlss::installed() || u.upscaler == "xess" && xess::installed())
+        && (u.upscaler == "fsr3" || u.upscaler == "dlss" && dlss::installed() || u.upscaler == "xess" && xess::installed())
 }
 
 /// NVIDIA's DLSS files (the model library and our locally linked NGX shim; never shipped by Starlight).
@@ -1445,6 +1450,8 @@ mod tests {
         let c = set_setting("upscaling.render_scale", &serde_json::json!("quality")).unwrap();
         let env = runtime_env(&c);
         assert!(env["STARLIGHT_XESS"] == "1" && env["STARLIGHT_XESS_DIR"].ends_with("/xess") && !env.contains_key("STARLIGHT_DLSS"));
+        let c = set_setting("upscaling.upscaler", &serde_json::json!("fsr3")).unwrap();
+        assert!(runtime_env(&c)["STARLIGHT_FSR3"] == "1" && temporal_upscales(&c));
         assert!(fs::read_to_string(config_path()).unwrap().contains("# Sound devices"), "comments kept");
 
         let c = edit_config("fflags.FFlagDebugSkyGray", Some(toml_edit::value(true))).unwrap();

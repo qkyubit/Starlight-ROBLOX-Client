@@ -1,9 +1,11 @@
 //! Metal on Vulkan (milestone 7). Off unless `STARLIGHT_METAL=1`: without a device Roblox stays on its GL path.
 //! Shaders come pre-translated by `air2spv` (shaders.rs); see docs/ROADMAP.md "Resume here".
 
-mod dlss;
+pub mod dlss;
 mod encode;
 mod format;
+pub mod fsr3;
+pub mod motion;
 mod gpu;
 mod layer;
 mod objects;
@@ -28,6 +30,7 @@ static DEVICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 pub fn device() -> Id {
     *DEVICE.get_or_init(|| {
         gpu::gpu();
+        fsr3::start();
         create_instance(class_named("StarlightMTLDevice").unwrap())
     })
 }

@@ -6,8 +6,10 @@
 
 use super::gpu::{self, Gpu, call};
 use super::objects::{self, Texture, new_of, texture};
+use super::temporal::{self, Inputs};
 use super::vk::*;
 use crate::objc::*;
+use std::ffi::CStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
@@ -66,17 +68,25 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { pipes: None, tried: false, scene: 0, mid: 0, out: 0 });
 
-/// Debug: 0 = DLSS or XeSS when available, 1 = FSR 1 only, 2 = off (Roblox's own stretch). `cycle` (F9) steps through them;
+/// Debug: 0 = DLSS, XeSS or FSR 3.1 when available, 1 = its motion vectors, 2 = FSR 1 only, 3 = off (Roblox's own stretch). `cycle` (F9) steps through them;
 /// entering the first again drops its history.
 static MODE: AtomicU8 = AtomicU8::new(0);
 static RESET: AtomicBool = AtomicBool::new(false);
 pub fn cycle() -> &'static str {
-    let m = (MODE.load(Relaxed) + 1) % 3;
+    let m = (MODE.load(Relaxed) + 1) % 4;
     MODE.store(m, Relaxed);
     if m == 0 {
         RESET.store(true, Relaxed);
     }
-    ["DLSS / XeSS (history reset)", "FSR 1", "off (Roblox's stretch)"][m as usize]
+    ["DLSS / XeSS / FSR 3.1 (history reset)", "motion vectors (moving objects red, see-through ones pink)", "FSR 1", "off (Roblox's stretch)"][m as usize]
+}
+
+/// The jitter is wanted: the other modes have no history to turn it into detail, it would only shake the picture.
+pub fn temporal_mode() -> bool {
+    MODE.load(Relaxed) <= 1
+}
+pub fn motion_view() -> bool {
+    MODE.load(Relaxed) == 1
 }
 
 /// Debug: logs the path the drawable pass takes, each time it changes.
@@ -113,7 +123,7 @@ pub fn lod_bias() -> f32 {
     })
 }
 
-/// RCAS after DLSS or XeSS, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0 (user's pick on
+/// RCAS after DLSS, XeSS or FSR 3.1, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0 (user's pick on
 /// Pressure, 2026-12-18); `off` skips it.
 fn dlss_sharpness() -> Option<f32> {
     static S: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -196,7 +206,7 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     if !enabled() || !texture(color0).is_some_and(|t| t.borrowed) {
         return None;
     }
-    if MODE.load(Relaxed) == 2 {
+    if MODE.load(Relaxed) == 3 {
         path("off (debug key)");
         return None;
     }
@@ -223,22 +233,22 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
         st.mid = target(w, h);
         st.out = target(w, h);
     }
-    let temporal = super::temporal::inputs().filter(|_| MODE.load(Relaxed) == 0);
-    if let Some(t) = &temporal && super::temporal::showing_mv() {
+    let temporal = temporal::inputs().filter(|_| temporal_mode());
+    if temporal.is_some() {
+        temporal::finish(g, cmd);
+    }
+    if let Some(t) = &temporal && temporal::showing_mv() {
         return Some((scene.view, t.motion.view));
     }
     let (p, mid, out) = (st.pipes.as_ref()?, texture(st.mid)?, texture(st.out)?);
     let f = f32::to_bits;
     if let Some(t) = &temporal {
-        // DLSS or XeSS into `mid`, then RCAS into `out` (neither sharpens by itself); without it, into `out`.
+        // DLSS, XeSS or FSR 3.1 into `mid`, then RCAS into `out` (neither sharpens by itself); without it, into `out`.
         let sharp = dlss_sharpness();
         let dst: &Texture = if sharp.is_some() { &*mid } else { &*out };
         let reset = t.reset || RESET.swap(false, Relaxed);
-        let used = if super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, reset) {
-            Some("DLSS")
-        } else {
-            super::xess::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, reset).then_some("XeSS")
-        };
+        let upscalers: [(&str, Evaluate); 3] = [("DLSS", &super::dlss::evaluate), ("XeSS", &super::xess::evaluate), ("FSR 3.1", &super::fsr3::evaluate)];
+        let used = upscalers.iter().find(|u| u.1(g, cmd, scene, t, dst, reset)).map(|u| u.0);
         if let Some(name) = used {
             path(&format!("{name} {}x{} -> {w}x{h} (depth {}x{}, motion {}x{})", scene.width, scene.height, t.depth.width, t.depth.height, t.motion.width, t.motion.height));
             super::encode::global_barrier(g, cmd); // its writes → RCAS / Roblox's final pass
@@ -260,7 +270,7 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     ];
     let mut rcas = [0u32; 16];
     rcas[0] = f((-sharpness()).exp2());
-    path(&format!("FSR 1 {}x{} -> {w}x{h}{}", scene.width, scene.height, if temporal.is_none() && MODE.load(Relaxed) == 0 && super::temporal::enabled() { " (no temporal inputs this frame)" } else { "" }));
+    path(&format!("FSR 1 {}x{} -> {w}x{h}{}", scene.width, scene.height, if temporal.is_none() && temporal_mode() && temporal::enabled() { " (no temporal inputs this frame)" } else { "" }));
     super::encode::global_barrier(g, cmd); // Roblox's scene writes → our reads
     dispatch(g, cmd, p, (p.easu, p.linear), scene, mid, &easu);
     super::encode::global_barrier(g, cmd);
@@ -313,4 +323,148 @@ pub fn seen(tex: Id, w: u32, h: u32) {
         }
         st.scene = retain(tex);
     }
+}
+
+/// An upscaler's `evaluate`: scene colour and inputs into the output texture, on a command buffer.
+type Evaluate<'a> = &'a dyn Fn(&Gpu, usize, &Texture, &Inputs, &Texture, bool) -> bool;
+
+/// `--xess`, `--fsr3`: with the upscaler that `switch` turns on, upscales a still, finely striped picture from 32 jittered half-size frames, with our jitter sign and with
+/// the opposite one, then the same picture moving, then see-through things in front of a moving one, and prints how far each result is from the picture drawn at full
+/// size (dB, higher is closer). Writes the first result to `out`.
+pub fn selftest(out_path: &str, switch: &CStr, ready: &dyn Fn(&Gpu) -> bool, evaluate: Evaluate) -> Result<(), String> {
+    unsafe {
+        for (k, v) in [(switch, c"1"), (c"STARLIGHT_METAL", c"1")] {
+            libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+        }
+        crate::appkit::sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"offscreen".as_ptr());
+        crate::appkit::sdl::SDL_Init(crate::appkit::sdl::INIT_VIDEO);
+    }
+    crate::shims::pthread::init_main_thread();
+    crate::objc::foundation::init();
+    let g = gpu::gpu();
+    if !ready(g) {
+        return Err("the upscaler did not load".into());
+    }
+    /// Reverse-Z, near 0.1, 16:9.
+    const CAMERA: [f32; 16] = [0.8, 0.0, 0.0, 0.0, 0.0, 1.42, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, -1.0, 0.0];
+    const W: u32 = 1280;
+    const H: u32 = 720;
+    let texture = |format, w, h| objects::texture(temporal::storage_texture(format, w, h)).ok_or("no texture");
+    let (color, depth, motion, out) = (texture(70, W / 2, H / 2)?, texture(55, W / 2, H / 2)?, texture(115, W / 2, H / 2)?, texture(70, W, H)?);
+    // Rings and slanted stripes; `x`, `y` in output pixels.
+    let picture = |x: f32, y: f32| -> [u8; 4] {
+        let rings = ((x - 640.0).hypot(y - 360.0) * 0.55).sin();
+        let stripes = (x * 0.35 + y * 0.9).sin();
+        [128.0 + 100.0 * rings, 128.0 + 100.0 * stripes, if (x as i32 / 40 + y as i32 / 40) % 2 == 0 { 60.0 } else { 200.0 }, 255.0].map(|v| v as u8)
+    };
+    let draw = |w: u32, h: u32, at: &dyn Fn(f32, f32) -> (f32, f32)| -> Vec<u8> {
+        (0..w * h).flat_map(|i| { let (x, y) = at((i % w) as f32 + 0.5, (i / w) as f32 + 0.5); picture(x, y) }).collect()
+    };
+    let half = |v: f32| -> u16 { if v == 0.0 { 0 } else { let b = v.to_bits(); ((b >> 16 & 0x8000) + (((b >> 23 & 0xff) + 15 - 127) << 10) + (b >> 13 & 0x3ff)) as u16 } };
+    let put = |t: &Texture, bytes: &[u8]| {
+        let r = objects::Region { x: 0, y: 0, z: 0, w: t.width as u64, h: t.height as u64, d: 1 };
+        super::encode::upload(g, t, r, 0, 0, bytes.as_ptr(), bytes.len() as u64 / t.height as u64, 0);
+    };
+    put(depth, &0.01f32.to_le_bytes().repeat((W * H / 4) as usize));
+    let b = objects::make_buffer(g, (W * H * 4) as u64, 0x2, true);
+    let read = || {
+        let region = BufferImageCopy {
+            image_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_extent: Extent3D { width: W, height: H, depth: 1 },
+            ..unsafe { std::mem::zeroed() }
+        };
+        super::encode::immediate(g, |cmd| call!(g.f, cmd_copy_image_to_buffer(cmd, out.image, 1, b.buf, 1, &region)));
+        unsafe { std::slice::from_raw_parts(b.ptr, (W * H * 4) as usize) }
+    };
+    for (what, sign, speed) in [("still", 1.0, 0.0), ("still, jitter flipped", -1.0, 0.0), ("moving", 1.0, 3.0), ("moving, motion flipped", 1.0, -3.0)] {
+        // The picture moves right by |speed| output pixels a frame; motion vectors: previous minus current, input pixels.
+        put(motion, &[half(-speed / 2.0), 0, 0, 0].map(u16::to_le_bytes).concat().repeat((W * H / 4) as usize));
+        for i in 0..32u32 {
+            let shift = f32::abs(speed) * i as f32;
+            let j = (temporal::halton(i + 1, 2) - 0.5, temporal::halton(i + 1, 3) - 0.5);
+            // The viewport shift moves the picture by +j, so the sample at a pixel shows what lies at -j.
+            put(color, &draw(W / 2, H / 2, &|x, y| ((x - j.0) * 2.0 - shift, (y - j.1) * 2.0)));
+            let mut ok = false;
+            super::encode::immediate(g, |cmd| ok = evaluate(g, cmd, color, &Inputs { depth, motion, jitter: (j.0 * sign, j.1 * sign), camera: CAMERA, reset: i == 0 }, out, i == 0));
+            if !ok {
+                return Err(format!("{what}: frame {i} failed"));
+            }
+        }
+        let got = read();
+        let want = draw(W, H, &|x, y| (x - f32::abs(speed) * 31.0, y));
+        let error: f64 = got.iter().zip(&want).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / got.len() as f64;
+        println!("{what}: {:.1} dB", 10.0 * (255.0f64.powi(2) / error).log10());
+        if what == "still" {
+            let rgb: Vec<u8> = got.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            std::fs::write(out_path, [format!("P6\n{W} {H}\n255\n").into_bytes(), rgb].concat()).map_err(|e| e.to_string())?;
+        }
+    }
+    // A see-through net of thin green lines (a texture with holes) or a green pane that almost keeps its place on the
+    // screen while the background slides past, as a hat on the player's head does. A pixel gets its motion and depth or
+    // the background's by air2spv's rule (`makeCoverage`).
+    put(depth, &0.001f32.to_le_bytes().repeat((W * H / 4) as usize));
+    let net = |x: f32, y: f32, n: f32, wide: f32| -> f32 {
+        let (x, y) = (x - 640.0 - 0.6 * n, y - 360.0 - 0.35 * n);
+        // `wide` pixels, filtered over 1.5 (what the texture's smaller copies hold); 0: the pane.
+        let line = |v: f32| ((wide + 1.5) / 3.0 - (v.rem_euclid(28.0) - 14.0).abs() / 1.5).clamp(0.0, (wide / 1.5).min(1.0));
+        if x.hypot(y) > 150.0 { 0.0 } else if wide == 0.0 { 0.2 } else { line(x * 0.94 + y * 0.34).max(line(y * 0.94 - x * 0.34)) }
+    };
+    let ground = |x: f32, y: f32| [(120.0, 0.11, 0.05), (110.0, 0.07, -0.13), (100.0, 0.02, 0.16)].map(|(c, u, v)| c + 40.0 * (x * u + y * v).sin());
+    let mix = |x: f32, y: f32, n: f32, wide: f32| -> (f32, [f32; 4]) {
+        let (a, c) = (net(x, y, n, wide), ground(x + SLIDE * n, y));
+        (a, [c[0] + (60.0 - c[0]) * a, c[1] + (255.0 - c[1]) * a, c[2] + (80.0 - c[2]) * a, 255.0])
+    };
+    const SLIDE: f32 = 4.0;
+    for (what, wide, follow) in [("net with the background's motion", 2.4, false), ("net", 2.4, true), ("faint net", 0.4, true), ("faint pane", 0.0, true)] {
+        for i in 0..32u32 {
+            let j = (temporal::halton(i + 1, 2) - 0.5, temporal::halton(i + 1, 3) - 0.5);
+            let (mut c, mut m, mut d) = (Vec::new(), Vec::new(), Vec::new());
+            for p in 0..W * H / 4 {
+                let at = |px: u32, py: u32| mix((px as f32 + 0.5 - j.0) * 2.0, (py as f32 + 0.5 - j.1) * 2.0, i as f32, wide);
+                let (px, py) = (p % (W / 2), p / (W / 2));
+                let (a, rgba) = at(px, py);
+                let own = follow && (a >= 0.3 || a >= 0.05 && (at(px ^ 1, py).0 - a).abs() + (at(px, py ^ 1).0 - a).abs() >= 0.25 * a);
+                c.extend(rgba.map(|v| v as u8));
+                m.extend((if own { [half(-0.3), half(-0.175), 0, 0] } else { [half(SLIDE / 2.0), 0, 0, 0] }).map(u16::to_le_bytes).as_flattened());
+                d.extend((if own { 0.01f32 } else { 0.001 }).to_le_bytes());
+            }
+            put(color, &c);
+            put(motion, &m);
+            put(depth, &d);
+            let mut ok = false;
+            super::encode::immediate(g, |cmd| ok = evaluate(g, cmd, color, &Inputs { depth, motion, jitter: j, camera: CAMERA, reset: i == 0 }, out, i == 0));
+            if !ok {
+                return Err(format!("{what}: frame {i} failed"));
+            }
+        }
+        let got = read();
+        let (mut error, mut n) = (0.0f64, 0u32);
+        for p in 0..W * H {
+            let (x, y) = ((p % W) as f32 + 0.5, (p / W) as f32 + 0.5);
+            let (a, want) = mix(x, y, 31.0, wide);
+            if (x - 658.6).hypot(y - 370.9) < 145.0 && a > 0.1 {
+                error += (0..3).map(|c| (got[p as usize * 4 + c] as f64 - want[c] as f64).powi(2)).sum::<f64>();
+                n += 3;
+            }
+        }
+        println!("{what}: {:.1} dB", 10.0 * (255.0f64.powi(2) * n as f64 / error).log10());
+    }
+    // Its price per frame at 1920x1080 from half size (which also sets the upscaler up again for a new size).
+    let (color, depth, motion, out) = (texture(70, 960, 540)?, texture(55, 960, 540)?, texture(115, 960, 540)?, texture(115, 1920, 1080)?);
+    let run = |n: u32| {
+        // One upscale per submission, as in a game: XeSS reuses its descriptor sets after a few frames.
+        let (mut cpu, start) = (std::time::Duration::ZERO, std::time::Instant::now());
+        for _ in 0..n {
+            super::encode::immediate(g, |cmd| {
+                let t = std::time::Instant::now();
+                evaluate(g, cmd, color, &Inputs { depth, motion, jitter: (0.0, 0.0), camera: CAMERA, reset: false }, out, false);
+                cpu += t.elapsed();
+            });
+        }
+        ((start.elapsed() - cpu).as_secs_f64() * 1e3 / n as f64, cpu.as_secs_f64() * 1e3 / n as f64)
+    };
+    run(20);
+    let (gpu_ms, cpu_ms) = run(200);
+    println!("1920x1080 from 960x540: {gpu_ms:.2} ms a frame on the GPU, {cpu_ms:.3} ms on the CPU");
+    Ok(())
 }

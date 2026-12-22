@@ -496,10 +496,10 @@ fn editor(config: &Config) -> Value {
                 download,
                 xess,
                 choice("upscaling.render_scale", "Render scale", "Renders the 3D scene smaller and upscales it: Quality 67 %, Balanced 58 %, Performance 50 %. Faster when the GPU is the limit; the UI stays sharp. Metal only.", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance")]),
-                choice("upscaling.upscaler", "Upscaler", &format!("For a scene below native. FSR 1 works on any GPU; DLSS needs an NVIDIA RTX GPU; XeSS suits Intel and other recent GPUs. Both replace Roblox's MSAA.{missing}"), &[("fsr1", "FSR 1"), ("dlss", "DLSS"), ("xess", "XeSS"), ("bilinear", "Bilinear")]),
-                number("upscaling.fsr_sharpness", "FSR sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
+                choice("upscaling.upscaler", "Upscaler", &format!("For a scene below native. FSR 1 and FSR 3.1 work on any GPU: FSR 1 costs least, FSR 3.1 builds up detail over several frames. DLSS needs an NVIDIA RTX GPU; XeSS suits Intel and other recent GPUs. FSR 3.1, DLSS and XeSS replace Roblox's MSAA.{missing}"), &[("fsr1", "FSR 1"), ("fsr3", "FSR 3.1"), ("dlss", "DLSS"), ("xess", "XeSS"), ("bilinear", "Bilinear")]),
+                number("upscaling.fsr_sharpness", "FSR 1 sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
                 choice("upscaling.dlss_preset", "DLSS model", "K: best quality. M: NVIDIA's pick for performance mode. Default: NVIDIA chooses.", &[("K", "K"), ("M", "M"), ("L", "L"), ("J", "J"), ("default", "Default")]),
-                number("upscaling.dlss_sharpness", "DLSS and XeSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
+                number("upscaling.dlss_sharpness", "FSR 3.1, DLSS and XeSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
             ]
         }),
         group("Overlay", vec![

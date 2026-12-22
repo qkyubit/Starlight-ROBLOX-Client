@@ -13,7 +13,13 @@
 // Binding map (descriptor set 0, one push-descriptor set): stage base 0 (vertex, compute) or 96 (fragment);
 // buffer i -> base+i, texture i -> base+32+i, sampler i -> base+64+i. Stage I/O: user(locnN) -> Location N,
 // vertex attribute N -> Location N, render target N -> Location N.
+//
+// Extra variants for the runtime's motion vectors: vertex shaders that place movable objects get <hash>.m.spv (only the
+// position, from this frame's object data and from last frame's) and <hash>.o.spv (the same added to all their outputs,
+// for see-through surfaces; see makeMotion); fragment shaders get <hash>.a.spv (only the opacity, see makeCoverage).
 
+#include "llvm/Analysis/VectorUtils.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
@@ -58,6 +64,9 @@ namespace {
 [[noreturn]] void fail(const std::string &msg) { throw std::runtime_error(msg); }
 
 enum Stage { Vertex, Fragment, Kernel };
+
+// The number goes up when the output changes, so the runtime (shaders.rs) translates again.
+constexpr const char *INDEX = "index-4.txt";
 
 // SPIR-V decoration numbers used in !spirv.Decorations.
 constexpr unsigned DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16, DecSample = 17,
@@ -129,6 +138,7 @@ class Translator {
 
   Stage stage = Vertex;
   bool writesDepth = false;
+  bool variant = false;            // unused inputs are dropped, buffer notes carry the size
   std::vector<std::string> notes;  // binding summary for the index file
 
  private:
@@ -142,6 +152,7 @@ class Translator {
   std::map<Value *, Value *> samplers;
 
   // ---- metadata helpers ----
+ public:
   static std::string str(const MDOperand &op) {
     if (auto *s = dyn_cast_or_null<MDString>(op.get())) return s->getString().str();
     return {};
@@ -149,6 +160,7 @@ class Translator {
   static int64_t num(const MDOperand &op) {
     return cast<ConstantInt>(cast<ConstantAsMetadata>(op.get())->getValue())->getSExtValue();
   }
+ public:
   static bool has(MDNode *n, const char *key) {
     for (const MDOperand &op : n->operands())
       if (str(op) == key) return true;
@@ -159,6 +171,7 @@ class Translator {
       if (str(n->getOperand(i)) == key) return num(n->getOperand(i + 1));
     return dflt;
   }
+ private:
   static std::string afterStr(MDNode *n, const char *key) {
     for (unsigned i = 0; i + 1 < n->getNumOperands(); i++)
       if (str(n->getOperand(i)) == key) return str(n->getOperand(i + 1));
@@ -204,6 +217,7 @@ class Translator {
     Argument *arg = entry->getArg(num(md->getOperand(0)));
     std::string kind = str(md->getOperand(1));
     Type *t = arg->getType();
+    if (variant && arg->use_empty()) return;
     auto builtin = [&](unsigned b) {
       arg->replaceAllUsesWith(B.CreateLoad(t, stageVar(t, true, {{DecBuiltIn, b}})));
     };
@@ -238,6 +252,7 @@ class Translator {
     std::string kind = str(md->getOperand(0));
     if (kind == "air.vertex_output") return decorations({{DecLocation, (unsigned)userLocation(md)}});
     if (kind == "air.position") return decorations({{DecBuiltIn, 0}});
+    if (kind == "starlight.cull") return decorations({{DecBuiltIn, 4}});  // CullDistance (makeMotion)
     if (kind == "air.point_size") return decorations({{DecBuiltIn, 1}});
     if (kind == "air.render_target") return decorations({{DecLocation, (unsigned)num(md->getOperand(1))}});
     if (kind == "air.depth") {
@@ -389,7 +404,7 @@ class Translator {
     bool writable = !uniform && !has(md, "air.read");
     Type *ht = TargetExtType::get(C, "spirv.VulkanBuffer", {elem}, {uniform ? 2u : 12u, writable ? 1u : 0u});
     Buf b{handle(B, ht, base + i, "b" + std::to_string(i)), uniform};
-    notes.push_back((uniform ? "u" : writable ? "w" : "r") + std::to_string(i));
+    notes.push_back((uniform ? "u" : writable ? "w" : "r") + std::to_string(i) + (variant ? ":" + std::to_string(size) : ""));
     walk(arg, B.getInt32(0), b);
     for (auto &[phi, op] : offPhis) {
       if (!phi->use_empty()) fail("buffer pointer phi still used");
@@ -866,8 +881,199 @@ std::vector<uint32_t> codegen(Module &m, Stage stage, const std::string &llPath)
 
 }  // namespace
 
-// Translate one metallib; returns false (after printing why) if it cannot be translated.
-bool translateOne(StringRef lib, long n, const char *hash, const std::string &out, bool writeLL) {
+// The entry point of a stage and its descriptions.
+struct Entry {
+  NamedMDNode *list;
+  Function *fn;
+  MDNode *outs, *ins;
+};
+bool entryOf(Module &M, const char *stage, Entry &e) {
+  e.list = M.getNamedMetadata(stage);
+  if (!e.list || e.list->getNumOperands() != 1) return false;
+  MDNode *n = e.list->getOperand(0);
+  e.fn = cast<Function>(cast<ValueAsMetadata>(n->getOperand(0))->getValue());
+  e.outs = cast<MDNode>(n->getOperand(1));
+  e.ins = cast<MDNode>(n->getOperand(2));
+  return true;
+}
+MDNode *node(LLVMContext &C, std::vector<Metadata *> ops) { return MDNode::get(C, ops); }
+Metadata *text(LLVMContext &C, const char *s) { return MDString::get(C, s); }
+Metadata *number(LLVMContext &C, uint64_t v) { return ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), v)); }
+
+// A new entry point that will call Roblox's, which gets inlined into it.
+Function *wrap(Module &M, Entry &e, Type *ret, std::vector<Type *> &params) {
+  std::string name = e.fn->getName().str();
+  e.fn->setName(name + ".body");
+  e.fn->setLinkage(GlobalValue::InternalLinkage);
+  e.fn->removeFnAttr(Attribute::NoInline);
+  e.fn->removeFnAttr(Attribute::OptimizeNone);
+  e.fn->addFnAttr(Attribute::AlwaysInline);
+  auto *fn = Function::Create(FunctionType::get(ret, params, false), GlobalValue::ExternalLinkage, name, M);
+  fn->addFnAttr(Attribute::NoUnwind);
+  return fn;
+}
+// Makes `fn` the entry point, inlines Roblox's code and drops what no output needs.
+void finishWrap(Module &M, Entry &e, Function *fn, std::vector<Metadata *> outs, std::vector<Metadata *> ins) {
+  LLVMContext &C = M.getContext();
+  e.list->clearOperands();
+  e.list->addOperand(node(C, {ValueAsMetadata::get(fn), node(C, outs), node(C, ins)}));
+  for (Function &f : M)
+    if (f.isDeclaration() && f.getName().starts_with("air.") && f.onlyReadsMemory()) f.addFnAttr(Attribute::WillReturn), f.addFnAttr(Attribute::NoUnwind);
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager cam;
+  ModuleAnalysisManager mam;
+  PassBuilder pb;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cam, mam);
+  ModulePassManager mpm;
+  if (auto err = pb.parsePassPipeline(mpm, "always-inline,globaldce,function(sroa,early-cse,adce)")) fail(toString(std::move(err)));
+  mpm.run(M, mam);
+}
+
+// Where the fragment shader of a see-through surface finds both positions (Roblox's varyings end at 11).
+constexpr const char *NOW = "user(locn14)", *LAST = "user(locn15)";
+
+// Turns a vertex shader that places objects into a motion variant (false if it places none): Roblox's code runs twice,
+// the second time reading the buffers that hold the object's place (slot 1 bones, instances or bone indices; 9 instance
+// data; 10 bones) from slots 192 + n, where the runtime puts last frame's. `full`: Roblox's own outputs, then both
+// positions. Otherwise only the position, both positions as varyings 0 and 1, and a cull distance that drops triangles
+// whose corners all stayed where they were (the camera's own motion is known without them).
+bool makeMotion(Module &M, bool full) {
+  LLVMContext &C = M.getContext();
+  Entry e;
+  if (!entryOf(M, "air.vertex", e)) return false;
+  int position = -1;
+  for (unsigned i = 0; i < e.outs->getNumOperands(); i++)
+    if (Translator::str(cast<MDNode>(e.outs->getOperand(i))->getOperand(0)) == "air.position") position = i;
+  std::vector<Type *> params(e.fn->getFunctionType()->params());
+  std::vector<Metadata *> inputs(e.ins->op_begin(), e.ins->op_end());
+  std::map<unsigned, unsigned> swap;  // original argument -> last frame's
+  for (const MDOperand &op : e.ins->operands()) {
+    auto *md = cast<MDNode>(op);
+    if (Translator::str(md->getOperand(1)) != "air.buffer") continue;
+    int64_t slot = Translator::after(md, "air.location_index"), size = Translator::after(md, "air.arg_type_size");
+    bool places = (slot == 1 && (size == 3456 || size == 8176 || size == 1152)) || (slot == 9 && size == 112) ||
+                  (slot == 10 && (size == 3456 || size == 48));
+    if (!places) continue;
+    std::vector<Metadata *> ops(md->op_begin(), md->op_end());
+    ops[0] = number(C, params.size());
+    for (size_t i = 0; i + 1 < ops.size(); i++)
+      if (Translator::str(md->getOperand(i)) == "air.location_index") ops[i + 1] = number(C, 192 + slot);
+    unsigned arg = Translator::num(md->getOperand(0));
+    swap[arg] = params.size();
+    params.push_back(params[arg]);
+    inputs.push_back(node(C, ops));
+  }
+  if (swap.empty() || position < 0) return false;
+
+  Type *f32 = Type::getFloatTy(C), *v4 = FixedVectorType::get(f32, 4), *own = e.fn->getReturnType();
+  auto *ownStruct = dyn_cast<StructType>(own);
+  std::vector<Type *> fields;
+  std::vector<Metadata *> outputs;
+  if (full) {
+    if (ownStruct) fields.assign(ownStruct->element_begin(), ownStruct->element_end());
+    else fields.push_back(own);
+    outputs.assign(e.outs->op_begin(), e.outs->op_end());
+  } else {
+    fields.push_back(v4);
+    outputs.push_back(node(C, {text(C, "air.position")}));
+  }
+  unsigned extra = fields.size();
+  for (const char *where : {full ? NOW : "user(locn0)", full ? LAST : "user(locn1)"}) {
+    fields.push_back(v4);
+    outputs.push_back(node(C, {text(C, "air.vertex_output"), text(C, where)}));
+  }
+  if (!full) {
+    fields.push_back(ArrayType::get(f32, 1));
+    outputs.push_back(node(C, {text(C, "starlight.cull")}));
+  }
+  auto *ret = StructType::get(C, fields);
+  Function *orig = e.fn, *fn = wrap(M, e, ret, params);
+  IRBuilder<> B(BasicBlock::Create(C, "entry", fn));
+  Value *result[2], *pos[2];
+  for (unsigned run = 0; run < 2; run++) {
+    std::vector<Value *> args;
+    for (unsigned i = 0; i < orig->arg_size(); i++) args.push_back(fn->getArg(run && swap.count(i) ? swap[i] : i));
+    result[run] = B.CreateCall(orig, args);
+    pos[run] = ownStruct ? B.CreateExtractValue(result[run], position) : result[run];
+  }
+  Value *v = PoisonValue::get(ret);
+  for (unsigned i = 0; i < extra; i++)
+    v = B.CreateInsertValue(v, !full ? pos[0] : ownStruct ? B.CreateExtractValue(result[0], i) : result[0], i);
+  v = B.CreateInsertValue(v, pos[0], extra);
+  v = B.CreateInsertValue(v, pos[1], extra + 1);
+  if (!full) {
+    // Moved: more than 1e-5 of the screen in x or y (an 85th of a pixel at 1707).
+    Value *w = B.CreateExtractElement(pos[0], 3), *w1 = B.CreateExtractElement(pos[1], 3);
+    Value *moved = B.getFalse();
+    for (unsigned i = 0; i < 2; i++) {
+      Value *a = B.CreateFMul(B.CreateExtractElement(pos[0], i), w1), *b = B.CreateFMul(B.CreateExtractElement(pos[1], i), w);
+      Value *d = B.CreateUnaryIntrinsic(Intrinsic::fabs, B.CreateFSub(a, b));
+      Value *limit = B.CreateUnaryIntrinsic(Intrinsic::fabs, B.CreateFMul(B.CreateFMul(w, w1), ConstantFP::get(f32, 1e-5)));
+      moved = B.CreateOr(moved, B.CreateFCmpOGT(d, limit));
+    }
+    v = B.CreateInsertValue(v, B.CreateSelect(moved, ConstantFP::get(f32, 1.0), ConstantFP::get(f32, -1.0)), {extra + 2, 0});
+  }
+  B.CreateRet(v);
+  finishWrap(M, e, fn, outputs, inputs);
+  // A constant depth: a flat helper pass, with no place in the world to follow.
+  Value *at = FindInsertedValue(cast<ReturnInst>(fn->back().getTerminator())->getReturnValue(), extra);
+  Value *z = at ? findScalarElement(at, 2) : nullptr;
+  return !z || !isa<Constant>(z);
+}
+
+// Turns a fragment shader into one for the motion of see-through surfaces: where the surface is what the eye follows, it
+// writes where that was last frame (x, y, z over w) and its depth now; elsewhere nothing. That is where Roblox's colour is
+// at least 30 % opaque, or at least 5 % and changing by a quarter from pixel to pixel: thin lines seen from afar are faint
+// everywhere. Evenly faint surfaces (glass) leave the motion to what is behind them (`upscale::selftest` measures both).
+bool makeCoverage(Module &M) {
+  LLVMContext &C = M.getContext();
+  Entry e;
+  if (!entryOf(M, "air.fragment", e)) return false;
+  int color = -1;
+  for (unsigned i = 0; i < e.outs->getNumOperands(); i++) {
+    auto *o = cast<MDNode>(e.outs->getOperand(i));
+    if (Translator::str(o->getOperand(0)) == "air.render_target" && Translator::num(o->getOperand(1)) == 0) color = i;
+  }
+  Type *f32 = Type::getFloatTy(C), *v4 = FixedVectorType::get(f32, 4), *own = e.fn->getReturnType();
+  if (color < 0 || (own->isStructTy() ? own->getStructElementType(color) : own) != v4) return false;
+  std::vector<Type *> params(e.fn->getFunctionType()->params());
+  std::vector<Metadata *> inputs(e.ins->op_begin(), e.ins->op_end());
+  for (const char *where : {NOW, LAST}) {
+    inputs.push_back(node(C, {number(C, params.size()), text(C, "air.fragment_input"), text(C, where)}));
+    params.push_back(v4);
+  }
+  Function *orig = e.fn, *fn = wrap(M, e, StructType::get(C, ArrayRef<Type *>(v4)), params);
+  IRBuilder<> B(BasicBlock::Create(C, "entry", fn));
+  std::vector<Value *> args;
+  for (unsigned i = 0; i < orig->arg_size(); i++) args.push_back(fn->getArg(i));
+  Value *now = fn->getArg(orig->arg_size()), *last = fn->getArg(orig->arg_size() + 1);
+  Value *r = B.CreateCall(orig, args);
+  Value *alpha = B.CreateExtractElement(own->isStructTy() ? B.CreateExtractValue(r, color) : r, 3);
+  Value *w = B.CreateExtractElement(last, 3);
+  Value *change = B.CreateCall(M.getOrInsertFunction("air.fwidth.f32", f32, f32), {alpha});
+  Value *fine = B.CreateAnd(B.CreateFCmpOGE(alpha, ConstantFP::get(f32, 0.05)), B.CreateFCmpOGE(change, B.CreateFMul(alpha, ConstantFP::get(f32, 0.25))));
+  Value *seen = B.CreateAnd(B.CreateOr(B.CreateFCmpOGE(alpha, ConstantFP::get(f32, 0.3)), fine), B.CreateFCmpOGT(w, ConstantFP::get(f32, 0.0)));
+  auto *hide = BasicBlock::Create(C, "hide", fn), *done = BasicBlock::Create(C, "done", fn);
+  B.CreateCondBr(seen, done, hide);
+  B.SetInsertPoint(hide);
+  B.CreateCall(M.getOrInsertFunction("air.discard_fragment", Type::getVoidTy(C)));
+  B.CreateBr(done);
+  B.SetInsertPoint(done);
+  Value *v = PoisonValue::get(v4);
+  for (unsigned i = 0; i < 3; i++) v = B.CreateInsertElement(v, B.CreateFDiv(B.CreateExtractElement(last, i), w), i);
+  v = B.CreateInsertElement(v, B.CreateFDiv(B.CreateExtractElement(now, 2), B.CreateExtractElement(now, 3)), 3);
+  B.CreateRet(B.CreateInsertValue(PoisonValue::get(fn->getReturnType()), v, 0));
+  finishWrap(M, e, fn, {node(C, {text(C, "air.render_target"), number(C, 0), number(C, 0)})}, inputs);
+  return true;
+}
+
+// Translate one metallib, or a variant of it ('m', 'o', 'a'; 0: itself); false (after printing why) if it cannot be translated.
+bool translateOne(StringRef lib, long n, const char *hash, const std::string &out, bool writeLL, char variant) {
   try {
     size_t w = lib.find(StringRef("\xde\xc0\x17\x0b", 4));
     if (w == StringRef::npos) fail("no bitcode wrapper");
@@ -876,12 +1082,15 @@ bool translateOne(StringRef lib, long n, const char *hash, const std::string &ou
     LLVMContext ctx;
     auto mod = parseBitcodeFile(MemoryBufferRef(lib.substr(w + hdr[2], hdr[3]), "air"), ctx);
     if (!mod) fail(toString(mod.takeError()));
+    if (variant && !(variant == 'a' ? makeCoverage(**mod) : makeMotion(**mod, variant == 'o'))) return true;
+    std::string file = out + "/" + hash + (variant ? std::string(".") + variant : "");
     Translator t(**mod);
+    t.variant = variant;
     t.run();
     std::string verr;
     raw_string_ostream vs(verr);
     if (verifyModule(**mod, &vs)) fail("verifier: " + verr.substr(0, 300));
-    std::vector<uint32_t> spv = codegen(**mod, t.stage, writeLL ? out + "/" + hash + ".ll" : "");
+    std::vector<uint32_t> spv = codegen(**mod, t.stage, writeLL ? file + ".ll" : "");
     patchMultisampleFetch(spv);
     placeSelectionMerges(spv);
     if (t.writesDepth) addDepthReplacing(spv);
@@ -901,19 +1110,20 @@ bool translateOne(StringRef lib, long n, const char *hash, const std::string &ou
       spv.swap(optimized);
     }
     dropUnusedInt8(spv);
+    if (variant == 'm') spv.insert(spv.begin() + 5, {(2u << 16) | 17u, 33u});  // OpCapability CullDistance
     spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
     tools.SetMessageConsumer(consumer);
     if (!tools.Validate(spv)) fail("invalid SPIR-V: " + msgs.substr(0, 400));
-    std::ofstream(out + "/" + hash + ".spv", std::ios::binary).write((const char *)spv.data(), spv.size() * 4);
-    std::string line = std::string(hash) + ' ' + std::to_string(n) + ' ' + "vfc"[t.stage];
+    std::ofstream(file + ".spv", std::ios::binary).write((const char *)spv.data(), spv.size() * 4);
+    std::string line = std::string(hash) + ' ' + std::to_string(n) + ' ' + (variant ? variant : "vfc"[t.stage]);
     for (auto &s : t.notes) line += ' ' + s;
     line += '\n';
-    int fd = open((out + "/index.txt").c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
-    if (fd < 0 || write(fd, line.data(), line.size()) != (ssize_t)line.size()) fail("cannot write index.txt");
+    int fd = open((out + "/" + INDEX).c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (fd < 0 || write(fd, line.data(), line.size()) != (ssize_t)line.size()) fail("cannot write the index");
     close(fd);
     return true;
   } catch (std::exception &e) {
-    fprintf(stderr, "%ld %s: %s\n", n, hash, e.what());
+    fprintf(stderr, "%ld %s %c: %s\n", n, hash, variant ? variant : ' ', e.what());
     return false;
   }
 }
@@ -946,7 +1156,7 @@ int main(int argc, char **argv) {
   }
   StringRef d = (*pack)->getBuffer();
   std::string out = argv[2];
-  unlink((out + "/index.txt").c_str());
+  unlink((out + "/" + INDEX).c_str());
   // One child process per shader: parallel, and a crash in the backend costs only that shader.
   std::map<pid_t, std::pair<long, std::string>> running;
   int ok = 0, failed = 0;
@@ -973,7 +1183,12 @@ int main(int argc, char **argv) {
     while ((long)running.size() >= jobs) reap();
     fflush(stderr);
     pid_t pid = fork();
-    if (pid == 0) _exit(translateOne(lib, n, hash, out, writeLL) ? 0 : 1);
+    if (pid == 0) {
+      bool done = translateOne(lib, n, hash, out, writeLL, 0);
+      // Extras: without them an object keeps the camera's motion.
+      for (char variant : {'m', 'o', 'a'}) translateOne(lib, n, hash, out, writeLL, variant);
+      _exit(done ? 0 : 1);
+    }
     running[pid] = {n, hash};
   }
   while (!running.empty()) reap();
