@@ -41,6 +41,8 @@ struct State {
     cached: [Option<Raster>; 2],
     /// Present times of the last second (stats only).
     frames: std::collections::VecDeque<Instant>,
+    /// The same for the pictures the window got: twice as many with frame generation, else empty.
+    shown: std::collections::VecDeque<Instant>,
     /// Stats rows (label, value) and when they were last rebuilt.
     rows: Vec<(String, String)>,
     rows_at: Option<Instant>,
@@ -50,7 +52,7 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    toast: None, generation: 0, cached: [None, None], frames: std::collections::VecDeque::new(), rows: Vec::new(),
+    toast: None, generation: 0, cached: [None, None], frames: std::collections::VecDeque::new(), shown: std::collections::VecDeque::new(), rows: Vec::new(),
     rows_at: None, ping: None, server: None,
 });
 /// Hidden with the hotkey (`STARLIGHT_OVERLAY_KEY`, default F7): nothing is drawn, toasts included.
@@ -76,11 +78,19 @@ pub fn frame() {
     if stats_wanted().is_empty() || !VISIBLE.load(Relaxed) {
         return;
     }
+    tick(&mut STATE.lock().unwrap().frames);
+}
+/// With frame generation: called for every picture the window gets.
+pub fn shown() {
+    if !stats_wanted().is_empty() && VISIBLE.load(Relaxed) {
+        tick(&mut STATE.lock().unwrap().shown);
+    }
+}
+fn tick(times: &mut std::collections::VecDeque<Instant>) {
     let now = Instant::now();
-    let mut s = STATE.lock().unwrap();
-    s.frames.push_back(now);
-    while s.frames.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
-        s.frames.pop_front();
+    times.push_back(now);
+    while times.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
+        times.pop_front();
     }
 }
 
@@ -119,6 +129,12 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
         }
         return true;
     }
+    // F10, likewise: frame generation on or off.
+    if cfg!(feature = "dev") && scancode == 67 && held == 0 && crate::metal::debug() && let Some(on) = (if down { crate::metal::toggle_frame_generation() } else { None }) {
+        eprintln!("starlight-rt: frame generation {}", if on { "on" } else { "off" });
+        toast(if on { "Frame generation on" } else { "Frame generation off" }, 3.0);
+        return true;
+    }
     if !is(keys[0]) {
         return false;
     }
@@ -126,6 +142,7 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
         let shown = !VISIBLE.fetch_xor(true, Relaxed);
         let mut s = STATE.lock().unwrap();
         s.frames.clear();
+        s.shown.clear();
         s.rows_at = None;
         drop(s);
         eprintln!("starlight-rt: overlay {}", if shown { "shown" } else { "hidden" });
@@ -326,14 +343,17 @@ fn cached(s: &mut State, slot: usize, w: u32, h: u32, render: impl FnOnce(u64) -
 }
 
 fn stats_rows(s: &State) -> Vec<(String, String)> {
-    let n = s.frames.len();
-    let span = match (s.frames.front(), s.frames.back()) {
-        (Some(a), Some(b)) if n > 1 => b.duration_since(*a).as_secs_f64(),
-        _ => 0.0,
+    let count = |times: &std::collections::VecDeque<Instant>| match (times.front(), times.back()) {
+        (Some(a), Some(b)) if times.len() > 1 => (times.len(), b.duration_since(*a).as_secs_f64()),
+        _ => (0, 0.0),
     };
+    let ((n, span), (all, all_span)) = (count(&s.frames), count(&s.shown));
     let mut rows = Vec::new();
     for want in stats_wanted() {
         let row = match want.as_str() {
+            // Frame generation: what Roblox draws, then what the screen gets.
+            "fps" if span > 0.0 && all as f64 > n as f64 * 1.2 && s.shown.back().is_some_and(|t| t.elapsed() < Duration::from_millis(500)) =>
+                ("FPS", format!("{:.0} / {:.0}", (n - 1) as f64 / span, (all - 1) as f64 / all_span)),
             "fps" => ("FPS", if span > 0.0 { format!("{:.0}", (n - 1) as f64 / span) } else { "…".into() }),
             "frametime" => ("Frame", if span > 0.0 { format!("{:.2} ms", span * 1000.0 / (n - 1) as f64) } else { "…".into() }),
             "ping" => ("Ping", s.ping.map_or("…".into(), |p| format!("{p} ms"))),

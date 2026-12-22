@@ -1164,12 +1164,16 @@ extern "C" fn screen_description(_this: Id, _: Sel) -> Id {
 /// --no-fps-cap reports a high rate to lift that pacing (with vsync off, nothing else limits it).
 pub fn refresh_rate() -> f64 {
     static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    if let Some(hz) = *OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_DISPLAY_HZ").ok().and_then(|v| v.parse().ok()).filter(|&v: &f64| v > 0.0)) {
+    let made = crate::metal::framegen::on();
+    if let Some(hz) = *OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_DISPLAY_HZ").ok().and_then(|v| v.parse().ok()).filter(|&v: &f64| v > 0.0))
+        && !made
+    {
         return hz;
     }
     let mode = unsafe { sdl::SDL_GetCurrentDisplayMode(sdl::SDL_GetPrimaryDisplay()) };
     let hz = if mode.is_null() { 0.0 } else { f64::from(unsafe { *(mode.add(20) as *const f32) }) };
-    if hz > 0.0 { hz } else { 60.0 }
+    // Frame generation fills in every other refresh, so Roblox draws for a screen half as fast (whatever the override says).
+    (if hz > 0.0 { hz } else { 60.0 }) / if made { 2.0 } else { 1.0 }
 }
 extern "C" fn screen_max_fps(_this: Id, _: Sel) -> isize {
     refresh_rate().round() as isize

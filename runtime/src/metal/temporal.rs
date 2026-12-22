@@ -147,7 +147,7 @@ pub fn inverse(m: &[f32; 16]) -> Option<[f32; 16]> {
     (det.abs() > 1e-30).then(|| inv.map(|x| (x / det) as f32))
 }
 
-fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     std::array::from_fn(|k| (0..4).map(|j| a[k / 4 * 4 + j] * b[j * 4 + k % 4]).sum())
 }
 
@@ -251,6 +251,12 @@ pub fn inputs() -> Option<Inputs> {
     }
     let (depth, motion) = (texture(st.depth_copy)?, texture(st.mv)?);
     Some(Inputs { depth, motion, jitter: st.jitter, camera: st.vp, reset: st.prev.is_none() || st.frame != frame() })
+}
+
+/// Last frame's camera, if this frame follows on it. None: this frame has no camera of its own (menus).
+pub fn previous_camera() -> Option<Option<[f32; 16]>> {
+    let st = STATE.lock().unwrap();
+    (st.frame == frame()).then_some(st.prev)
 }
 
 fn motion_frame(st: &State) -> Option<super::motion::Frame<'_>> {

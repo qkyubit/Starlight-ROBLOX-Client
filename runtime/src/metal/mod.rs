@@ -5,12 +5,14 @@ pub mod dlss;
 pub mod effects;
 mod encode;
 mod format;
+pub mod framegen;
 pub mod fsr3;
 pub mod motion;
 mod gpu;
 mod layer;
 mod objects;
 mod overlay;
+mod pacer;
 mod pipeline;
 mod shaders;
 mod temporal;
@@ -33,6 +35,7 @@ pub fn device() -> Id {
         gpu::gpu();
         fsr3::start();
         effects::start();
+        framegen::start();
         create_instance(class_named("StarlightMTLDevice").unwrap())
     })
 }
@@ -88,6 +91,10 @@ pub fn layer_attached(layer: Id, view: Id) {
 /// Returns the new mode's name.
 pub fn cycle_upscaler() -> &'static str {
     upscale::cycle()
+}
+/// Debug key: frame generation on or off, to compare. None when it is not in use.
+pub fn toggle_frame_generation() -> Option<bool> {
+    framegen::enabled().then(framegen::toggle)
 }
 pub fn overlay_forget(slot: usize) {
     overlay::forget(slot);

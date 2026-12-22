@@ -180,11 +180,12 @@ fn main() -> ExitCode {
         ["--binds", path] if cfg!(feature = "dev") => binds(path),
         ["--load", path] if cfg!(feature = "dev") => report(path),
         ["--webview", url] if cfg!(feature = "dev") => appkit::webview::selftest(url),
-        [upscaler @ ("--xess" | "--fsr3" | "--dlss"), out] if cfg!(feature = "dev") => {
+        [upscaler @ ("--xess" | "--fsr3" | "--dlss" | "--framegen"), out] if cfg!(feature = "dev") => {
             fault::install();
             let r = match upscaler {
                 "--xess" => metal::xess::selftest(out),
                 "--dlss" => metal::dlss::selftest(out),
+                "--framegen" => metal::framegen::selftest(out),
                 _ => metal::fsr3::selftest(out),
             };
             if let Err(e) = &r {

@@ -25,6 +25,8 @@ pub struct Gpu {
     /// Shaders can drop whole triangles (`motion`).
     pub cull_distance: bool,
     queue_lock: Mutex<()>,
+    /// A second queue for `pacer`, and its lock (only with frame generation, and where the GPU has one).
+    paced: Option<(usize, Mutex<()>)>,
     timeline: u64,
     /// Last value handed to a submission.
     submitted: AtomicU64,
@@ -144,9 +146,11 @@ impl Gpu {
             ext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
         }
         more_dev.extend(super::xess::device_extensions(instance, phys));
+        more_dev.extend(super::dlss::frame_generation_extensions(instance, phys));
         for e in more_dev {
             let name = unsafe { CStr::from_ptr(e) };
-            if has(name) && !ext.iter().any(|&x| unsafe { CStr::from_ptr(x) } == name) {
+            // NGX also names the old form of a feature every device has since Vulkan 1.2: the two exclude each other.
+            if has(name) && name != c"VK_EXT_buffer_device_address" && !ext.iter().any(|&x| unsafe { CStr::from_ptr(x) } == name) {
                 ext.push(e);
             }
         }
@@ -181,8 +185,9 @@ impl Gpu {
             v13.p_next = if eds3 { (&mut e3 as *mut PhysicalDeviceExtendedDynamicState3FeaturesEXT).cast() } else { std::ptr::null_mut() };
         }
 
-        let prio = 1.0f32;
-        let qci = DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: &prio, ..Default::default() };
+        let prio = [1.0f32; 2];
+        let queues = if super::framegen::enabled() { qf[family as usize].queue_count.min(2) } else { 1 };
+        let qci = DeviceQueueCreateInfo { queue_family_index: family, queue_count: queues, p_queue_priorities: prio.as_ptr(), ..Default::default() };
         let dci = DeviceCreateInfo {
             p_next: super::xess::device_features(instance, phys, (&raw const f2).cast()),
             queue_create_info_count: 1,
@@ -200,6 +205,11 @@ impl Gpu {
         });
         let mut queue = 0;
         call!(f, get_device_queue(device, family, 0, &mut queue));
+        let paced = (queues == 2).then(|| {
+            let mut q = 0;
+            call!(f, get_device_queue(device, family, 1, &mut q));
+            (q, Mutex::new(()))
+        });
 
         let ty = SemaphoreTypeCreateInfo { semaphore_type: 1, initial_value: 0, ..Default::default() };
         let sci = SemaphoreCreateInfo { p_next: (&ty as *const SemaphoreTypeCreateInfo).cast(), ..Default::default() };
@@ -209,7 +219,7 @@ impl Gpu {
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
         eprintln!("starlight-rt: Metal on Vulkan: {name} (host image copy {host_image_copy}, dynamic state 3 {eds3}{})",
                   if validate { ", validation on" } else { "" });
-        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, half_float: v12.shader_float16 != 0 && want.shader_int16 != 0, cull_distance: want.shader_cull_distance != 0, queue_lock: Mutex::new(()),
+        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, half_float: v12.shader_float16 != 0 && want.shader_int16 != 0, cull_distance: want.shader_cull_distance != 0, queue_lock: Mutex::new(()), paced,
                  timeline, submitted: AtomicU64::new(0), waiting: Mutex::new(BTreeMap::new()), wake: Condvar::new(),
                  open: Mutex::new(std::collections::HashMap::new()) })
     }
@@ -290,6 +300,37 @@ impl Gpu {
         f(self.queue)
     }
 
+    /// The queue `pacer` presents on: its own, else the shared one.
+    pub fn with_paced_queue<R>(&self, f: impl FnOnce(usize) -> R) -> R {
+        let Some((queue, lock)) = &self.paced else { return self.with_queue(f) };
+        let _q = lock.lock().unwrap();
+        f(*queue)
+    }
+
+    /// Submits a command buffer of `pacer`; semaphores with their values (0 for binary ones).
+    pub fn submit_paced(&self, cmd: usize, wait: &[(u64, u64)], signal: &[(u64, u64)]) {
+        let list = |l: &[(u64, u64)]| -> Vec<SemaphoreSubmitInfo> { l.iter().map(|&(semaphore, value)| SemaphoreSubmitInfo { semaphore, value, stage_mask: STAGE_ALL_COMMANDS, ..Default::default() }).collect() };
+        let (waits, signals) = (list(wait), list(signal));
+        let cb = CommandBufferSubmitInfo { command_buffer: cmd, ..Default::default() };
+        let si = SubmitInfo2 { wait_semaphore_info_count: waits.len() as u32, p_wait_semaphore_infos: waits.as_ptr(), command_buffer_info_count: 1, p_command_buffer_infos: &cb,
+                               signal_semaphore_info_count: signals.len() as u32, p_signal_semaphore_infos: signals.as_ptr(), ..Default::default() };
+        let r = self.with_paced_queue(|q| call!(self.f, queue_submit2(q, 1, &si, 0)));
+        if r != 0 {
+            panic!("starlight-rt: vkQueueSubmit2 failed ({}) — device lost?", r as i32);
+        }
+    }
+
+    pub fn timeline(&self) -> u64 {
+        self.timeline
+    }
+
+    /// Waits until the GPU has nothing left to do, presents included.
+    pub fn idle(&self) {
+        let _q = self.queue_lock.lock().unwrap();
+        let _p = self.paced.as_ref().map(|p| p.1.lock().unwrap());
+        call!(self.f, device_wait_idle(self.device));
+    }
+
     pub fn completed(&self) -> u64 {
         let mut v = 0;
         call!(self.f, get_semaphore_counter_value(self.device, self.timeline, &mut v));
@@ -302,8 +343,12 @@ impl Gpu {
     }
 
     pub fn wait(&self, value: u64) {
+        self.wait_for(value, u64::MAX);
+    }
+    /// The same for at most `ns`: 0 done, 2 (VK_TIMEOUT) not yet.
+    fn wait_for(&self, value: u64, ns: u64) -> i32 {
         let wi = SemaphoreWaitInfo { semaphore_count: 1, p_semaphores: &self.timeline, p_values: &value, ..Default::default() };
-        call!(self.f, wait_semaphores(self.device, &wi, u64::MAX));
+        call!(self.f, wait_semaphores(self.device, &wi, ns)) as i32
     }
 
     /// Runs `f` on the completion thread once `value` has completed.
@@ -333,6 +378,53 @@ impl Gpu {
     }
 }
 
+/// Debug (`STARLIGHT_DEBUG_METAL`): before each step the GPU notes in host memory that it starts it, which names the step
+/// that hangs. One lane per queue.
+pub mod marks {
+    use super::*;
+    use std::collections::VecDeque;
+    type Names = (u32, VecDeque<(u32, String)>);
+    static NAMES: Mutex<Names> = Mutex::new((0, VecDeque::new()));
+    /// The notes' buffer and its mapping; it stays for good.
+    static NOTES: OnceLock<(u64, usize)> = OnceLock::new();
+    pub const GAME: u64 = 0;
+    pub const PACER: u64 = 4;
+
+    /// Outside a render pass only.
+    pub fn step(g: &Gpu, cmd: usize, lane: u64, name: impl FnOnce() -> String) {
+        if !super::super::objects::debug() {
+            return;
+        }
+        let notes = NOTES.get_or_init(|| {
+            let b = std::mem::ManuallyDrop::new(super::super::objects::make_buffer(g, 64, 0x2, true));
+            (b.buf, b.ptr as usize)
+        });
+        let id = {
+            let mut n = NAMES.lock().unwrap();
+            n.0 = n.0.wrapping_add(1);
+            let id = n.0;
+            n.1.push_back((id, name()));
+            if n.1.len() > 20_000 {
+                n.1.pop_front();
+            }
+            id
+        };
+        super::super::encode::global_barrier(g, cmd); // everything before is done
+        call!(g.f, cmd_fill_buffer(cmd, notes.0, lane, 4, id));
+        super::super::encode::global_barrier(g, cmd);
+    }
+
+    pub fn last() -> String {
+        let Some(notes) = NOTES.get() else { return "STARLIGHT_DEBUG_METAL=1 names the step.".into() };
+        let names = NAMES.lock().unwrap();
+        let name = |lane: u64| {
+            let id = unsafe { ((notes.1 + lane as usize) as *const u32).read_volatile() };
+            names.1.iter().find(|n| n.0 == id).map_or("none".into(), |n| format!("{} (#{id} of {})", n.1, names.0))
+        };
+        format!("Last step it started: {}; for the window: {}", name(GAME), name(PACER))
+    }
+}
+
 fn completion_thread() {
     // Completed handlers are guest blocks: this host thread needs guest thread state (%gs).
     crate::shims::pthread::adopt_current();
@@ -347,7 +439,13 @@ fn completion_thread() {
                 }
             }
         };
-        g.wait(next);
+        // No job takes seconds: the GPU hangs. Nothing can be saved then, but the log should say where.
+        let mut told = false;
+        while g.wait_for(next, 5_000_000_000) == 2 {
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("starlight-rt: the GPU has stopped: job {next} is not done after 5 s. {}", marks::last());
+            }
+        }
         let done = g.completed();
         let ready: Vec<Box<dyn FnOnce() + Send>> = {
             let mut w = g.waiting.lock().unwrap();

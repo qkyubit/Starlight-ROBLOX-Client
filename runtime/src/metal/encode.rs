@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 static POOLS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 
-fn take_pool(g: &Gpu) -> (u64, usize) {
+pub fn take_pool(g: &Gpu) -> (u64, usize) {
     if let Some(p) = POOLS.lock().unwrap().pop() {
         return p;
     }
@@ -28,11 +28,11 @@ fn take_pool(g: &Gpu) -> (u64, usize) {
     gpu::check("vkAllocateCommandBuffers", call!(g.f, allocate_command_buffers(g.device, &ai, &mut cmd))).unwrap();
     (pool, cmd)
 }
-fn give_pool(g: &Gpu, p: (u64, usize)) {
+pub fn give_pool(g: &Gpu, p: (u64, usize)) {
     call!(g.f, reset_command_pool(g.device, p.0, 0));
     POOLS.lock().unwrap().push(p);
 }
-fn begin(g: &Gpu, cmd: usize) {
+pub fn begin(g: &Gpu, cmd: usize) {
     let bi = CommandBufferBeginInfo { flags: 1, ..Default::default() }; // one time submit
     call!(g.f, begin_command_buffer(cmd, &bi));
 }
@@ -221,10 +221,11 @@ extern "C" fn cb_commit(this: Id, _: Sel) {
     for &d in &c.presents {
         if let Some(p) = super::layer::prepare_present(g, c.cmd, d) {
             waits.extend(p.acquired.map(|s| (s, gpu::STAGE_ALL_COMMANDS)));
-            signals.push(p.rendered);
+            signals.extend(p.rendered);
             presents.push(p);
         }
     }
+    gpu::marks::step(g, c.cmd, gpu::marks::GAME, || "the end of a command buffer".into());
     call!(g.f, end_command_buffer(c.cmd));
     c.status = 2;
     retain(this);
@@ -265,16 +266,21 @@ pub fn present_now(drawable: Id) {
     let g = gpu();
     let p = take_pool(g);
     begin(g, p.1);
+    g.open_command_buffer(p.1); // what is released meanwhile may be in it (the overlay draws twice with frame generation)
     let Some(pr) = super::layer::prepare_present(g, p.1, drawable) else {
         call!(g.f, end_command_buffer(p.1));
+        g.close_command_buffer(p.1);
         give_pool(g, p);
         return;
     };
     call!(g.f, end_command_buffer(p.1));
     let waits: Vec<_> = pr.acquired.map(|s| (s, gpu::STAGE_ALL_COMMANDS)).into_iter().collect();
-    let value = g.submit(&[p.1], &waits, &[pr.rendered]);
+    let value = g.submit(&[p.1], &waits, pr.rendered.as_slice());
     super::layer::present(g, pr, value);
-    g.after(value, Box::new(move || give_pool(gpu(), p)));
+    g.after(value, Box::new(move || {
+        gpu().close_command_buffer(p.1);
+        give_pool(gpu(), p);
+    }));
 }
 
 extern "C" fn cb_wait(this: Id, _: Sel) {
@@ -373,6 +379,37 @@ pub struct Encoder {
     record: bool,
     solid: bool,
     draws: Vec<super::motion::Draw>,
+    /// Drawable pass with frame generation: where to stop for a copy of the scene (`cut`).
+    cut: Option<Cut>,
+}
+
+/// What it takes to go on with a drawable pass after its first draw: its attachments, and the drawable's texture.
+struct Cut {
+    colors: Vec<RenderingAttachmentInfo>,
+    depth: RenderingAttachmentInfo,
+    stencil: RenderingAttachmentInfo,
+    target: Id,
+}
+
+/// Frame generation needs the frame without the interface, exactly as it ends up on the screen: Roblox's own colour grading
+/// happens in the draw that puts the scene into the drawable. So the pass stops after that draw, for a copy.
+fn cut(g: &Gpu, e: &mut Encoder) {
+    let Some(mut c) = e.cut.take_if(|_| e.upscale.is_some_and(|(_, ours)| e.b.views[1][0] == ours)) else { return };
+    let Some(target) = texture(c.target) else { return };
+    call!(g.f, cmd_end_rendering(e.cmd));
+    super::framegen::keep_world(g, e.cmd, target);
+    gpu::marks::step(g, e.cmd, gpu::marks::GAME, || "Roblox's final pass, after the scene".into());
+    c.colors.iter_mut().chain([&mut c.depth, &mut c.stencil]).for_each(|a| a.load_op = 0); // what is there stays
+    let ri = RenderingInfo {
+        render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: Extent2D { width: e.width, height: e.height } },
+        layer_count: 1,
+        color_attachment_count: c.colors.len() as u32,
+        p_color_attachments: c.colors.as_ptr(),
+        p_depth_attachment: if c.depth.image_view != 0 { &c.depth } else { gpu::null() },
+        p_stencil_attachment: if c.stencil.image_view != 0 { &c.stencil } else { gpu::null() },
+        ..Default::default()
+    };
+    call!(g.f, cmd_begin_rendering(e.cmd, &ri)); // pipeline, bindings and dynamic state outlive the break
 }
 
 fn enc(obj: Id) -> &'static mut Encoder {
@@ -383,12 +420,15 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let g = gpu();
     let c = cb(cmdbuf);
     global_barrier(g, c.cmd);
+    if kind != b'r' {
+        gpu::marks::step(g, c.cmd, gpu::marks::GAME, || format!("Roblox's {} encoder", if kind == b'c' { "compute" } else { "copy" }));
+    }
     let obj = new_of(class);
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
                              upscale: None, drawable: false, scene_checked: false, bound: Vec::new(), jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c',
-                             viewport: Default::default(), scissor: Default::default(), cull: 0, front: front_face(0), depth_write: false, record: false, solid: false, draws: Vec::new() });
+                             viewport: Default::default(), scissor: Default::default(), cull: 0, front: front_face(0), depth_write: false, record: false, solid: false, draws: Vec::new(), cut: None });
     (autorelease(obj), enc(obj))
 }
 
@@ -513,7 +553,11 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
     e.jitter = super::temporal::pass(g, e.cmd, super::upscale::scene_size(), w, h, !colors.is_empty(), depth_tex);
     e.record = e.jitter && super::motion::wanted();
     e.solid = e.record && super::temporal::motion_pending();
+    gpu::marks::step(g, e.cmd, gpu::marks::GAME, || format!("Roblox's {} pass {w}x{h}, {} colours, depth {}", if e.drawable { "final" } else { "render" }, colors.len(), depth.image_view != 0));
     call!(g.f, cmd_begin_rendering(e.cmd, &ri));
+    if e.upscale.is_some() && super::framegen::on() {
+        e.cut = Some(Cut { colors, depth, stencil, target: color0 });
+    }
     // Metal's defaults for per-encoder state.
     set_viewport_rect(e, Viewport { x: 0.0, y: 0.0, w: w as f64, h: h as f64, znear: 0.0, zfar: 1.0 });
     let sc = Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: Extent2D { width: w, height: h } };
@@ -944,6 +988,9 @@ extern "C" fn re_draw_base(this: Id, _: Sel, prim: u64, start: u64, count: u64, 
     flush(g, e);
     set_topology(g, e, prim as u32);
     call!(g.f, cmd_draw(e.cmd, count as u32, instances.max(1) as u32, start as u32, base_instance as u32));
+    if e.cut.is_some() {
+        cut(g, e);
+    }
     if e.record {
         record(e, prim, None, [count as u32, instances.max(1) as u32, start as u32, 0, base_instance as u32]);
     }
@@ -994,6 +1041,9 @@ extern "C" fn re_draw_indexed_base(this: Id, _: Sel, prim: u64, count: u64, ty: 
         call!(g.f, cmd_bind_index_buffer(e.cmd, b.buf, ib_off, ty as u32));
     }
     call!(g.f, cmd_draw_indexed(e.cmd, count as u32, instances.max(1) as u32, 0, base_vertex as i32, base_instance as u32));
+    if e.cut.is_some() {
+        cut(g, e);
+    }
     if e.record {
         record(e, prim, Some(e.b.index), [count as u32, instances.max(1) as u32, 0, base_vertex as i32 as u32, base_instance as u32]);
     }

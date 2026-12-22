@@ -208,7 +208,9 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     if !texture(color0).is_some_and(|t| t.borrowed) {
         return None;
     }
+    super::gpu::marks::step(g, cmd, super::gpu::marks::GAME, || "the upscaler".into());
     let upscaled = upscale(g, cmd, w, h);
+    super::gpu::marks::step(g, cmd, super::gpu::marks::GAME, || "visual effects of the world".into());
     let scene = texture(STATE.lock().unwrap().scene)?;
     let ours = super::effects::world(g, cmd, upscaled.unwrap_or(scene)).or(upscaled)?;
     Some((scene.view, ours.view))

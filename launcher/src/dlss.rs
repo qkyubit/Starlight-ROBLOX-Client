@@ -9,9 +9,10 @@ use std::process::Command;
 
 const BASE: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16";
 /// (path in NVIDIA's repository, SHA-256).
-const FILES: [(&str, &str); 3] = [
+const FILES: [(&str, &str); 4] = [
     ("lib/Linux_x86_64/libnvsdk_ngx.a", "d3c50bb0d9624fc35e502a8e929b8fc1e2b505017ebdb84c0d5b627e11a235df"),
     ("lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16", "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6"),
+    ("lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.310.9.16", "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7"),
     ("LICENSE.txt", "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0"),
 ];
 pub const LICENSE_URL: &str = "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt";
@@ -19,6 +20,11 @@ pub const LICENSE_URL: &str = "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LIC
 /// The shim the runtime loads (see runtime/src/metal/dlss.rs).
 pub fn installed() -> bool {
     dlss_dir().join("libstarlight-ngx.so").exists()
+}
+
+/// NVIDIA's frame generation library is there too (downloads from before it was added lack it).
+pub fn generates() -> bool {
+    installed() && dlss_dir().join("libnvidia-ngx-dlssg.so.310.9.16").exists()
 }
 
 fn sha256(path: &std::path::Path) -> Option<String> {

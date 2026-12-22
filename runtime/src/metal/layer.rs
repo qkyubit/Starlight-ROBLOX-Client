@@ -8,7 +8,9 @@ use super::gpu::{self, Gpu, call, gpu};
 use super::objects::{Texture, bag, make_view, new_of, texture};
 use super::vk::*;
 use crate::objc::*;
+use super::pacer::{self, Line, Pacer};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 pub struct Layer {
     view: Id,
@@ -33,31 +35,39 @@ struct Swapchain {
     fresh: Vec<bool>,
     /// Per image: the acquire semaphore no submission has waited on yet.
     waiting: Vec<Option<u64>>,
+    /// Frame generation: `textures` are ours, and the pacer copies them into the swapchain's images.
+    pacer: Option<Pacer>,
 }
 
 struct Drawable {
     layer: Id,
     index: u32,
+    /// The pacer's line while Roblox holds its texture (gone once presented).
+    line: Option<Arc<Line>>,
 }
 
 pub struct Present {
     pub acquired: Option<u64>,
-    pub rendered: u64,
+    pub rendered: Option<u64>,
     swapchain: u64,
     index: u32,
-    /// STARLIGHT_DUMP_AT: the frame copied to a host buffer (written as PPM once the GPU is done).
-    pub dump: Option<(super::objects::Buffer, u32, u32)>,
+    /// Shown by the pacer, after a made-up picture or not.
+    paced: Option<(Arc<Line>, bool)>,
+    /// STARLIGHT_DUMP_AT: the frame copied to a host buffer (written as PPM once the GPU is done); with frame
+    /// generation also the made-up picture before it and the scene without the interface.
+    pub dump: Vec<(super::objects::Buffer, u32, u32)>,
 }
 
-/// STARLIGHT_DUMP_AT=S (with STARLIGHT_DUMP_PATH): dump the first frame presented S seconds after the first one.
-fn dump_due() -> bool {
+/// STARLIGHT_DUMP_AT=S (with STARLIGHT_DUMP_PATH): dump the first frame presented S seconds after the first one. Not
+/// `ready` (frame generation is on, but made no picture this time): 5 s more for a better one.
+fn dump_due(ready: bool) -> bool {
     static AT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     static START: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(at) = *AT.get_or_init(|| if cfg!(feature = "dev") { std::env::var("STARLIGHT_DUMP_AT").ok().and_then(|v| v.parse().ok()) } else { None }) else { return false };
     let now = crate::appkit::runloop::now();
     let start = *START.get_or_init(|| now);
-    now - start >= at && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+    now - start >= at + if ready { 0.0 } else { 5.0 } && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Under `renderdoccmd capture`, the dump also captures the next frame (RENDERDOC_API_1_1_0::TriggerCapture).
@@ -75,13 +85,13 @@ fn renderdoc_trigger() {
     }
 }
 
-pub fn write_dump(b: &super::objects::Buffer, w: u32, h: u32) {
-    let px = unsafe { std::slice::from_raw_parts(b.ptr, (w * h * 4) as usize) };
+pub fn write_dump(b: &super::objects::Buffer, w: u32, h: u32, which: usize) {
+    let px = unsafe { std::slice::from_raw_parts(b.ptr, (w * h * 4) as usize) }.to_vec(); // in one go: single bytes of GPU memory read slowly
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for p in px.chunks_exact(4) {
         out.extend_from_slice(&[p[2], p[1], p[0]]); // BGRA → RGB
     }
-    let path = std::env::var("STARLIGHT_DUMP_PATH").unwrap_or_else(|_| "starlight-frame.ppm".into());
+    let path = std::env::var("STARLIGHT_DUMP_PATH").unwrap_or_else(|_| "starlight-frame.ppm".into()) + ["", ".made.ppm", ".world.ppm"][which];
     let _ = std::fs::write(&path, out);
     eprintln!("starlight-rt: wrote Metal frame ({w}x{h}) to {path}");
 }
@@ -121,7 +131,10 @@ fn surface_format(pf: u64) -> u32 {
     }
 }
 
-fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, old: Option<Swapchain>) -> Option<Swapchain> {
+fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>) -> Option<Swapchain> {
+    if let Some(o) = &mut old && o.pacer.take().is_some() {
+        pacer::free_drawn(&std::mem::take(&mut o.textures)); // its thread has let go of the swapchain
+    }
     let (window, w, h) = crate::appkit::sdl_window_for_view(l.view);
     if window.is_null() {
         return None;
@@ -156,8 +169,11 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, old: Option<Swapchain>) -> 
     call!(g.f, get_physical_device_surface_present_modes_khr(g.phys, surface, &mut n, modes.as_mut_ptr()));
     let sync = b.u("displaySyncEnabled") != 0 && std::env::var("STARLIGHT_SWAP_INTERVAL").map_or(true, |v| v != "0");
     let mode = if sync { 2 } else if modes.contains(&1) { 1 } else if modes.contains(&0) { 0 } else { 2 };
-    let count = (b.u("maximumDrawableCount").clamp(2, 3) as u32).max(caps.min_image_count).min(if caps.max_image_count == 0 { 8 } else { caps.max_image_count });
+    let drawables = b.u("maximumDrawableCount").clamp(2, 3) as u32;
     let vkf = surface_format(pf);
+    let paced = super::framegen::on() && vkf == 44; // the made-up pictures are written as BGRA8Unorm
+    // The pacer has one picture on the screen, one waiting for its turn and one being copied.
+    let count = (drawables + paced as u32).max(caps.min_image_count).min(if caps.max_image_count == 0 { 8 } else { caps.max_image_count });
     let ci = SwapchainCreateInfoKHR {
         surface,
         min_image_count: count,
@@ -188,29 +204,38 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, old: Option<Swapchain>) -> 
     let mut images = vec![0u64; ni as usize];
     call!(g.f, get_swapchain_images_khr(g.device, swapchain, &mut ni, images.as_mut_ptr()));
     super::vres::set_screen(extent.width, extent.height);
-    let textures = images.iter().map(|&image| {
-        let mut t = Texture { image, view: 0, mem: 0, format: if pf == 0 { 80 } else { pf }, vk_format: vkf, ty: 2,
+    let pf = if pf == 0 { 80 } else { pf };
+    let textures: Vec<Id> = if paced { (0..drawables).map(|_| pacer::picture(pf, extent.width, extent.height)).collect() } else { images.iter().map(|&image| {
+        let mut t = Texture { image, view: 0, mem: 0, format: pf, vk_format: vkf, ty: 2,
                               width: extent.width, height: extent.height, depth: 1, mips: 1, layers: 1, samples: 1, usage: 4,
                               aspect: 1, borrowed: true, storage: 2, virt: None };
         t.view = make_view(g, &t, t.format, 2, (0, 1), (0, 1));
         let obj = new_of("StarlightMTLTexture");
         set_state(obj, t);
         obj
-    }).collect();
-    let acquire = (0..ni + 1).map(|_| semaphore(g)).collect();
-    let rendered = (0..ni).map(|_| semaphore(g)).collect();
-    eprintln!("starlight-rt: Metal swapchain {}x{} format {vkf} mode {mode} images {ni}", extent.width, extent.height);
-    Some(Swapchain { surface, swapchain, format: pf, width: extent.width, height: extent.height, requested: (size_w, size_h), textures, acquire, next_acquire: 0,
-                     rendered, fresh: vec![true; ni as usize], waiting: vec![None; ni as usize] })
+    }).collect() };
+    let own = if paced { 0 } else { ni }; // the pacer has semaphores of its own
+    let acquire = (0..own + (own > 0) as u32).map(|_| semaphore(g)).collect();
+    let rendered = (0..own).map(|_| semaphore(g)).collect();
+    eprintln!("starlight-rt: Metal swapchain {}x{} format {vkf} mode {mode} images {ni}{}", extent.width, extent.height, if paced { ", frame generation" } else { "" });
+    let pacer = paced.then(|| {
+        textures.iter().filter_map(|&t| texture(t)).for_each(|t| t.borrowed = true); // the window's, as far as the passes care
+        Pacer::new(swapchain, images, &textures)
+    });
+    let ni = textures.len();
+    Some(Swapchain { surface, swapchain, format: b.u("pixelFormat"), width: extent.width, height: extent.height, requested: (size_w, size_h), textures, acquire, next_acquire: 0,
+                     rendered, fresh: vec![true; ni], waiting: vec![None; ni], pacer })
 }
 
-fn retire_swapchain(g: &Gpu, sc: Swapchain, surface_too: bool) {
-    for t in &sc.textures {
-        release(*t);
+fn retire_swapchain(g: &Gpu, mut sc: Swapchain, surface_too: bool) {
+    if sc.pacer.take().is_some() {
+        pacer::free_drawn(&sc.textures);
+    } else {
+        sc.textures.iter().for_each(|&t| release(t));
     }
     let (swapchain, surface, sems): (u64, u64, Vec<u64>) = (sc.swapchain, sc.surface, sc.acquire.iter().chain(sc.rendered.iter()).copied().collect());
     g.retire(move |g| {
-        call!(g.f, device_wait_idle(g.device));
+        g.idle();
         for s in sems {
             call!(g.f, destroy_semaphore(g.device, s, gpu::null()));
         }
@@ -228,13 +253,27 @@ extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
     let (_, vw, vh) = crate::appkit::sdl_window_for_view(l.view);
     let b = bag(this);
     let want = if b.vals.contains_key("drawableWidth") { (b.f("drawableWidth") as u32, b.f("drawableHeight") as u32) } else { (vw, vh) };
-    let stale = l.sc.as_ref().is_none_or(|s| s.requested != want || s.format != b.u("pixelFormat"));
+    let stale = l.sc.as_ref().is_none_or(|s| s.requested != want || s.format != b.u("pixelFormat") || s.pacer.as_ref().map_or(super::framegen::on() && surface_format(s.format) == 44, |p| p.stale() || !super::framegen::on()));
     if stale {
         let old = l.sc.take();
         l.sc = create_swapchain(g, this, l, old);
     }
     for _attempt in 0..2 {
         let Some(sc) = l.sc.as_mut() else { return 0 };
+        if let Some(p) = &sc.pacer {
+            if let Some(i) = p.take() {
+                sc.fresh[i] = true;
+                let d = new_of("StarlightCAMetalDrawable");
+                set_state(d, Drawable { layer: retain(this), index: i as u32, line: Some(p.line.clone()) });
+                return autorelease(d);
+            }
+            if !p.stale() {
+                return 0; // a hidden window: Metal gives no drawable after a second either
+            }
+            let old = l.sc.take();
+            l.sc = create_swapchain(g, this, l, old);
+            continue;
+        }
         let sem = sc.acquire[sc.next_acquire];
         let mut index = 0;
         let r = call!(g.f, acquire_next_image_khr(g.device, sc.swapchain, u64::MAX, sem, 0, &mut index));
@@ -244,7 +283,7 @@ extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
             sc.fresh[index as usize] = true;
             sc.waiting[index as usize] = Some(sem);
             let d = new_of("StarlightCAMetalDrawable");
-            set_state(d, Drawable { layer: retain(this), index });
+            set_state(d, Drawable { layer: retain(this), index, line: None });
             return autorelease(d);
         }
         if super::objects::debug() {
@@ -259,6 +298,9 @@ extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
 
 impl Drop for Drawable {
     fn drop(&mut self) {
+        if let Some(line) = &self.line {
+            line.free(self.index as usize); // never presented
+        }
         release(self.layer);
     }
 }
@@ -296,41 +338,58 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     let d = state::<Drawable>(drawable)?;
     let l = layer(d.layer);
     let sc = l.sc.as_mut()?;
+    if d.line.as_ref().map(Arc::as_ptr) != sc.pacer.as_ref().map(|p| Arc::as_ptr(&p.line)) {
+        return None; // from before the swapchain was made again
+    }
     let t = texture(*sc.textures.get(d.index as usize)?)?;
     let image = t.image;
     let old = if sc.fresh[d.index as usize] { 0 } else { 1 };
-    if old == 1 {
-        super::effects::screen(g, cmd, t);
-        super::overlay::draw(g, cmd, t.view, t.vk_format, sc.width, sc.height);
+    let made = sc.pacer.as_ref().filter(|_| old == 1).and_then(|p| super::framegen::make(g, cmd, t, texture(p.made[d.index as usize])?));
+    let shown: Vec<&Texture> = [Some(&*t), made.as_ref().map(|m| m.0)].into_iter().flatten().filter(|_| old == 1).collect();
+    gpu::marks::step(g, cmd, gpu::marks::GAME, || "effects of the whole frame, overlay".into());
+    for p in &shown {
+        super::effects::screen(g, cmd, p);
+        super::overlay::draw(g, cmd, p.view, p.vk_format, sc.width, sc.height);
     }
-    let mut dump = None;
-    if old == 1 && dump_due() {
+    let mut dump = Vec::new();
+    if old == 1 && dump_due(sc.pacer.is_none() || made.is_some()) {
         renderdoc_trigger();
-        let b = super::objects::make_buffer(g, sc.width as u64 * sc.height as u64 * 4, 0x2, true);
+        for p in shown.iter().copied().chain(made.as_ref().map(|m| m.1)) {
+            let b = super::objects::make_buffer(g, sc.width as u64 * sc.height as u64 * 4, 0x2, true);
+            super::encode::global_barrier(g, cmd);
+            let region = BufferImageCopy {
+                image_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_extent: Extent3D { width: sc.width, height: sc.height, depth: 1 },
+                ..unsafe { std::mem::zeroed() }
+            };
+            call!(g.f, cmd_copy_image_to_buffer(cmd, p.image, 1, b.buf, 1, &region));
+            dump.push((b, sc.width, sc.height));
+        }
+    }
+    if let Some(line) = d.line.take() {
         super::encode::global_barrier(g, cmd);
-        let region = BufferImageCopy {
-            image_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-            image_extent: Extent3D { width: sc.width, height: sc.height, depth: 1 },
-            ..unsafe { std::mem::zeroed() }
-        };
-        call!(g.f, cmd_copy_image_to_buffer(cmd, image, 1, b.buf, 1, &region));
-        dump = Some((b, sc.width, sc.height));
+        sc.fresh[d.index as usize] = false;
+        return Some(Present { acquired: None, rendered: None, swapchain: 0, index: d.index, paced: Some((line, made.is_some())), dump });
     }
     super::encode::image_barrier(g, cmd, image, 1, old, 1000001002);
     sc.fresh[d.index as usize] = false;
-    Some(Present { acquired: sc.waiting[d.index as usize].take(), rendered: sc.rendered[d.index as usize], swapchain: sc.swapchain, index: d.index, dump })
+    Some(Present { acquired: sc.waiting[d.index as usize].take(), rendered: Some(sc.rendered[d.index as usize]), swapchain: sc.swapchain, index: d.index, paced: None, dump })
 }
 
 /// Frames presented so far (jitter sequence, debugging).
 pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn present(g: &Gpu, mut p: Present, value: u64) {
     crate::appkit::gl::fps_tick(FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
-    if let Some((b, w, h)) = p.dump.take() {
-        g.after(value, Box::new(move || write_dump(&b, w, h)));
+    for (i, (b, w, h)) in p.dump.drain(..).enumerate() {
+        g.after(value, Box::new(move || write_dump(&b, w, h, i)));
+    }
+    if let Some((line, made)) = p.paced {
+        line.push(p.index as usize, value, made);
+        return;
     }
     let pi = PresentInfoKHR {
         wait_semaphore_count: 1,
-        p_wait_semaphores: &p.rendered,
+        p_wait_semaphores: p.rendered.as_slice().as_ptr(),
         swapchain_count: 1,
         p_swapchains: &p.swapchain,
         p_image_indices: &p.index,
@@ -439,6 +498,8 @@ struct DisplayLink {
     selector: Sel,
     paused: bool,
     timer: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Seconds between the timer's calls.
+    every: f64,
     timestamp: f64,
     target_timestamp: f64,
     range: FrameRateRange,
@@ -468,6 +529,9 @@ extern "C" fn link_tick(obj: usize, _: usize) {
     if l.paused {
         return;
     }
+    if l.every != period(l) {
+        restart(obj); // frame generation went on or off, or the window changed screens
+    }
     let now = crate::appkit::runloop::now();
     if super::objects::debug() && l.timestamp > 0.0 && now - l.timestamp > 3.0 * period(l) {
         eprintln!("starlight-rt: Metal: display link gap {:.1} ms", (now - l.timestamp) * 1e3);
@@ -479,7 +543,7 @@ extern "C" fn link_tick(obj: usize, _: usize) {
 }
 pub extern "C" fn view_display_link(_view: Id, _: Sel, target: Id, selector: Sel) -> Id {
     let obj = new_of("CADisplayLink");
-    set_state(obj, DisplayLink { target, selector, paused: false, timer: None, timestamp: 0.0, target_timestamp: 0.0, range: FrameRateRange::default() });
+    set_state(obj, DisplayLink { target, selector, paused: false, timer: None, every: 0.0, timestamp: 0.0, target_timestamp: 0.0, range: FrameRateRange::default() });
     autorelease(obj)
 }
 fn restart(obj: Id) {
@@ -488,6 +552,7 @@ fn restart(obj: Id) {
         t.store(false, std::sync::atomic::Ordering::Release);
     }
     let p = period(l);
+    l.every = p;
     retain(obj);
     l.timer = Some(crate::appkit::runloop::add_timer(p, p, true, crate::appkit::runloop::Action::Callback(link_tick, obj), 0));
 }

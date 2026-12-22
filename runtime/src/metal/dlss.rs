@@ -5,6 +5,8 @@
 //! -Wl,--no-whole-archive -lstdc++ -ldl`). That gives the SDK's documented C API, which forwards to the driver's
 //! `libnvidia-ngx.so`. Inputs come from `temporal`: Roblox's scene colour, our single-sample depth copy (reverse-Z),
 //! camera motion vectors (render resolution, pixels, unjittered) and the viewport jitter.
+//! DLSS Frame Generation (`generate`) goes through the same library, with one more model file of the SDK
+//! (`libnvidia-ngx-dlssg.so.*`); `framegen` decides when it runs and shows its pictures.
 
 use super::gpu::Gpu;
 use super::objects::Texture;
@@ -20,6 +22,7 @@ struct Ngx {
     GetCapabilityParameters: unsafe extern "C" fn(*mut P) -> u32,
     CreateFeature1: unsafe extern "C" fn(usize, usize, u32, P, *mut P) -> u32,
     EvaluateFeature_C: unsafe extern "C" fn(usize, P, P, P) -> u32,
+    FeatureDeviceExtensions: unsafe extern "C" fn(usize, usize, *const Discovery, *mut u32, *mut *const super::vk::ExtensionProperties) -> u32,
     ReleaseFeature: unsafe extern "C" fn(P) -> u32,
     SetUI: unsafe extern "C" fn(P, *const c_char, u32),
     SetI: unsafe extern "C" fn(P, *const c_char, i32),
@@ -57,8 +60,24 @@ struct ResourceVk {
     read_write: bool,
 }
 
+/// NVSDK_NGX_FeatureDiscoveryInfo, identified by our project ID.
+#[repr(C)]
+struct Discovery {
+    version: u32,
+    feature: u32,
+    id_type: u32,
+    project: *const c_char,
+    engine_type: u32,
+    engine_version: *const c_char,
+    data_path: *const i32,
+    info: *const CommonInfo,
+}
+
+/// A GUID of our own; engine type 0 = custom.
+const PROJECT: &std::ffi::CStr = c"6c6f0f3e-5d3b-4f71-9b5e-7374726c6974";
 const VERSION_API: u32 = 0x15;
 const FEATURE_SUPER_SAMPLING: u32 = 1;
+const FEATURE_FRAME_GENERATION: u32 = 11;
 const SUCCESS: u32 = 1;
 
 pub fn enabled() -> bool {
@@ -68,7 +87,7 @@ pub fn enabled() -> bool {
 
 /// DLSS is on and its library loaded (without it the jitter would only add shimmer: FSR 1 takes over).
 pub fn available() -> bool {
-    ngx().is_some()
+    enabled() && ngx().is_some()
 }
 
 fn dir() -> std::path::PathBuf {
@@ -81,7 +100,7 @@ fn dir() -> std::path::PathBuf {
 fn ngx() -> Option<&'static Ngx> {
     static N: OnceLock<Option<Ngx>> = OnceLock::new();
     N.get_or_init(|| {
-        if !enabled() {
+        if !enabled() && !super::framegen::enabled() {
             return None;
         }
         let path = CString::new(dir().join("libstarlight-ngx.so").into_os_string().into_encoded_bytes()).ok()?;
@@ -106,6 +125,7 @@ fn ngx() -> Option<&'static Ngx> {
             GetCapabilityParameters: sym!("NVSDK_NGX_VULKAN_GetCapabilityParameters"),
             CreateFeature1: sym!("NVSDK_NGX_VULKAN_CreateFeature1"),
             EvaluateFeature_C: sym!("NVSDK_NGX_VULKAN_EvaluateFeature_C"),
+            FeatureDeviceExtensions: sym!("NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements"),
             ReleaseFeature: sym!("NVSDK_NGX_VULKAN_ReleaseFeature"),
             SetUI: sym!("NVSDK_NGX_Parameter_SetUI"),
             SetI: sym!("NVSDK_NGX_Parameter_SetI"),
@@ -137,6 +157,9 @@ unsafe extern "C" fn log(msg: *const c_char, _level: u32, _feature: u32) {
     eprintln!("starlight-rt: NGX: {}", m.trim_end());
 }
 
+/// NGX is not thread-safe: one call at a time.
+static NGX: Mutex<()> = Mutex::new(());
+
 struct Feature {
     handle: P,
     params: P,
@@ -147,24 +170,54 @@ unsafe impl Send for Feature {}
 /// None: not tried; Some(None): NGX unusable; Some(Some(params)): initialised.
 static STATE: Mutex<(Option<Option<usize>>, Option<Feature>)> = Mutex::new((None, None));
 
-fn init(g: &Gpu, n: &Ngx) -> Option<P> {
-    // No online model downloads by NVIDIA's updater: only the SDK library the user placed (user, 2026-12-18).
-    unsafe { libc::setenv(c"__NGX_DISABLE_UPDATER".as_ptr(), c"1".as_ptr(), 1) };
-    let lib = unsafe { libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
-    let gipa = unsafe { libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) } as usize;
-    let gdpa = unsafe { libc::dlsym(lib, c"vkGetDeviceProcAddr".as_ptr()) } as usize;
+/// Runs `f` with NGX's application data folder and settings (where its feature libraries are, our log).
+fn with_info<R>(f: impl FnOnce(*const i32, &CommonInfo) -> R) -> R {
     let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/starlight/ngx");
     let _ = std::fs::create_dir_all(&data);
     let data = wide(&data.to_string_lossy());
     let model_dir = wide(&dir().to_string_lossy());
     let paths = [model_dir.as_ptr()];
     let debug = std::env::var_os("STARLIGHT_DEBUG_METAL").is_some();
-    let info = CommonInfo { paths: paths.as_ptr(), path_count: 1, internal: std::ptr::null_mut(), log: Some(log),
-                            log_level: if debug { 1 } else { 0 }, disable_other_sinks: true };
-    // Project ID: a GUID of our own; engine type 0 = custom.
-    let r = unsafe { (n.InitProject)(c"6c6f0f3e-5d3b-4f71-9b5e-7374726c6974".as_ptr(), 0, c"0.1".as_ptr(), data.as_ptr(), g.instance, g.phys, g.device, gipa, gdpa, &info, VERSION_API) };
-    if r != SUCCESS {
-        eprintln!("starlight-rt: DLSS: NGX init failed ({r:#x})");
+    f(data.as_ptr(), &CommonInfo { paths: paths.as_ptr(), path_count: 1, internal: std::ptr::null_mut(), log: Some(log),
+                                   log_level: if debug { 1 } else { 0 }, disable_other_sinks: true })
+}
+
+/// Device extensions frame generation needs on this GPU (empty when it is off).
+pub fn frame_generation_extensions(instance: usize, phys: usize) -> Vec<*const c_char> {
+    let Some(n) = ngx().filter(|_| super::framegen::enabled()) else { return Vec::new() };
+    let (mut count, mut list) = (0u32, std::ptr::null());
+    let r = with_info(|data_path, info| {
+        let d = Discovery { version: VERSION_API, feature: FEATURE_FRAME_GENERATION, id_type: 1, project: PROJECT.as_ptr(), engine_type: 0,
+                            engine_version: c"0.1".as_ptr(), data_path, info };
+        unsafe { (n.FeatureDeviceExtensions)(instance, phys, &d, &mut count, &mut list) }
+    });
+    if r != SUCCESS || list.is_null() {
+        return Vec::new();
+    }
+    // The list is NGX's own and stays.
+    unsafe { std::slice::from_raw_parts(list, count as usize) }.iter().map(|e| e.extension_name.as_ptr()).collect()
+}
+
+/// Starts NGX on the device (once, for all its features).
+fn start(g: &Gpu, n: &Ngx) -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        // No online model downloads by NVIDIA's updater: only the SDK library the user placed (user, 2026-12-18).
+        unsafe { libc::setenv(c"__NGX_DISABLE_UPDATER".as_ptr(), c"1".as_ptr(), 1) };
+        let lib = unsafe { libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
+        let gipa = unsafe { libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) } as usize;
+        let gdpa = unsafe { libc::dlsym(lib, c"vkGetDeviceProcAddr".as_ptr()) } as usize;
+        let r = with_info(|data, info| unsafe { (n.InitProject)(PROJECT.as_ptr(), 0, c"0.1".as_ptr(), data, g.instance, g.phys, g.device, gipa, gdpa, info, VERSION_API) });
+        if r != SUCCESS {
+            eprintln!("starlight-rt: DLSS: NGX init failed ({r:#x})");
+        }
+        r == SUCCESS
+    })
+}
+
+/// NGX's parameters for the feature called `name` ("SuperSampling", "FrameGeneration"), if this GPU and driver have it.
+fn capability(g: &Gpu, n: &Ngx, name: &str) -> Option<P> {
+    if !start(g, n) {
         return None;
     }
     let mut params: P = std::ptr::null_mut();
@@ -172,15 +225,16 @@ fn init(g: &Gpu, n: &Ngx) -> Option<P> {
         eprintln!("starlight-rt: DLSS: no capability parameters");
         return None;
     }
-    let mut avail = 0;
-    unsafe { (n.GetI)(params, c"SuperSampling.Available".as_ptr(), &mut avail) };
-    if avail == 0 {
-        let mut old = 0;
-        unsafe { (n.GetI)(params, c"SuperSampling.NeedsUpdatedDriver".as_ptr(), &mut old) };
-        eprintln!("starlight-rt: DLSS: Super Resolution not available{}", if old != 0 { " (driver too old)" } else { "" });
+    let get = |what: &str| {
+        let (key, mut v) = (CString::new(format!("{name}.{what}")).unwrap(), 0);
+        unsafe { (n.GetI)(params, key.as_ptr(), &mut v) };
+        v
+    };
+    if get("Available") == 0 {
+        eprintln!("starlight-rt: DLSS: {name} not available{}", if get("NeedsUpdatedDriver") != 0 { " (driver too old)" } else { "" });
         return None;
     }
-    eprintln!("starlight-rt: DLSS: ready (model from {})", dir().display());
+    eprintln!("starlight-rt: DLSS: {name} ready (model from {})", dir().display());
     Some(params)
 }
 
@@ -192,10 +246,11 @@ fn resource(t: &Texture, read_write: bool) -> ResourceVk {
 
 /// Upscales `color` into `out` on `cmd` (outside any render pass). False if DLSS is not usable.
 pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, t: &super::temporal::Inputs, out: &Texture, reset: bool) -> bool {
-    let Some(n) = ngx() else { return false };
+    let Some(n) = ngx().filter(|_| enabled()) else { return false };
+    let _one = NGX.lock().unwrap();
     let mut st = STATE.lock().unwrap();
     if st.0.is_none() {
-        st.0 = Some(init(g, n).map(|p| p as usize));
+        st.0 = Some(capability(g, n, "SuperSampling").map(|p| p as usize));
     }
     let Some(Some(params)) = st.0 else { return false };
     let params = params as P;
@@ -261,6 +316,101 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, t: &super::temporal::Input
     let r = unsafe { (n.EvaluateFeature_C)(cmd, f.handle, f.params, std::ptr::null_mut()) };
     if r != SUCCESS {
         eprintln!("starlight-rt: DLSS: evaluate failed ({r:#x})");
+        return false;
+    }
+    true
+}
+
+/// What frame generation works from: the finished frame, the same frame without its interface, and the upscaler's
+/// depth and motion vectors.
+pub struct Frames<'a> {
+    pub shown: &'a Texture,
+    pub world: &'a Texture,
+    pub depth: &'a Texture,
+    pub motion: &'a Texture,
+    /// Roblox's `ViewProjection`, row-major, this frame's and the last one's.
+    pub camera: [f32; 16],
+    pub previous: [f32; 16],
+    /// Nothing to interpolate from: the next picture is a copy of this one.
+    pub reset: bool,
+}
+
+/// NGX's parameters and the running feature with its (width, height, format); None: not tried, Some(None): unusable.
+type Generator = Option<Option<(usize, Option<(usize, [u32; 5])>)>>;
+static GENERATOR: Mutex<Generator> = Mutex::new(None);
+
+/// This GPU, its driver and the installed files can generate frames.
+pub fn can_generate(g: &Gpu) -> bool {
+    let Some(n) = ngx().filter(|_| super::framegen::enabled()) else { return false };
+    let _one = NGX.lock().unwrap();
+    GENERATOR.lock().unwrap().get_or_insert_with(|| capability(g, n, "FrameGeneration").map(|p| (p as usize, None))).is_some()
+}
+
+/// Writes the picture halfway between the last call's frame and this one into `out` (`shown`'s size and format) on
+/// `cmd`. False if frame generation does not work here.
+pub fn generate(g: &Gpu, cmd: usize, t: &Frames, out: &Texture) -> bool {
+    let Some(n) = ngx().filter(|_| super::framegen::enabled()) else { return false };
+    let _one = NGX.lock().unwrap();
+    let mut st = GENERATOR.lock().unwrap();
+    let Some((params, feature)) = st.get_or_insert_with(|| capability(g, n, "FrameGeneration").map(|p| (p as usize, None))) else { return false };
+    let params = *params as P;
+    let size = [t.shown.width, t.shown.height, t.shown.vk_format, t.depth.width, t.depth.height];
+    if let Some((old, _)) = feature.take_if(|f| f.1 != size) {
+        // The GPU may still work with it.
+        let release = n.ReleaseFeature;
+        g.retire(move |_| {
+            let _one = NGX.lock().unwrap();
+            unsafe { release(old as P) };
+        });
+    }
+    let fresh = feature.is_none();
+    if fresh {
+        for (k, v) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"DLSSG.Width", size[0]), (c"DLSSG.Height", size[1]), (c"DLSSG.BackbufferFormat", size[2]),
+                       (c"DLSSG.InternalWidth", size[3]), (c"DLSSG.InternalHeight", size[4])] {
+            unsafe { (n.SetUI)(params, k.as_ptr(), v) };
+        }
+        let mut handle: P = std::ptr::null_mut();
+        let r = unsafe { (n.CreateFeature1)(g.device, cmd, FEATURE_FRAME_GENERATION, params, &mut handle) };
+        if r != SUCCESS || handle.is_null() {
+            eprintln!("starlight-rt: DLSS: frame generation at {}x{} failed to start ({r:#x})", size[0], size[1]);
+            *st = Some(None);
+            return false;
+        }
+        eprintln!("starlight-rt: DLSS: frame generation at {}x{}", size[0], size[1]);
+        *feature = Some((handle as usize, size));
+        super::encode::global_barrier(g, cmd);
+    }
+    let handle = feature.as_ref().unwrap().0 as P;
+    let mut images = [(c"DLSSG.Backbuffer", resource(t.shown, false)), (c"DLSSG.HUDLess", resource(t.world, false)), (c"DLSSG.Depth", resource(t.depth, false)),
+                      (c"DLSSG.MVecs", resource(t.motion, false)), (c"DLSSG.OutputInterpolated", resource(out, true))];
+    let mut c = super::framegen::Camera::new(&t.camera, &t.previous);
+    let mut matrices = [(c"DLSSG.CameraViewToClip", &mut c.view_to_clip), (c"DLSSG.ClipToCameraView", &mut c.clip_to_view),
+                        (c"DLSSG.ClipToPrevClip", &mut c.clip_to_prev), (c"DLSSG.PrevClipToClip", &mut c.prev_to_clip)];
+    unsafe {
+        for (k, r) in &mut images {
+            (n.SetPtr)(params, k.as_ptr(), (r as *mut ResourceVk).cast());
+        }
+        for (k, m) in &mut matrices {
+            (n.SetPtr)(params, k.as_ptr(), m.as_mut_ptr().cast());
+        }
+        for (k, v) in [(c"DLSSG.MultiFrameCount", 1), (c"DLSSG.MultiFrameIndex", 1), (c"DLSSG.ColorBuffersHDR", 0), (c"DLSSG.DepthInverted", 1),
+                       (c"DLSSG.CameraMotionIncluded", 1), (c"DLSSG.Reset", (t.reset || fresh) as u32), (c"DLSSG.NotRenderingGameFrames", 0),
+                       (c"DLSSG.OrthoProjection", 0), (c"DLSSG.MvecDilated", 0), (c"DLSSG.MvecJittered", 0), (c"DLSSG.MenuDetectionEnabled", 0)] {
+            (n.SetUI)(params, k.as_ptr(), v);
+        }
+        let axes = [("Pos", c.position), ("Right", c.right), ("Up", c.up), ("Fwd", c.forward)];
+        for (axis, v) in axes.iter().flat_map(|(a, v)| ["X", "Y", "Z"].iter().zip(v).map(move |(x, v)| (format!("DLSSG.Camera{a}{x}"), *v))) {
+            (n.SetF)(params, CString::new(axis).unwrap().as_ptr(), v);
+        }
+        for (k, v) in [(c"DLSSG.MvecScaleX", 1.0), (c"DLSSG.MvecScaleY", 1.0), (c"DLSSG.JitterOffsetX", 0.0), (c"DLSSG.JitterOffsetY", 0.0),
+                       (c"DLSSG.CameraNear", c.near), (c"DLSSG.CameraFar", super::framegen::FAR), (c"DLSSG.CameraFOV", c.fov), (c"DLSSG.CameraAspectRatio", c.aspect)] {
+            (n.SetF)(params, k.as_ptr(), v);
+        }
+    }
+    let r = unsafe { (n.EvaluateFeature_C)(cmd, handle, params, std::ptr::null_mut()) };
+    if r != SUCCESS {
+        eprintln!("starlight-rt: DLSS: frame generation failed ({r:#x})");
+        *st = Some(None); // once is enough: no message per frame
         return false;
     }
     true

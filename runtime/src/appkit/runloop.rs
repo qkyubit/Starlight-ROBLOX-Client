@@ -352,7 +352,7 @@ fn probe_input(e: &sdl::Event) -> bool {
 
 /// One scripted input step: time, SDL event, [scancode, key], (x, y).
 type Step = (f64, u32, [u32; 2], (f32, f32));
-/// `<seconds> click x,y | move x,y | wheel x,y,dy | type text | key [ctrl+|super+|shift+]letter | f11 -`, separated by `;`.
+/// `<seconds> click x,y | move x,y | wheel x,y,dy | type text | key [ctrl+|super+|shift+]letter | f10 - | f11 -`, separated by `;`.
 fn poke_script(text: &str) -> Vec<Step> {
     let mut out = Vec::new();
     let mut press = |t: f64, c: u8, mods: u16| {
@@ -388,9 +388,10 @@ fn poke_script(text: &str) -> Vec<Step> {
                 pointer.push((at + 0.02, sdl::EVENT_MOUSE_BUTTON_DOWN, [0, 0], (x, y)));
                 pointer.push((at + 0.06, sdl::EVENT_MOUSE_BUTTON_UP, [0, 0], (x, y)));
             }
-            ("f11", _) => {
-                pointer.push((at, sdl::EVENT_KEY_DOWN, [68, 0x4000_0044], (0.0, 0.0)));
-                pointer.push((at + 0.05, sdl::EVENT_KEY_UP, [68, 0x4000_0044], (0.0, 0.0)));
+            ("f10" | "f11", _) => {
+                let key = if what == "f10" { 67 } else { 68 };
+                pointer.push((at, sdl::EVENT_KEY_DOWN, [key, 0x4000_0000 | key], (0.0, 0.0)));
+                pointer.push((at + 0.05, sdl::EVENT_KEY_UP, [key, 0x4000_0000 | key], (0.0, 0.0)));
             }
             ("move", &[x, y]) => pointer.push((at, sdl::EVENT_MOUSE_MOTION, [0, 0], (x, y))),
             ("wheel", &[x, y, dy]) => pointer.push((at, sdl::EVENT_MOUSE_WHEEL, [dy.to_bits(), 0], (x, y))),

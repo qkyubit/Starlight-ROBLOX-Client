@@ -328,6 +328,7 @@ pub fn solid(g: &Gpu, cmd: usize, f: &Frame) {
     let mut guard = STATE.lock().unwrap();
     let Some(st) = guard.as_mut() else { return };
     let start = std::time::Instant::now();
+    super::gpu::marks::step(g, cmd, super::gpu::marks::GAME, || "motion vectors of solid objects".into());
     let draws = std::mem::take(&mut st.draws);
     if st.frame.wrapping_add(1) != f.number {
         st.offsets.clear();
@@ -348,6 +349,7 @@ pub fn finish(g: &Gpu, cmd: usize, f: &Frame) {
     let mut guard = STATE.lock().unwrap();
     let Some(st) = guard.as_mut() else { return };
     let start = std::time::Instant::now();
+    super::gpu::marks::step(g, cmd, super::gpu::marks::GAME, || "motion vectors of see-through objects".into());
     let mut draws = std::mem::take(&mut st.draws);
     let all = ready(&draws);
     let see_through: Vec<_> = all.iter().filter(|d| d.1.see_through).copied().collect();

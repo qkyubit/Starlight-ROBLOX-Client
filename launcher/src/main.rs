@@ -115,6 +115,9 @@ fsr_sharpness = 0.25
 dlss_preset = "K"
 # Sharpening after FSR 3.1, DLSS or XeSS in stops: 0 = sharpest, 2 = mild.
 dlss_sharpness = 0.0
+# Frame generation: shows a made-up picture between every two frames (GeForce RTX 40 or newer, NVIDIA's files as for
+# DLSS). Looks smoother, but controls react a little later. Needs FSR 3.1, DLSS or XeSS upscaling.
+frame_generation = false
 
 # Visual effects (Metal renderer only), made on the launcher's Effects page.
 [effects]
@@ -248,10 +251,11 @@ struct UpscalingConfig {
     fsr_sharpness: f64,
     dlss_preset: String,
     dlss_sharpness: f64,
+    frame_generation: bool,
 }
 impl Default for UpscalingConfig {
     fn default() -> Self {
-        UpscalingConfig { render_scale: "native".into(), upscaler: "fsr1".into(), fsr_sharpness: 0.25, dlss_preset: "K".into(), dlss_sharpness: 0.0 }
+        UpscalingConfig { render_scale: "native".into(), upscaler: "fsr1".into(), fsr_sharpness: 0.25, dlss_preset: "K".into(), dlss_sharpness: 0.0, frame_generation: false }
     }
 }
 
@@ -351,6 +355,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("upscaling.fsr_sharpness", Kind::Number(0.0, 2.0)),
     ("upscaling.dlss_preset", Kind::Choice(&["K", "M", "L", "J", "default"])),
     ("upscaling.dlss_sharpness", Kind::Number(0.0, 2.0)),
+    ("upscaling.frame_generation", Kind::Bool),
     ("effects.hotkey", Kind::Text),
     ("overlay.hotkey", Kind::Text),
     ("overlay.position", Kind::Choice(&["top-left", "top-right", "bottom-left", "bottom-right"])),
@@ -394,6 +399,7 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("upscaling.fsr_sharpness", Value::from(u.fsr_sharpness)),
         ("upscaling.dlss_preset", Value::from(u.dlss_preset.as_str())),
         ("upscaling.dlss_sharpness", Value::from(u.dlss_sharpness)),
+        ("upscaling.frame_generation", Value::from(u.frame_generation)),
         ("effects.hotkey", Value::from(config.effects.hotkey.as_str())),
         ("overlay.hotkey", Value::from(o.hotkey.as_str())),
         ("overlay.position", Value::from(o.position.as_str())),
@@ -745,6 +751,10 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
         }
         // DLSS and XeSS fall back to FSR 1 when their files are missing, so FSR's sharpness always goes along.
         env.insert("STARLIGHT_UPSCALE_SHARPNESS".into(), u.fsr_sharpness.to_string());
+    }
+    if u.frame_generation && temporal_upscales(config) {
+        env.insert("STARLIGHT_FRAMEGEN".into(), "1".into());
+        env.insert("STARLIGHT_DLSS_DIR".into(), dlss_dir().display().to_string());
     }
     let o = &config.overlay;
     let stats: Vec<&str> = [("fps", o.fps), ("frametime", o.frame_time), ("server", o.server), ("memory", o.memory)]
@@ -1493,6 +1503,11 @@ mod tests {
         assert!(env["STARLIGHT_XESS"] == "1" && env["STARLIGHT_XESS_DIR"].ends_with("/xess") && !env.contains_key("STARLIGHT_DLSS"));
         let c = set_setting("upscaling.upscaler", &serde_json::json!("fsr3")).unwrap();
         assert!(runtime_env(&c)["STARLIGHT_FSR3"] == "1" && temporal_upscales(&c));
+        assert!(!runtime_env(&c).contains_key("STARLIGHT_FRAMEGEN"), "off unless asked for");
+        let c = set_setting("upscaling.frame_generation", &serde_json::json!(true)).unwrap();
+        assert!(runtime_env(&c)["STARLIGHT_FRAMEGEN"] == "1");
+        let c = set_setting("upscaling.upscaler", &serde_json::json!("fsr1")).unwrap();
+        assert!(!runtime_env(&c).contains_key("STARLIGHT_FRAMEGEN"), "FSR 1 has no motion vectors");
         assert!(fs::read_to_string(config_path()).unwrap().contains("# Sound devices"), "comments kept");
 
         // Effects profiles: saved, renamed (dots in names), deleted.
