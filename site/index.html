@@ -15,12 +15,14 @@
 <body>
 <canvas id="stars" aria-hidden="true"></canvas>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+<div class="frame" aria-hidden="true"><i class="frame-glow"></i></div>
 
 <header class="nav">
   <a class="brand" href="#top"><img src="icon.svg" alt="" width="30" height="30"> Starlight</a>
   <nav>
     <a href="#how">How it works</a>
     <a href="#features">Features</a>
+    <a href="#launcher">Launcher</a>
     <a href="#install">Install</a>
     <a href="#faq">FAQ</a>
     <a class="btn ghost small" href="https://github.com/qkyubit/Starlight-ROBLOX-Client">
@@ -46,6 +48,9 @@
         <a class="btn" href="#install">Install guide</a>
         <a class="btn ghost" href="#features">See what it does</a>
       </div>
+      <ul class="ticks">
+        <li>No Wine or VM</li><li>Roblox never modified</li><li>No root needed</li><li>Free &amp; open source</li>
+      </ul>
     </div>
 
     <div class="scene" aria-hidden="true">
@@ -70,7 +75,7 @@
   </section>
 
   <!-- ---- numbers ------------------------------------------------------------------------------------------- -->
-  <section class="numbers reveal">
+  <section class="numbers">
     <div><b data-count="2898">2,898</b><span>Metal shaders translated to Vulkan</span></div>
     <div><b>0</b><span>bytes of Roblox modified</span></div>
     <div><b data-count="4">4</b><span>distro families tested</span></div>
@@ -79,7 +84,7 @@
 
   <!-- ---- how it works -------------------------------------------------------------------------------------- -->
   <section id="how" class="how">
-    <div class="section-head reveal">
+    <div class="section-head">
       <span class="kicker">How it works</span>
       <h2>Not an emulator. A new home for the Mac client.</h2>
       <p>The Roblox Player for Mac is x86-64 code, the same as your PC. Starlight loads it directly and builds the
@@ -93,179 +98,329 @@
         <div class="plate p4"><span>Your Linux desktop</span></div>
       </div>
       <ol class="layers">
-        <li class="reveal"><b>Roblox for Mac, untouched</b>Downloaded straight from Roblox and never changed, on disk or
+        <li><b>Roblox for Mac, untouched</b>Downloaded straight from Roblox and never changed, on disk or
           in memory. Its machine code runs at full speed, with no emulation.</li>
-        <li class="reveal"><b>Starlight runtime</b>Its own Mach-O loader and Objective-C runtime, plus the macOS system
+        <li><b>Starlight runtime</b>Its own Mach-O loader and Objective-C runtime, plus the macOS system
           libraries Roblox calls, rebuilt on Linux. Every link is resolved at load, so the game never stalls on one.</li>
-        <li class="reveal"><b>Metal on Vulkan</b>Roblox's Metal renderer, with its full graphics tier, runs on Vulkan.
+        <li><b>Metal on Vulkan</b>Roblox's Metal renderer, with its full graphics tier, runs on Vulkan.
           Shaders are translated once per Roblox version, not per frame.</li>
-        <li class="reveal"><b>Your Linux desktop</b>Native windows, input and gamepads through SDL3, your own audio
+        <li><b>Your Linux desktop</b>Native windows, input and gamepads through SDL3, your own audio
           devices, and your GPU's Vulkan driver. X11 and Wayland both work.</li>
       </ol>
     </div>
   </section>
 
-  <!-- ---- features ------------------------------------------------------------------------------------------ -->
+  <!-- ---- features: bento with live demos ------------------------------------------------------------------- -->
   <section id="features" class="features">
-    <div class="section-head reveal">
+    <div class="section-head">
       <span class="kicker">Features</span>
       <h2>Everything you'd want from a launcher.</h2>
-      <p>Built to make playing better, with nothing of ours in the hot path that doesn't need to be.</p>
+      <p>Built to make playing better, with nothing of ours in the hot path that doesn't need to be. Try them below.</p>
     </div>
-    <div class="cards">
-      <article class="card tilt reveal wide">
+    <div class="bento">
+      <!-- overlay demo -->
+      <article class="card tilt b-overlay">
+        <div class="card-top">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 14v-3m4 3V8m4 6v-5"/></svg>
+          <div><h3>In-game overlay</h3><p>FPS, frame time, server location and memory, drawn inside the game and
+            themed like the launcher. Hide it with one key.</p></div>
+        </div>
+        <div class="game" data-pos="tl">
+          <div class="game-floor"></div><div class="game-sun"></div>
+          <div class="ov-panel"><div class="bar"></div>
+            <dl><dt>FPS</dt><dd data-demo-fps>240</dd><dt>Frame</dt><dd data-demo-ft>4.2 ms</dd>
+                <dt>Server</dt><dd>London, GB</dd><dt>Memory</dt><dd>1.8 GB</dd></dl>
+          </div>
+        </div>
+        <div class="demo-controls">
+          <button class="key" type="button" data-toggle-overlay aria-label="Toggle the overlay">F7</button>
+          <span class="hint">toggle</span>
+          <span class="sep"></span>
+          <div class="seg" role="group" aria-label="Overlay corner">
+            <button type="button" data-pos="tl" class="on">Top left</button><button type="button" data-pos="tr">Top right</button>
+            <button type="button" data-pos="bl">Bottom left</button><button type="button" data-pos="br">Bottom right</button>
+          </div>
+        </div>
+      </article>
+
+      <!-- graphics -->
+      <article class="card tilt b-metal">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 14.6 9.4 22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6Z"/></svg>
         <h3>Full Metal graphics</h3>
-        <p>Roblox's Metal renderer with its complete effects tier, on Vulkan. OpenGL stays one click away as a fallback.</p>
+        <p>Roblox's Metal renderer with its complete effects tier, on Vulkan: the look Mac players get, not the reduced
+          OpenGL tier. OpenGL stays one click away as a fallback.</p>
       </article>
-      <article class="card tilt reveal">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 15V9l4 3 4-3v6"/></svg>
-        <h3>DLSS &amp; FSR upscaling</h3>
-        <p>Render the 3D scene smaller and upscale it with NVIDIA DLSS or AMD FSR, while menus and text stay sharp at
-          native size.</p>
+
+      <!-- render scale demo -->
+      <article class="card tilt b-dlss">
+        <div class="card-top">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 15V9l4 3 4-3v6"/></svg>
+          <div><h3>DLSS &amp; FSR upscaling</h3><p>The 3D scene renders smaller and is upscaled by NVIDIA DLSS or AMD
+            FSR. Menus and text stay sharp at native size.</p></div>
+        </div>
+        <div class="rs">
+          <div class="rs-out"><span class="rs-tag">Output <b data-rs-out>2560×1440</b></span>
+            <div class="rs-scene"><span>3D scene <b data-rs-in>1707×960</b></span></div>
+            <div class="rs-ui">UI at native size</div>
+          </div>
+        </div>
+        <div class="seg" role="group" aria-label="Render scale">
+          <button type="button" data-rs="1">Native</button><button type="button" data-rs="0.6667" class="on">Quality</button>
+          <button type="button" data-rs="0.58">Balanced</button><button type="button" data-rs="0.5">Performance</button>
+        </div>
       </article>
-      <article class="card tilt reveal">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-5"/></svg>
-        <h3>Low latency</h3>
-        <p>Uncapped frame rate at your monitor's real refresh rate, automatic network MTU tuning, Feral GameMode, and
-          Roblox's telemetry blocked.</p>
-      </article>
-      <article class="card tilt reveal">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v4a2 2 0 1 0 4 0h2v6h-4a2 2 0 1 0 0 4h4v4H3V3h6Z"/></svg>
-        <h3>Mods</h3>
-        <p>Bring back the classic "oof", classic movement sounds and sky, or use your own font and cursors.
-          Roblox's files are never changed: mods are swapped in as the game reads them.</p>
-      </article>
-      <article class="card tilt reveal">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 14v-3m4 3V8m4 6v-5"/></svg>
-        <h3>In-game overlay</h3>
-        <p>FPS, frame time, server location and memory, drawn inside the game and themed like the launcher. Press F7
-          to hide it.</p>
-      </article>
-      <article class="card tilt reveal">
+
+      <!-- region demo -->
+      <article class="card tilt b-region">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></svg>
         <h3>Region check &amp; rejoin</h3>
-        <p>See where your server is the moment you join. Landed outside your region? Press F8 and Starlight finds you
-          another server.</p>
+        <p>See where your server is the moment you join. Landed outside your region? One key finds you another.</p>
+        <div class="toast-demo" data-state="offer">
+          <div class="bar"></div>
+          <span data-toast-text>Server: Frankfurt, DE, outside GB. Press <b>F8</b> to rejoin</span>
+        </div>
+        <div class="demo-controls"><button class="key" type="button" data-rejoin aria-label="Take the rejoin offer">F8</button><span class="hint">rejoin</span></div>
       </article>
-      <article class="card tilt reveal">
+
+      <!-- discord demo -->
+      <article class="card tilt b-discord">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14l-1.5 11L12 20l-5.5-3Z"/><path d="M9.5 12h.01M14.5 12h.01"/></svg>
+        <h3>Discord presence</h3>
+        <p>Friends see the game you're in, its icon and the server's location. Optional join button.</p>
+        <div class="presence">
+          <div class="pr-icon"><img src="icon.svg" alt="" width="44" height="44"></div>
+          <div class="pr-text"><b>Starlight</b><span>Playing your favourite game</span><span>Server: London, GB</span>
+            <span class="pr-time" data-elapsed>00:00 elapsed</span></div>
+        </div>
+      </article>
+
+      <!-- mods -->
+      <article class="card tilt b-mods">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v4a2 2 0 1 0 4 0h2v6h-4a2 2 0 1 0 0 4h4v4H3V3h6Z"/></svg>
+        <h3>Mods</h3>
+        <p>Roblox's files are never changed: mods are swapped in as the game reads them.</p>
+        <ul class="mod-list">
+          <li><span class="sw on"></span>Classic "oof" death sound</li>
+          <li><span class="sw on"></span>Classic movement sounds</li>
+          <li><span class="sw"></span>Classic sky</li>
+          <li><span class="sw"></span>Your own font and cursors</li>
+          <li><span class="sw"></span>Any texture or sound, by file name</li>
+        </ul>
+      </article>
+
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-5"/></svg>
+        <h3>Low latency</h3>
+        <p>Uncapped frame rate at your monitor's real refresh rate, automatic network MTU tuning, Feral GameMode,
+          and Roblox's telemetry blocked.</p>
+      </article>
+      <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/></svg>
         <h3>Server history</h3>
         <p>Every server you played on, with its game and location. Rejoin the exact same server, or find a new one.</p>
       </article>
-      <article class="card tilt reveal">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14l-1.5 11L12 20l-5.5-3Z"/><path d="M9.5 12h.01M14.5 12h.01"/></svg>
-        <h3>Discord presence</h3>
-        <p>Your friends see which game you're in and where, with its icon. Optional join button.</p>
-      </article>
-      <article class="card tilt reveal">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10m4 0h2M4 12h4m4 0h8M4 18h12m4 0h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10m4 0h2M4 12h4m4 0h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
         <h3>FastFlags &amp; hidden settings</h3>
-        <p>Every FastFlag Roblox allows, with plain-language labels, and the client settings Roblox's own menu hides.</p>
+        <p>Every FastFlag Roblox allows, with plain-language labels, and the client settings its own menu hides.</p>
       </article>
-      <article class="card tilt reveal wide">
+      <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="11" rx="5"/><path d="M7 11v3M5.5 12.5h3M15 12h.01M17.5 13.5h.01"/></svg>
-        <h3>Feels at home</h3>
-        <p>Gamepads, Roblox links that open straight from your browser, an app-menu entry, a tray icon while you
-          play, audio device picks, and themes written in plain CSS.</p>
+        <h3>Gamepads</h3>
+        <p>Controllers work the way they do on a Mac: Roblox sees them as Apple game controllers.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+        <h3>Links just work</h3>
+        <p>Click Play on roblox.com and the game opens in Starlight. Private server and share links too.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
+        <h3>Themes in plain CSS</h3>
+        <p>The launcher, its loading popup and the in-game overlay share one theme. Restyle anything with a CSS file.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
+        <h3>Sound your way</h3>
+        <p>Pick speakers and microphone, set their volumes, or keep the microphone switched off entirely.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <h3>Stays signed in</h3>
+        <p>Log in on Roblox's own login screen, captcha included. Your session is kept in your home folder, like on a Mac.</p>
       </article>
     </div>
   </section>
 
+  <!-- ---- under the hood ------------------------------------------------------------------------------------ -->
+  <section class="specs">
+    <div class="section-head">
+      <span class="kicker">Under the hood</span>
+      <h2>Written from scratch, all the way down.</h2>
+      <p>No Wine, no borrowed runtime, no prebuilt third-party binaries. Here's what it takes to make a Mac app feel at
+        home on Linux.</p>
+    </div>
+    <div class="spec-grid">
+      <div class="spec"><code>loader</code><b>Mach-O loader</b><p>Maps Roblox at its own addresses and resolves
+        every link at load, lazy ones included.</p></div>
+      <div class="spec"><code>objc</code><b>Objective-C runtime</b><p>Apple's class layout and an assembly
+        message dispatcher with per-class caches.</p></div>
+      <div class="spec"><code>shims</code><b>macOS system calls</b><p>Threads, Mach ports, dispatch queues,
+        kqueue, sockets and more, translated for Linux.</p></div>
+      <div class="spec"><code>libc++</code><b>Built from source</b><p>Roblox's C++ library is compiled from
+        LLVM's source as a Mac library, never downloaded prebuilt.</p></div>
+      <div class="spec"><code>metal</code><b>Metal on Vulkan</b><p>Pipelines, buffers, textures and render
+        passes, implemented on your GPU's Vulkan driver.</p></div>
+      <div class="spec"><code>air2spv</code><b>Shader translator</b><p>Turns Roblox's Metal shaders into Vulkan
+        SPIR-V once per Roblox version, then caches them.</p></div>
+      <div class="spec"><code>upscale</code><b>DLSS without TAA</b><p>Roblox has no temporal AA, so Starlight
+        supplies the jitter, depth and motion vectors DLSS needs.</p></div>
+      <div class="spec"><code>appkit</code><b>Windows &amp; input</b><p>AppKit windows, views and events on SDL3,
+        with macOS key codes and relative mouse.</p></div>
+      <div class="spec"><code>audio</code><b>CoreAudio on SDL3</b><p>Roblox's sound and microphone paths, routed
+        to the devices you choose.</p></div>
+      <div class="spec"><code>webview</code><b>Web views</b><p>Roblox's captcha and web pages open in WebKitGTK,
+        talking to the game as they would on a Mac.</p></div>
+      <div class="spec"><code>net</code><b>Network tuning</b><p>Telemetry hosts are refused inside the game,
+        and the path MTU is probed and applied for you.</p></div>
+      <div class="spec"><code>mods</code><b>File overlay</b><p>Your mod files replace Roblox's as the game opens
+        them. The installed client stays byte-for-byte original.</p></div>
+    </div>
+  </section>
+
   <!-- ---- gallery ------------------------------------------------------------------------------------------- -->
-  <section class="gallery">
-    <div class="section-head reveal">
+  <section id="launcher" class="gallery">
+    <div class="section-head">
       <span class="kicker">The launcher</span>
       <h2>Clean, quick, and yours to theme.</h2>
+      <p>Everything in one window, with plain-language labels. These are real screenshots.</p>
     </div>
     <div class="flow" aria-roledescription="carousel">
-      <figure class="slide" data-i="0"><img src="img/play.webp" alt="Starlight's Play page" width="980" height="640" loading="lazy"><figcaption>Play</figcaption></figure>
-      <figure class="slide" data-i="1"><img src="img/settings.webp" alt="Starlight's Settings page with renderer and DLSS options" width="980" height="640" loading="lazy"><figcaption>Settings</figcaption></figure>
-      <figure class="slide" data-i="2"><img src="img/mods.webp" alt="Starlight's Mods page with sound, font and sky options" width="980" height="640" loading="lazy"><figcaption>Mods</figcaption></figure>
+      <figure class="slide"><img src="img/play.webp" alt="Starlight's Play page" width="980" height="640" loading="lazy"><figcaption>Play: a place ID or any Roblox link</figcaption></figure>
+      <figure class="slide"><img src="img/settings.webp" alt="Settings: renderer, GameMode and memory cap" width="980" height="640" loading="lazy"><figcaption>Settings: renderer, GameMode, memory</figcaption></figure>
+      <figure class="slide"><img src="img/upscaling.webp" alt="Settings: render scale, upscaler and DLSS model" width="980" height="640" loading="lazy"><figcaption>Upscaling: render scale, DLSS model, sharpening</figcaption></figure>
+      <figure class="slide"><img src="img/overlay.webp" alt="Settings: overlay key, position and stats" width="980" height="640" loading="lazy"><figcaption>Overlay: key, corner and stats</figcaption></figure>
+      <figure class="slide"><img src="img/region.webp" alt="Settings: region toast and Discord presence" width="980" height="640" loading="lazy"><figcaption>Region and Discord</figcaption></figure>
+      <figure class="slide"><img src="img/flags.webp" alt="Settings: FastFlags with labels" width="980" height="640" loading="lazy"><figcaption>FastFlags, labelled</figcaption></figure>
+      <figure class="slide"><img src="img/mods.webp" alt="Mods: death sound, movement sounds, font and sky" width="980" height="640" loading="lazy"><figcaption>Mods: sounds, font, sky, cursors</figcaption></figure>
+      <figure class="slide"><img src="img/appearance.webp" alt="Appearance: eye candy, loading popup and custom CSS" width="980" height="640" loading="lazy"><figcaption>Appearance: effects and custom CSS</figcaption></figure>
     </div>
-    <div class="flow-tabs" role="tablist">
-      <button type="button" role="tab" data-go="0">Play</button>
-      <button type="button" role="tab" data-go="1">Settings</button>
-      <button type="button" role="tab" data-go="2">Mods</button>
+    <div class="flow-nav">
+      <button class="arrow" type="button" data-step="-1" aria-label="Previous screenshot">‹</button>
+      <div class="flow-dots" role="tablist"></div>
+      <button class="arrow" type="button" data-step="1" aria-label="Next screenshot">›</button>
     </div>
   </section>
 
   <!-- ---- install ------------------------------------------------------------------------------------------- -->
   <section id="install" class="install">
-    <div class="section-head reveal">
+    <div class="section-head">
       <span class="kicker">Install</span>
       <h2>One command. No root.</h2>
-      <p>Paste this into a terminal. The script checks your system, lists any missing packages and installs them only
-        if you agree, then puts Starlight in your home folder and adds it to your app menu.</p>
+      <p>Paste this into a terminal. Starlight installs into your home folder and adds itself to your app menu.</p>
     </div>
-    <div class="install-box reveal">
-      <div class="cmd big" data-copy="curl -fsSL https://starlight.qkyubit.dev/install.sh | sh">
-        <span class="prompt">$</span>
-        <code>curl -fsSL https://starlight.qkyubit.dev/install.sh | sh</code>
-        <button class="copy" type="button" aria-label="Copy install command">Copy</button>
+    <div class="install-grid">
+      <div class="install-main">
+        <div class="cmd big" data-copy="curl -fsSL https://starlight.qkyubit.dev/install.sh | sh">
+          <span class="prompt">$</span>
+          <code>curl -fsSL https://starlight.qkyubit.dev/install.sh | sh</code>
+          <button class="copy" type="button" aria-label="Copy install command">Copy</button>
+        </div>
+        <ol class="steps">
+          <li><b>Checks your system</b>x86-64, a supported distribution, the tools it needs.</li>
+          <li><b>Offers missing packages</b>Lists them and installs them with your package manager only if you agree.</li>
+          <li><b>Downloads and verifies</b>The latest release from GitHub, checked against its SHA-256.</li>
+          <li><b>Installs for you only</b>Into <code>~/.local/lib/starlight</code>; nothing system-wide.</li>
+          <li><b>Hooks up Roblox links</b>An app-menu entry, the <code>starlight</code> command, and Play buttons on roblox.com.</li>
+        </ol>
+        <p class="small-print">Prefer to read it first? <a href="install.sh">View install.sh</a>. Releases are also on
+          <a href="https://github.com/qkyubit/Starlight-ROBLOX-Client/releases">GitHub</a>.</p>
       </div>
-      <p class="small-print">Prefer to read it first? <a href="install.sh">View install.sh</a>. Releases are also on
-        <a href="https://github.com/qkyubit/Starlight-ROBLOX-Client/releases">GitHub</a>.</p>
+      <div class="req">
+        <div class="tilt card">
+          <h3>You need</h3>
+          <ul>
+            <li>An x86-64 PC</li>
+            <li>Debian 13+, Ubuntu 24.04+, Fedora 41+ or Arch (and their spins)</li>
+            <li>A GPU with a current Vulkan driver</li>
+            <li>A Roblox account</li>
+          </ul>
+        </div>
+        <div class="tilt card">
+          <h3>Update</h3>
+          <p>Run the same command again. Your settings, mods and Roblox login stay as they are.</p>
+          <h3>DLSS</h3>
+          <p>On an NVIDIA RTX card, press <em>Download DLSS</em> in Settings. The files come from NVIDIA; Starlight
+            never ships them.</p>
+        </div>
+        <div class="tilt card">
+          <h3>Remove</h3>
+          <p>One script removes everything: the app, its menu entries, settings, mods, the downloaded Roblox client
+            and caches.</p>
+          <div class="cmd" data-copy="~/.local/lib/starlight/uninstall.sh"><code>~/.local/lib/starlight/uninstall.sh</code><button class="copy" type="button" aria-label="Copy uninstall command">Copy</button></div>
+        </div>
+      </div>
     </div>
-    <div class="req">
-      <div class="reveal tilt card">
-        <h3>You need</h3>
-        <ul>
-          <li>An x86-64 PC</li>
-          <li>Debian 13+, Ubuntu 24.04+, Fedora 41+ or Arch (and their spins)</li>
-          <li>A GPU with a current Vulkan driver</li>
-          <li>A Roblox account</li>
-        </ul>
-      </div>
-      <div class="reveal tilt card">
-        <h3>Update</h3>
-        <p>Run the same command again. Your settings, mods and Roblox login stay as they are.</p>
-        <h3>DLSS</h3>
-        <p>On an NVIDIA RTX card, press <em>Download DLSS</em> in Settings. The files come from NVIDIA; Starlight
-          never ships them.</p>
-      </div>
-      <div class="reveal tilt card">
-        <h3>Remove</h3>
-        <p>One script removes everything: the app, its menu entries, settings, mods, the downloaded Roblox client and
-          caches.</p>
-        <div class="cmd" data-copy="~/.local/lib/starlight/uninstall.sh"><code>~/.local/lib/starlight/uninstall.sh</code><button class="copy" type="button" aria-label="Copy uninstall command">Copy</button></div>
-      </div>
+  </section>
+
+  <!-- ---- planned ------------------------------------------------------------------------------------------- -->
+  <section class="planned">
+    <div class="section-head">
+      <span class="kicker">Planned</span>
+      <h2>What's next.</h2>
+    </div>
+    <div class="plan-row">
+      <div class="plan"><span>01</span><b>Touchscreens</b><p>Real touches reach Roblox, with its mobile controls.</p></div>
+      <div class="plan"><span>02</span><b>High-DPI screens</b><p>A Retina-style UI scale that follows your desktop's.</p></div>
+      <div class="plan"><span>03</span><b>Less texture pop-in</b><p>Full-quality textures sooner after you join.</p></div>
+      <div class="plan"><span>04</span><b>Overlay on OpenGL</b><p>The stats panel and toasts on the fallback renderer too.</p></div>
     </div>
   </section>
 
   <!-- ---- faq ----------------------------------------------------------------------------------------------- -->
   <section id="faq" class="faq">
-    <div class="section-head reveal">
+    <div class="section-head">
       <span class="kicker">FAQ</span>
       <h2>Good questions.</h2>
     </div>
     <div class="qa">
-      <details class="reveal">
+      <details>
         <summary>Is this Wine?</summary>
         <p>No. Starlight doesn't run Windows programs. It loads the Mac client's machine code directly and supplies the
           macOS pieces it expects: an Objective-C runtime, system libraries and Metal, written from scratch for Linux.</p>
       </details>
-      <details class="reveal">
+      <details>
         <summary>Why the Mac client?</summary>
         <p>macOS is a Unix, like Linux, so far less has to be translated than with the Windows client. Its Metal
           renderer also carries Roblox's full set of graphics effects.</p>
       </details>
-      <details class="reveal">
+      <details>
         <summary>Does Starlight change Roblox?</summary>
         <p>Never. Roblox's files stay exactly as Roblox ships them, on disk and in memory. Mods are swapped in only as
           the game opens its files, and FastFlags are limited to the ones Roblox allows.</p>
       </details>
-      <details class="reveal">
+      <details>
         <summary>Can I get banned?</summary>
         <p>Starlight doesn't touch Roblox's code and only uses settings Roblox permits. It is still not an official
           Roblox client, so nobody can promise anything on Roblox's behalf. Play with that in mind.</p>
       </details>
-      <details class="reveal">
+      <details>
+        <summary>Is my login safe?</summary>
+        <p>You sign in on Roblox's own login screen; its captcha opens in a web window. Starlight never stores your password; Roblox's
+          session is kept in your home folder, readable only by you, as it would be on a Mac.</p>
+      </details>
+      <details>
         <summary>Which graphics cards work?</summary>
         <p>Any GPU with a current Vulkan driver should work. Starlight is developed on NVIDIA, so reports from AMD
           and Intel users are very welcome. DLSS needs an NVIDIA RTX card; everyone else gets AMD FSR.</p>
       </details>
-      <details class="reveal">
+      <details>
+        <summary>Where are my files?</summary>
+        <p>Settings in <code>~/.config/starlight</code>, mods and the Roblox client in
+          <code>~/.local/share/starlight</code>, the program in <code>~/.local/lib/starlight</code>. The uninstall script
+          removes all of them.</p>
+      </details>
+      <details>
         <summary>Is it open source?</summary>
         <p>Yes, under the GPL-3.0. The code, issues and releases live on
           <a href="https://github.com/qkyubit/Starlight-ROBLOX-Client">GitHub</a>.</p>
@@ -273,7 +428,7 @@
     </div>
   </section>
 
-  <section class="final reveal">
+  <section class="final">
     <img class="spin-star" src="icon.svg" alt="" width="96" height="96">
     <h2>Ready when you are.</h2>
     <div class="cmd" data-copy="curl -fsSL https://starlight.qkyubit.dev/install.sh | sh">

@@ -1,14 +1,38 @@
 // Starlight website effects: a 3D star field that warps with scrolling, the tilting hero scene, tilt cards, the
-// exploded layer stack, the screenshot coverflow, copy buttons. Plain JS, no libraries.
+// exploded layer stack, the feature demos, the screenshot coverflow, copy buttons. Plain JS, no libraries.
 'use strict';
 const root = document.documentElement;
 root.classList.add('js');
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const fine = matchMedia('(pointer: fine)').matches;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+
+// ---- the frame: the middle column. Stars are drawn only beside it; a grid spotlight inside it follows the pointer --
+const frameEl = $('.frame'), glow = $('.frame-glow');
+let frameL = 0, frameR = 0, gridL = 0, gridW = 0;
+function measureFrame() {
+  const r = frameEl.getBoundingClientRect();
+  frameL = r.left; frameR = r.right;
+  gridL = r.left + frameEl.clientLeft; gridW = frameEl.clientWidth;
+}
+measureFrame();
+addEventListener('resize', measureFrame);
+if (fine) {
+  const G = 56, R = 280; // grid cell (style.css), spotlight radius
+  addEventListener('pointermove', e => {
+    const gx = e.clientX - gridL - R, gy = e.clientY - R;
+    const ox = (gridW - G) / 2 - gx; // the frame's grid is centred (background-position: 50% 0)
+    glow.style.transform = `translate(${gx}px, ${gy}px)`;
+    glow.style.backgroundPosition = `${ox}px ${-gy}px, ${ox}px ${-gy}px, 0 0`;
+    frameEl.classList.add('lit');
+  }, { passive: true });
+  addEventListener('mouseout', e => { if (!e.relatedTarget) frameEl.classList.remove('lit'); });
+}
 
 // ---- star field: points in 3D flying toward the viewer; scroll speed turns them into streaks ----------------------
-const canvas = document.getElementById('stars');
+const canvas = $('#stars');
 const ctx = canvas.getContext('2d');
 let W = 0, H = 0, dpr = 1, speed = 0.15, lastScroll = scrollY, mouseX = 0, mouseY = 0, camX = 0, camY = 0;
 const stars = Array.from({ length: 700 }, () => spawn({}, false));
@@ -40,6 +64,12 @@ function frame(now) {
   camY += (mouseY * 0.08 - camY) * 0.04 * dt;
   ctx.clearRect(0, 0, W, H);
   ctx.lineCap = 'round';
+  if (frameL < 1) { if (!calm) requestAnimationFrame(frame); return; } // the frame fills the screen: no sides to draw
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, frameL * dpr, H);
+  ctx.rect(frameR * dpr, 0, W - frameR * dpr, H);
+  ctx.clip();
   for (const s of stars) {
     s.pz = s.z;
     s.z -= 0.0025 * speed * dt;
@@ -55,17 +85,22 @@ function frame(now) {
     ctx.lineTo(x + 0.01, y);
     ctx.stroke();
   }
+  ctx.restore();
   if (!calm) requestAnimationFrame(frame);
 }
 resize();
 addEventListener('resize', resize);
 requestAnimationFrame(frame);
 
-// ---- hero scene: straightens while scrolling, follows the pointer ------------------------------------------------
-const scene = document.querySelector('.scene');
-function sceneScroll() { scene.style.setProperty('--p', clamp((scrollY + innerHeight - scene.offsetTop - scene.offsetHeight * 0.5) / (innerHeight * 0.6), 0, 1).toFixed(3)); }
+// ---- hero scene: straightens while scrolling (from where it first sits in view), follows the pointer ---------------
+const scene = $('.scene');
+function sceneScroll() {
+  const start = Math.max(0, scene.offsetTop + scene.offsetHeight * 0.5 - innerHeight);
+  scene.style.setProperty('--p', clamp((scrollY - start) / (innerHeight * 0.5), 0, 1).toFixed(3));
+}
 if (!calm) {
   addEventListener('scroll', sceneScroll, { passive: true });
+  addEventListener('resize', sceneScroll);
   sceneScroll();
   addEventListener('pointermove', e => {
     mouseX = e.clientX / innerWidth * 2 - 1;
@@ -73,23 +108,30 @@ if (!calm) {
     scene.style.setProperty('--mx', mouseX.toFixed(3));
     scene.style.setProperty('--my', mouseY.toFixed(3));
   }, { passive: true });
-  // The overlay panel's numbers move like a live game.
-  const fps = document.querySelector('[data-fps]'), ft = document.querySelector('[data-ft]');
+}
+
+// Live-looking numbers in the hero panel and the overlay demo.
+function fpsTicker(fpsEl, ftEl, base, spread) {
   setInterval(() => {
-    const v = 141 + Math.round(Math.random() * 6);
-    fps.textContent = v;
-    ft.textContent = (1000 / v).toFixed(1) + ' ms';
+    const v = base + Math.round(Math.random() * spread);
+    fpsEl.textContent = v;
+    ftEl.textContent = (1000 / v).toFixed(1) + ' ms';
   }, 500);
+}
+if (!calm) {
+  fpsTicker($('[data-fps]'), $('[data-ft]'), 141, 6);
+  fpsTicker($('[data-demo-fps]'), $('[data-demo-ft]'), 236, 9);
 }
 
 // ---- tilt cards with a glare that follows the pointer ------------------------------------------------------------
 if (fine && !calm) {
-  for (const card of document.querySelectorAll('.tilt')) {
+  for (const card of $$('.tilt')) {
+    const strength = card.offsetWidth > 500 ? 5 : 12; // big demo cards tilt less
     card.addEventListener('pointermove', e => {
       const r = card.getBoundingClientRect();
       const px = (e.clientX - r.left) / r.width, py = (e.clientY - r.top) / r.height;
-      card.style.setProperty('--ry', ((px - 0.5) * 12).toFixed(2) + 'deg');
-      card.style.setProperty('--rx', ((0.5 - py) * 12).toFixed(2) + 'deg');
+      card.style.setProperty('--ry', ((px - 0.5) * strength).toFixed(2) + 'deg');
+      card.style.setProperty('--rx', ((0.5 - py) * strength).toFixed(2) + 'deg');
       card.style.setProperty('--gx', (px * 100).toFixed(1) + '%');
       card.style.setProperty('--gy', (py * 100).toFixed(1) + '%');
     });
@@ -110,48 +152,120 @@ function countUp(el) {
   };
   requestAnimationFrame(step);
 }
+// Everything below the hero fades and rises in as it enters, staggered in reading order; sections draw their divider.
+const revealSel = '.numbers > div, .section-head > *, .stack, .layers > li, .bento > *, .spec-grid > *, .flow, .flow-nav, ' +
+  '.install-main > .cmd, .steps > li, .small-print, .req > *, .plan-row > *, .qa > *, .final > *, footer > *';
 const seen = new IntersectionObserver(entries => {
-  for (const en of entries) {
-    if (!en.isIntersecting) continue;
-    en.target.classList.add('in');
-    if (!calm) en.target.querySelectorAll('[data-count]').forEach(countUp);
-    seen.unobserve(en.target);
-  }
-}, { threshold: 0.18 });
-document.querySelectorAll('.reveal, .stack').forEach((el, i) => {
-  el.style.transitionDelay = el.classList.contains('card') ? `${(i % 4) * 70}ms` : '';
-  seen.observe(el);
+  let n = 0;
+  entries
+    .filter(en => en.isIntersecting || en.boundingClientRect.bottom < 0) // above the view (reload mid-page): no wait
+    .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top || a.boundingClientRect.left - b.boundingClientRect.left)
+    .forEach(en => {
+      const el = en.target;
+      const delay = en.isIntersecting && el.classList.contains('reveal') ? Math.min(n++, 6) * 80 : 0;
+      seen.unobserve(el);
+      el.style.transitionDelay = `${delay}ms`;
+      el.classList.add('in');
+      if (!calm) el.querySelectorAll('[data-count]').forEach(countUp);
+      // once settled, drop .reveal so the element's own transitions (tilt, hover) apply again
+      setTimeout(() => { el.classList.remove('reveal'); el.style.transitionDelay = ''; }, delay + 1200);
+    });
+}, { rootMargin: '0px 0px -8% 0px' });
+if (!calm) $$(revealSel).forEach(el => el.classList.add('reveal'));
+$$(`${revealSel}, main > section`).forEach(el => seen.observe(el));
+
+// ---- demo: overlay key and corner ---------------------------------------------------------------------------------
+const game = $('.game');
+function press(key) { key.classList.add('hit'); setTimeout(() => key.classList.remove('hit'), 120); }
+$('[data-toggle-overlay]').addEventListener('click', e => { press(e.currentTarget); game.classList.toggle('off'); });
+for (const b of $$('.b-overlay .seg button')) {
+  b.addEventListener('click', () => {
+    game.dataset.pos = b.dataset.pos;
+    game.classList.remove('off');
+    $$('.b-overlay .seg button').forEach(x => x.classList.toggle('on', x === b));
+  });
+}
+
+// ---- demo: render scale ------------------------------------------------------------------------------------------
+const rs = $('.rs');
+for (const b of $$('[data-rs]')) {
+  b.addEventListener('click', () => {
+    const r = +b.dataset.rs;
+    rs.style.setProperty('--r', r);
+    $('[data-rs-in]').textContent = `${Math.round(2560 * r)}×${Math.round(1440 * r)}`;
+    $$('[data-rs]').forEach(x => x.classList.toggle('on', x === b));
+  });
+}
+
+// ---- demo: region toast and one-key rejoin -----------------------------------------------------------------------
+const toastBox = $('.toast-demo'), toastText = $('[data-toast-text]');
+let rejoinTimers = [];
+function offer() {
+  toastBox.dataset.state = 'offer';
+  toastText.innerHTML = 'Server: Frankfurt, DE, outside GB. Press <b>F8</b> to rejoin';
+}
+$('[data-rejoin]').addEventListener('click', e => {
+  press(e.currentTarget);
+  if (toastBox.dataset.state !== 'offer') return;
+  rejoinTimers.forEach(clearTimeout);
+  toastBox.dataset.state = 'rejoining';
+  toastText.textContent = 'Rejoining…';
+  rejoinTimers = [
+    setTimeout(() => { toastBox.dataset.state = 'rejoined'; toastText.textContent = 'Rejoined: London, GB'; }, 1400),
+    setTimeout(offer, 5000),
+  ];
 });
 
+// ---- demo: Discord presence timer and mod switches ---------------------------------------------------------------
+const elapsed = $('[data-elapsed]'), t0 = Date.now() - 754000;
+const tick = () => {
+  const s = Math.floor((Date.now() - t0) / 1000);
+  elapsed.textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')} elapsed`;
+};
+tick();
+setInterval(tick, 1000);
+$$('.mod-list li').forEach(li => li.addEventListener('click', () => li.querySelector('.sw').classList.toggle('on')));
+
 // ---- screenshot coverflow ----------------------------------------------------------------------------------------
-const slides = [...document.querySelectorAll('.slide')];
-const tabs = [...document.querySelectorAll('.flow-tabs button')];
+const slides = $$('.slide');
+const dots = $('.flow-dots');
+slides.forEach((s, i) => {
+  const d = document.createElement('button');
+  d.type = 'button';
+  d.setAttribute('role', 'tab');
+  d.setAttribute('aria-label', s.querySelector('figcaption').textContent);
+  d.addEventListener('click', () => { show(i); autoplay(); });
+  dots.append(d);
+});
 let current = 0, timer = 0;
 function show(n) {
   current = (n + slides.length) % slides.length;
+  const reach = innerWidth >= 1100 ? 2 : 1; // neighbours shown on each side
   slides.forEach((s, i) => {
     let o = i - current;
     if (o > slides.length / 2) o -= slides.length;
     if (o < -slides.length / 2) o += slides.length;
     const a = Math.abs(o);
-    s.style.transform = `translateX(${o * 46}%) translateZ(${-a * 260}px) rotateY(${-o * 38}deg)`;
-    s.style.opacity = a > 1 ? 0 : 1 - a * 0.35;
-    s.style.filter = a ? 'brightness(.55) saturate(.8)' : 'none';
+    s.style.transform = `translateX(${o * 42}%) translateZ(${-a * 240}px) rotateY(${-Math.sign(o) * Math.min(a, 2) * 24}deg)`;
+    s.style.opacity = a > reach ? 0 : 1 - a * 0.28;
+    s.style.filter = a ? `brightness(${0.62 - a * 0.1}) saturate(.8)` : 'none';
     s.style.zIndex = 10 - a;
+    s.style.pointerEvents = a > reach ? 'none' : '';
     s.classList.toggle('on', !a);
   });
-  tabs.forEach((t, i) => t.setAttribute('aria-selected', i === current));
+  [...dots.children].forEach((d, i) => d.setAttribute('aria-selected', i === current));
 }
 function autoplay() { clearInterval(timer); if (!calm) timer = setInterval(() => show(current + 1), 4500); }
 slides.forEach((s, i) => s.addEventListener('click', () => { show(i); autoplay(); }));
-tabs.forEach((t, i) => t.addEventListener('click', () => { show(i); autoplay(); }));
-document.querySelector('.flow').addEventListener('pointerenter', () => clearInterval(timer));
-document.querySelector('.flow').addEventListener('pointerleave', autoplay);
+$$('.flow-nav .arrow').forEach(a => a.addEventListener('click', () => { show(current + +a.dataset.step); autoplay(); }));
+$('.flow').addEventListener('pointerenter', () => clearInterval(timer));
+$('.flow').addEventListener('pointerleave', autoplay);
+addEventListener('resize', () => show(current));
 show(0);
 autoplay();
 
 // ---- copy buttons ------------------------------------------------------------------------------------------------
-for (const box of document.querySelectorAll('[data-copy]')) {
+for (const box of $$('[data-copy]')) {
   const btn = box.querySelector('.copy');
   btn.addEventListener('click', async () => {
     try {
