@@ -199,8 +199,8 @@ pub fn run_main_once(max_wait: f64) {
     run_sources();
     let pending = !TASKS.lock().unwrap().is_empty();
     let mut wait = if pending { 0.0 } else { next_timer.min(max_wait).max(0.0) };
-    if super::webview::pump() {
-        wait = wait.min(0.008); // keep GTK (web views) responsive
+    if let Some(soon) = super::webview::pump() {
+        wait = wait.min(soon); // keep GTK (web views) responsive
     }
     let mut e = sdl::Event([0; 128]);
     let got = unsafe { sdl::SDL_WaitEventTimeout(&mut e, (wait * 1000.0).ceil() as i32) };
@@ -229,7 +229,6 @@ fn probe_input(e: &sdl::Event) -> bool {
             // click the username field (500,317) at 16 s, type "test" from 17 s (never submitted).
             let poke = cfg!(feature = "dev") && std::env::var("STARLIGHT_DEBUG_INPUT").is_ok_and(|v| v == "poke");
             std::thread::spawn(move || {
-                type Step = (f64, u32, [u32; 2], (f32, f32)); // time, SDL event, [scancode, key], (x, y)
                 let mut script: Vec<Step> = Vec::new();
                 if cfg!(feature = "dev") && poke {
                     for i in 0..50 {
@@ -277,6 +276,11 @@ fn probe_input(e: &sdl::Event) -> bool {
                         script.push((t0 + 0.08, sdl::EVENT_KEY_UP, [scan, key], (0.0, 0.0)));
                     }
                 }
+                // STARLIGHT_POKE_SCRIPT="15 click 500,417; 16 type hello; 17 key ctrl+a; 18 wheel 500,400,-3" replaces it all.
+                let custom = std::env::var("STARLIGHT_POKE_SCRIPT").ok().filter(|_| cfg!(feature = "dev") && poke);
+                if let Some(text) = &custom {
+                    script = poke_script(text);
+                }
                 script.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let start = std::time::Instant::now();
                 let mut next = 0;
@@ -290,10 +294,19 @@ fn probe_input(e: &sdl::Event) -> bool {
                         next += 1;
                         p.0[..4].copy_from_slice(&kind.to_le_bytes());
                         p.0[16..20].copy_from_slice(&window.to_le_bytes());
+                        if custom.is_some() && (kind == sdl::EVENT_KEY_DOWN || kind == sdl::EVENT_KEY_UP) {
+                            // The script carries SDL's modifier bits in `x`.
+                            unsafe { sdl::SDL_SetModState(x as u16) };
+                            p.0[32..34].copy_from_slice(&(x as u16).to_le_bytes());
+                        }
                         if kind == sdl::EVENT_KEY_DOWN || kind == sdl::EVENT_KEY_UP {
                             p.0[24..28].copy_from_slice(&scan.to_le_bytes());
                             p.0[28..32].copy_from_slice(&key.to_le_bytes());
                             p.0[36] = (kind == sdl::EVENT_KEY_DOWN) as u8;
+                        } else if kind == sdl::EVENT_MOUSE_WHEEL {
+                            p.0[28..32].copy_from_slice(&f32::from_bits(scan).to_le_bytes()); // y; the pointer goes last
+                            p.0[36..40].copy_from_slice(&x.to_le_bytes());
+                            p.0[40..44].copy_from_slice(&y.to_le_bytes());
                         } else {
                             if kind != sdl::EVENT_MOUSE_MOTION {
                                 p.0[24] = 1;
@@ -335,6 +348,57 @@ fn probe_input(e: &sdl::Event) -> bool {
         SINCE.store(t, Relaxed);
     }
     e.kind() == PROBE
+}
+
+/// One scripted input step: time, SDL event, [scancode, key], (x, y).
+type Step = (f64, u32, [u32; 2], (f32, f32));
+/// `<seconds> click x,y | move x,y | wheel x,y,dy | type text | key [ctrl+|super+|shift+]letter | f11 -`, separated by `;`.
+fn poke_script(text: &str) -> Vec<Step> {
+    let mut out = Vec::new();
+    let mut press = |t: f64, c: u8, mods: u16| {
+        let scan = match c {
+            b' ' => 44,
+            b'0' => 39,
+            b'1'..=b'9' => u32::from(c - b'1') + 30,
+            _ => u32::from(c - b'a') + 4,
+        };
+        out.push((t, sdl::EVENT_KEY_DOWN, [scan, u32::from(c)], (f32::from(mods), 0.0)));
+        out.push((t + 0.05, sdl::EVENT_KEY_UP, [scan, u32::from(c)], (f32::from(mods), 0.0)));
+    };
+    let mut pointer = Vec::new();
+    for step in text.split(';') {
+        let mut words = step.trim().splitn(3, ' ');
+        let (Some(at), Some(what), Some(arg)) = (words.next().and_then(|t| t.parse::<f64>().ok()), words.next(), words.next()) else { continue };
+        let n: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        match (what, &n[..]) {
+            ("type", _) => arg.bytes().filter(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b' ')).enumerate().for_each(|(i, c)| press(at + i as f64 * 0.1, c, 0)),
+            ("key", _) => {
+                let (mods, letter) = arg.rsplit_once('+').unwrap_or(("", arg));
+                let mods = [("shift", 0x1), ("ctrl", 0x40), ("super", 0x400)].iter().filter(|m| mods.contains(m.0)).fold(0, |a, m| a | m.1);
+                letter.bytes().filter(u8::is_ascii_lowercase).for_each(|c| press(at, c, mods));
+                for (bit, scan) in [(0x1, 225), (0x40, 224), (0x400, 227)] {
+                    if mods & bit != 0 {
+                        pointer.push((at - 0.05, sdl::EVENT_KEY_DOWN, [scan, 0], (f32::from(mods), 0.0)));
+                        pointer.push((at + 0.1, sdl::EVENT_KEY_UP, [scan, 0], (0.0, 0.0)));
+                    }
+                }
+            }
+            ("click", &[x, y]) => {
+                pointer.push((at, sdl::EVENT_MOUSE_MOTION, [0, 0], (x, y)));
+                pointer.push((at + 0.02, sdl::EVENT_MOUSE_BUTTON_DOWN, [0, 0], (x, y)));
+                pointer.push((at + 0.06, sdl::EVENT_MOUSE_BUTTON_UP, [0, 0], (x, y)));
+            }
+            ("f11", _) => {
+                pointer.push((at, sdl::EVENT_KEY_DOWN, [68, 0x4000_0044], (0.0, 0.0)));
+                pointer.push((at + 0.05, sdl::EVENT_KEY_UP, [68, 0x4000_0044], (0.0, 0.0)));
+            }
+            ("move", &[x, y]) => pointer.push((at, sdl::EVENT_MOUSE_MOTION, [0, 0], (x, y))),
+            ("wheel", &[x, y, dy]) => pointer.push((at, sdl::EVENT_MOUSE_WHEEL, [dy.to_bits(), 0], (x, y))),
+            _ => eprintln!("starlight-rt: poke: cannot read {step:?}"),
+        }
+    }
+    out.extend(pointer);
+    out
 }
 
 fn handle(e: &sdl::Event) {

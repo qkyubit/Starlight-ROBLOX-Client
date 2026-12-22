@@ -50,7 +50,7 @@ fn resources(g: &Gpu) -> Option<Resources> {
     let sci = SamplerCreateInfo { address_mode_u: 2, address_mode_v: 2, address_mode_w: 2, max_lod: 0.0, ..Default::default() }; // nearest, clamp to edge
     let mut sampler = 0;
     gpu::check("vkCreateSampler", call!(g.f, create_sampler(g.device, &sci, gpu::null(), &mut sampler))).ok()?;
-    Some(Resources { pipelines: HashMap::new(), layout, sampler, textures: [None, None] })
+    Some(Resources { pipelines: HashMap::new(), layout, sampler, textures: [const { None }; crate::overlay::SLOTS] })
 }
 
 fn pipeline(g: &Gpu, layout: u64, format: u32) -> Option<Pipeline> {
@@ -113,10 +113,58 @@ fn upload(img: &crate::overlay::Image) -> Id {
     let tex = objects::dev_new_texture(0, 0, desc);
     release(desc);
     if let Some(t) = texture(tex) {
-        let r = Region { x: 0, y: 0, z: 0, w: img.w as u64, h: img.h as u64, d: 1 };
-        encode::upload(gpu::gpu(), t, r, 0, 0, img.pixels.as_ptr(), img.w as u64 * 4, 0);
+        fill(t, img);
     }
     tex
+}
+fn fill(t: &objects::Texture, img: &crate::overlay::Image) {
+    let r = Region { x: 0, y: 0, z: 0, w: img.w as u64, h: img.h as u64, d: 1 };
+    encode::upload(gpu::gpu(), t, r, 0, 0, img.pixels.as_ptr(), img.w as u64 * 4, 0);
+}
+
+/// Page textures the GPU is done with, and how many pages have left the screen. A web page brings new pixels up to 60
+/// times a second; making a full-screen texture for each took longer than filling it.
+static SPARE: Mutex<(Vec<Id>, u64)> = Mutex::new((Vec::new(), 0));
+
+fn recycle(tex: Id) {
+    let page = SPARE.lock().unwrap().1;
+    gpu::gpu().retire(move |_| {
+        let mut spare = SPARE.lock().unwrap();
+        if spare.1 == page {
+            spare.0.push(tex);
+        } else {
+            drop(spare);
+            release(tex);
+        }
+    });
+}
+/// A page texture holding `img`'s pixels.
+fn upload_page(img: &crate::overlay::Image) -> Id {
+    while let Some(tex) = { SPARE.lock().unwrap().0.pop() } {
+        if let Some(t) = texture(tex).filter(|t| (t.width, t.height) == (img.w, img.h)) {
+            fill(t, img);
+            return tex;
+        }
+        release(tex); // another size: the window changed
+    }
+    upload(img)
+}
+
+/// Frees the texture of an element that left the screen.
+pub fn forget(slot: usize) {
+    if let Some(res) = RES.lock().unwrap().as_mut()
+        && let Some((_, texture)) = res.textures[slot].take()
+    {
+        release(texture); // freed once the GPU is done with it
+    }
+    if slot == crate::overlay::WEB {
+        let spare = {
+            let mut s = SPARE.lock().unwrap();
+            s.1 += 1;
+            std::mem::take(&mut s.0)
+        };
+        spare.into_iter().for_each(|t| release(t));
+    }
 }
 
 /// Draws the overlay into `view` (a swapchain image in GENERAL layout, `w`×`h`, Vulkan format `format`).
@@ -137,10 +185,20 @@ pub fn draw(g: &Gpu, cmd: usize, view: u64, format: u32, w: u32, h: u32) {
     for (img, _) in &elements {
         let slot = &mut res.textures[img.slot];
         if slot.as_ref().is_none_or(|t| t.0 != img.generation) {
-            if let Some((_, old)) = slot.take() {
-                release(old); // freed once the GPU is done with it
+            let old = slot.take();
+            if img.slot == crate::overlay::WEB {
+                let start = std::time::Instant::now();
+                *slot = Some((img.generation, upload_page(img)));
+                if let Some((_, old)) = old {
+                    recycle(old);
+                }
+                crate::overlay::lag::uploaded(start);
+            } else {
+                *slot = Some((img.generation, upload(img)));
+                if let Some((_, old)) = old {
+                    release(old); // freed once the GPU is done with it
+                }
             }
-            *slot = Some((img.generation, upload(img)));
         }
     }
     let p = &res.pipelines[&format];

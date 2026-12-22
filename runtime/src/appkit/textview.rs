@@ -152,6 +152,28 @@ fn interpret(this: Id, event: Id) {
 extern "C" fn tv_key_down(this: Id, _: Sel, event: Id) {
     interpret(this, event);
 }
+/// Ctrl+V or Cmd+V: does what the Mac's Edit > Paste does, if `focus` is Roblox's input view and one of its text boxes is
+/// being edited. (The view keeps the focus in games too, where Ctrl+V is the game's.) Roblox handles Ctrl+A, C and X itself.
+pub fn paste_shortcut(focus: Id, modifiers: usize, key: &str) -> bool {
+    const CTRL_OR_CMD: usize = 1 << 18 | 1 << 20;
+    const ALT: usize = 1 << 19;
+    if key != "v" || modifiers & CTRL_OR_CMD == 0 || modifiers & ALT != 0 || focus == 0 {
+        return false;
+    }
+    let editing = ivar_offset(isa(focus), "_hasFocusedTextbox").is_some_and(|at| unsafe { *((focus as isize + at) as *const u8) != 0 });
+    if editing {
+        msg1(focus, sel("paste:"), 0);
+    }
+    editing
+}
+/// -paste:: the clipboard's text goes in as if typed.
+extern "C" fn tv_paste(this: Id, _: Sel, _sender: Id) {
+    let text = clipboard_text();
+    if !text.is_empty() {
+        let f: extern "C" fn(Id, Sel, Id, NsRange) = unsafe { std::mem::transmute(msgsend::objc_msgSend as *const ()) };
+        f(this, sel("insertText:replacementRange:"), s(&text), NsRange { location: isize::MAX as usize, length: 0 });
+    }
+}
 extern "C" fn tv_interpret(this: Id, _: Sel, events: Id) {
     for &e in crate::objc::collections::items(events).clone().iter() {
         interpret(this, e);
@@ -206,11 +228,68 @@ extern "C" fn tv_no_attributes(_this: Id, _: Sel) -> Id {
     autorelease(crate::objc::collections::array(Vec::new()))
 }
 
+// ---- NSPasteboard: the desktop's clipboard, text only ----------------------------------------
+
+/// SDL's clipboard belongs to the main thread; Roblox may ask from any.
+pub fn clipboard_text() -> String {
+    if std::env::var_os("STARLIGHT_DEBUG_INPUT").is_some() {
+        eprintln!("starlight-rt: clipboard read, main thread: {}", runloop::is_main_thread());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    runloop::run_on_main_sync(move || unsafe {
+        let p = sdl::SDL_GetClipboardText();
+        let _ = tx.send(if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() });
+        sdl::SDL_free(p.cast());
+    });
+    rx.recv().unwrap_or_default()
+}
+pub fn set_clipboard_text(text: &str) -> bool {
+    if std::env::var_os("STARLIGHT_DEBUG_INPUT").is_some() {
+        eprintln!("starlight-rt: clipboard write of {} bytes, main thread: {}", text.len(), runloop::is_main_thread());
+    }
+    let Ok(text) = std::ffi::CString::new(text) else { return false };
+    let set = move || {
+        unsafe { sdl::SDL_SetClipboardText(text.as_ptr()) };
+    };
+    if runloop::is_main_thread() { set() } else { runloop::run_on_main(set) }
+    true
+}
+extern "C" fn pasteboard_general(_cls: Id, _: Sel) -> Id {
+    static GENERAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GENERAL.get_or_init(|| new_of("NSPasteboard"))
+}
+extern "C" fn pasteboard_string(_this: Id, _: Sel, _type: Id) -> Id {
+    match clipboard_text() {
+        t if t.is_empty() => 0,
+        t => s(&t),
+    }
+}
+extern "C" fn pasteboard_set_string(_this: Id, _: Sel, text: Id, _type: Id) -> bool {
+    text != 0 && set_clipboard_text(&string(text))
+}
+extern "C" fn pasteboard_write(_this: Id, _: Sel, objects: Id) -> bool {
+    items(objects).iter().copied().find(|&o| responds(isa(o), sel("UTF8String"))).is_some_and(|o| set_clipboard_text(&string(o)))
+}
+/// Called before every write; the write itself replaces what was there.
+extern "C" fn pasteboard_clear(_this: Id, _: Sel) -> isize {
+    0
+}
+
 macro_rules! m {
     ($($name:literal => $f:expr),* $(,)?) => { &[$(($name, $f as *const () as usize)),*] };
 }
 
 pub fn install() {
+    define_class(
+        "NSPasteboard",
+        class_named("NSObject"),
+        8,
+        m! {
+            "stringForType:" => pasteboard_string, "setString:forType:" => pasteboard_set_string,
+            "writeObjects:" => pasteboard_write, "clearContents" => pasteboard_clear,
+        },
+        m! { "generalPasteboard" => pasteboard_general },
+    );
     define_class(
         "NSTextView",
         class_named("NSView"),
@@ -221,7 +300,7 @@ pub fn install() {
             "deleteBackward:" => tv_delete_backward, "string" => tv_string, "setString:" => tv_set_string,
             "replaceCharactersInRange:withString:" => tv_replace_chars,
             "delegate" => tv_delegate, "setDelegate:" => tv_set_delegate, "selectedRange" => tv_selected_range,
-            "markedRange" => tv_marked_range, "hasMarkedText" => tv_no, "unmarkText" => tv_ignore,
+            "markedRange" => tv_marked_range, "paste:" => tv_paste, "hasMarkedText" => tv_no, "unmarkText" => tv_ignore,
             "validAttributesForMarkedText" => tv_no_attributes, "acceptsFirstResponder" => tv_yes,
             "setFieldEditor:" => tv_ignore1, "setEditable:" => tv_ignore1, "setSelectable:" => tv_ignore1,
             "setRichText:" => tv_ignore1, "setDrawsBackground:" => tv_ignore1, "setSelectedRange:" => tv_ignore1,

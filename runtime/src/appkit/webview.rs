@@ -1,21 +1,23 @@
 //! WKWebView on WebKitGTK (webkit2gtk-4.1, loaded with dlopen so it stays optional).
 //!
-//! Each WKWebView owns a WebKitWebView in its own GTK top-level window: GTK cannot draw into
-//! the SDL/GL window. The GTK window is shown while the WKWebView sits in an NSWindow and is
-//! not hidden, and GTK's main context is pumped from our run loop (`pump`). Navigation and UI
-//! delegates get the WebKit callbacks Roblox implements; page scripts reach native code through
-//! `window.webkit.messageHandlers.<name>.postMessage(...)`, as on macOS.
+//! Each WKWebView owns a WebKitWebView in a GTK window, shown while the WKWebView sits in an
+//! NSWindow and is not hidden. With the Metal renderer that window is offscreen and `webpanel`
+//! draws it inside the game window; with GL it is a window of its own. GTK's main context is
+//! pumped from our run loop (`pump`). Navigation and UI delegates get the WebKit callbacks Roblox
+//! implements; page scripts reach native code through
+//! `window.webkit.messageHandlers.<name>.postMessage(...)`, as on macOS. Cookies go through
+//! WKHTTPCookieStore: Roblox copies its login cookie into each web view with it.
 
 use super::*;
-use crate::objc::foundation::{block_data, block_invoke, rust_block};
+use crate::objc::foundation::{block_copy, block_data, block_invoke, rust_block};
 use crate::objc::web::{from_json, request};
 use std::ffi::{CStr, c_char, c_int, c_void};
 
-type G = *mut c_void;
+pub(super) type G = *mut c_void;
 
 macro_rules! api {
     ($($name:ident: fn($($a:ty),*) $(-> $r:ty)?;)*) => {
-        struct Api { $($name: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
+        pub(super) struct Api { $(pub(super) $name: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
         fn load_api() -> Option<Api> {
             Some(Api { $($name: unsafe {
                 std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($a),*) $(-> $r)?>(sym(concat!(stringify!($name), "\0"))?)
@@ -39,6 +41,7 @@ api! {
     gtk_window_set_title: fn(G, *const c_char);
     gtk_window_set_default_size: fn(G, c_int, c_int);
     gtk_window_present: fn(G);
+    gtk_window_resize: fn(G, c_int, c_int);
     gtk_container_add: fn(G, G);
     gtk_widget_show_all: fn(G);
     gtk_widget_hide: fn(G);
@@ -79,12 +82,120 @@ api! {
     webkit_policy_decision_use: fn(G);
     webkit_policy_decision_ignore: fn(G);
     webkit_web_view_evaluate_javascript: fn(G, *const c_char, isize, *const c_char, *const c_char, G, G, G);
+    webkit_web_context_get_default: fn() -> G;
+    webkit_web_context_new_ephemeral: fn() -> G;
+    webkit_web_context_get_cookie_manager: fn(G) -> G;
+    webkit_web_view_new_with_context: fn(G) -> G;
+    webkit_web_view_get_user_content_manager: fn(G) -> G;
+    webkit_cookie_manager_add_cookie: fn(G, G, G, *const c_void, *mut c_void);
+    webkit_cookie_manager_add_cookie_finish: fn(G, G, G) -> c_int;
+    webkit_cookie_manager_delete_cookie: fn(G, G, G, *const c_void, *mut c_void);
+    webkit_cookie_manager_delete_cookie_finish: fn(G, G, G) -> c_int;
+    webkit_cookie_manager_get_all_cookies: fn(G, G, *const c_void, *mut c_void);
+    webkit_cookie_manager_get_all_cookies_finish: fn(G, G, G) -> *mut GList;
+    soup_cookie_new: fn(*const c_char, *const c_char, *const c_char, *const c_char, c_int) -> G;
+    soup_cookie_free: fn(G);
+    soup_cookie_set_secure: fn(G, c_int);
+    soup_cookie_get_name: fn(G) -> *const c_char;
+    soup_cookie_get_value: fn(G) -> *const c_char;
+    soup_cookie_get_domain: fn(G) -> *const c_char;
+    soup_cookie_get_path: fn(G) -> *const c_char;
+    soup_cookie_get_secure: fn(G) -> c_int;
+    soup_cookie_get_expires: fn(G) -> G;
+    g_date_time_to_unix: fn(G) -> i64;
+    g_list_free: fn(*mut GList);
+    gtk_offscreen_window_new: fn() -> G;
+    gtk_offscreen_window_get_surface: fn(G) -> G;
+    gtk_box_new: fn(c_int, c_int) -> G;
+    gtk_box_pack_start: fn(G, G, c_int, c_int, u32);
+    gtk_overlay_new: fn() -> G;
+    gtk_overlay_add_overlay: fn(G, G);
+    gtk_scrolled_window_new: fn(G, G) -> G;
+    gtk_scrolled_window_set_policy: fn(G, c_int, c_int);
+    gtk_button_new_with_label: fn(*const c_char) -> G;
+    gtk_label_new: fn(*const c_char) -> G;
+    gtk_label_set_text: fn(G, *const c_char);
+    gtk_label_set_ellipsize: fn(G, c_int);
+    gtk_widget_set_size_request: fn(G, c_int, c_int);
+    gtk_widget_set_sensitive: fn(G, c_int);
+    gtk_widget_set_name: fn(G, *const c_char);
+    gtk_widget_set_halign: fn(G, c_int);
+    gtk_widget_set_valign: fn(G, c_int);
+    gtk_widget_set_margin_start: fn(G, c_int);
+    gtk_widget_set_margin_top: fn(G, c_int);
+    gtk_widget_get_window: fn(G) -> G;
+    gtk_widget_get_scale_factor: fn(G) -> c_int;
+    gtk_widget_get_allocated_height: fn(G) -> c_int;
+    gtk_widget_grab_focus: fn(G);
+    gtk_widget_send_focus_change: fn(G, *mut c_void) -> c_int;
+    gtk_css_provider_new: fn() -> G;
+    gtk_settings_get_default: fn() -> G;
+    g_object_set_property: fn(G, *const c_char, *const c_void);
+    gtk_css_provider_load_from_data: fn(G, *const c_char, isize, *mut c_void) -> c_int;
+    gtk_style_context_add_provider_for_screen: fn(G, G, u32);
+    gtk_main_do_event: fn(*mut c_void);
+    gtk_clipboard_get_selection: fn(G) -> G;
+    gdk_keymap_get_for_display: fn(G) -> G;
+    gdk_keymap_get_entries_for_keyval: fn(G, u32, *mut *mut [u32; 3], *mut c_int) -> c_int;
+    gtk_selection_data_get_text: fn(G) -> *mut c_char;
+    gdk_atom_intern: fn(*const c_char, c_int) -> G;
+    gdk_screen_get_default: fn() -> G;
+    gdk_display_get_default: fn() -> G;
+    gdk_display_get_default_seat: fn(G) -> G;
+    gdk_seat_get_pointer: fn(G) -> G;
+    gdk_seat_get_keyboard: fn(G) -> G;
+    gdk_event_new: fn(c_int) -> *mut c_void;
+    gdk_event_free: fn(*mut c_void);
+    gdk_event_set_device: fn(*mut c_void, G);
+    gdk_window_get_children: fn(G) -> *mut GList;
+    gdk_window_get_position: fn(G, *mut c_int, *mut c_int);
+    gdk_window_get_width: fn(G) -> c_int;
+    gdk_window_get_height: fn(G) -> c_int;
+    gdk_window_is_visible: fn(G) -> c_int;
+    gdk_window_process_updates: fn(G, c_int);
+    gdk_unicode_to_keyval: fn(u32) -> u32;
+    cairo_image_surface_create_for_data: fn(*mut u8, c_int, c_int, c_int, c_int) -> G;
+    cairo_create: fn(G) -> G;
+    cairo_set_source_surface: fn(G, G, f64, f64);
+    cairo_scale: fn(G, f64, f64);
+    cairo_paint: fn(G);
+    cairo_destroy: fn(G);
+    cairo_surface_destroy: fn(G);
+    webkit_web_view_set_zoom_level: fn(G, f64);
+    webkit_hit_test_result_context_is_link: fn(G) -> c_int;
+    webkit_hit_test_result_context_is_editable: fn(G) -> c_int;
+    webkit_option_menu_get_n_items: fn(G) -> u32;
+    webkit_option_menu_get_item: fn(G, u32) -> G;
+    webkit_option_menu_activate_item: fn(G, u32);
+    webkit_option_menu_close: fn(G);
+    webkit_option_menu_item_get_label: fn(G) -> *const c_char;
+    webkit_option_menu_item_is_enabled: fn(G) -> c_int;
+}
+
+#[repr(C)]
+pub(super) struct GList {
+    pub(super) data: G,
+    pub(super) next: *mut GList,
+    prev: *mut GList,
+}
+/// Copies a GList's data pointers and frees the list itself.
+pub(super) fn take_list(api: &Api, list: *mut GList) -> Vec<G> {
+    let mut out = Vec::new();
+    let mut l = list;
+    while !l.is_null() {
+        unsafe {
+            out.push((*l).data);
+            l = (*l).next;
+        }
+    }
+    unsafe { (api.g_list_free)(list) };
+    out
 }
 
 static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
 
 /// Loads WebKitGTK and initialises GTK on first use (main thread only).
-fn api() -> Option<&'static Api> {
+pub(super) fn api() -> Option<&'static Api> {
     API.get_or_init(|| unsafe {
         // NVIDIA's driver often shows a blank page with WebKit's DMA-BUF renderer. Without
         // compositing mode, WebKit's UI process (ours) creates no GL contexts of its own.
@@ -103,13 +214,13 @@ fn api() -> Option<&'static Api> {
     })
     .as_ref()
 }
-fn connect(api: &Api, obj: G, signal: &CStr, handler: *const (), data: usize) {
+pub(super) fn connect(api: &Api, obj: G, signal: &CStr, handler: *const (), data: usize) {
     unsafe { (api.g_signal_connect_data)(obj, signal.as_ptr(), handler.cast(), data as *mut c_void, std::ptr::null(), 0) };
 }
-fn text(p: *const c_char) -> String {
+pub(super) fn text(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
 }
-fn c(s: &str) -> std::ffi::CString {
+pub(super) fn c(s: &str) -> std::ffi::CString {
     std::ffi::CString::new(s.replace('\0', "")).unwrap()
 }
 
@@ -119,16 +230,19 @@ struct Config {
     controller: Id,
     preferences: Id,
     app_name: String,
+    /// The WKWebsiteDataStore (retained), once asked for or set.
+    store: Id,
 }
 impl Drop for Config {
     fn drop(&mut self) {
         release(self.controller);
         release(self.preferences);
+        release(self.store);
     }
 }
 fn config(this: Id) -> &'static mut Config {
     if state::<Config>(this).is_none() {
-        set_state(this, Config { controller: new_of("WKUserContentController"), preferences: new_of("WKPreferences"), app_name: String::new() });
+        set_state(this, Config { controller: new_of("WKUserContentController"), preferences: new_of("WKPreferences"), app_name: String::new(), store: 0 });
     }
     state::<Config>(this).unwrap()
 }
@@ -143,6 +257,155 @@ extern "C" fn config_set_app_name(this: Id, _: Sel, name: Id) {
 }
 extern "C" fn config_app_name(this: Id, _: Sel) -> Id {
     s(&config(this).app_name)
+}
+
+// ---- data stores and their cookies ----------------------------------------------------------
+
+/// A WKWebsiteDataStore and its WKHTTPCookieStore share this state: the WebKitGTK context that holds the
+/// data. The default store is WebKitGTK's default context; each non-persistent one has a context of its own.
+struct Store {
+    context: G,
+    persistent: bool,
+}
+extern "C" fn store_default(_cls: Id, _: Sel) -> Id {
+    static DEFAULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let o = new_of("WKWebsiteDataStore");
+        unsafe { (*header(o)).refs.store(isize::MAX / 2, Relaxed) };
+        set_state(o, Store { context: api().map_or(std::ptr::null_mut(), |a| unsafe { (a.webkit_web_context_get_default)() }), persistent: true });
+        o
+    })
+}
+/// ponytail: the context is never freed (Roblox makes one per rewarded-video page); free it with the store if that grows.
+extern "C" fn store_non_persistent(_cls: Id, _: Sel) -> Id {
+    let o = new_of("WKWebsiteDataStore");
+    set_state(o, Store { context: api().map_or(std::ptr::null_mut(), |a| unsafe { (a.webkit_web_context_new_ephemeral)() }), persistent: false });
+    autorelease(o)
+}
+extern "C" fn store_is_persistent(this: Id, _: Sel) -> bool {
+    state::<Store>(this).is_none_or(|s| s.persistent)
+}
+extern "C" fn store_cookies(this: Id, _: Sel) -> Id {
+    let o = new_of("WKHTTPCookieStore");
+    if let Some(s) = state::<Store>(this) {
+        set_state(o, Store { context: s.context, persistent: s.persistent });
+    }
+    autorelease(o)
+}
+extern "C" fn config_store(this: Id, _: Sel) -> Id {
+    if config(this).store == 0 {
+        config(this).store = retain(store_default(0, sel("defaultDataStore")));
+    }
+    config(this).store
+}
+extern "C" fn config_set_store(this: Id, _: Sel, store: Id) {
+    release(std::mem::replace(&mut config(this).store, retain(store)));
+}
+
+fn cookie_manager(store: Id) -> Option<(&'static Api, G)> {
+    let context = state::<Store>(store)?.context;
+    (!context.is_null()).then(|| (api().unwrap(), unsafe { (api().unwrap().webkit_web_context_get_cookie_manager)(context) }))
+}
+/// A SoupCookie for an NSHTTPCookie (the caller frees it).
+fn soup_cookie(api: &Api, cookie: Id) -> G {
+    let p = crate::objc::web::cookie_parts(cookie);
+    let [name, value, domain, path] = [&p.name, &p.value, &p.domain, &p.path].map(|f| c(f));
+    let age = p.expires.map_or(-1, |t| (t - crate::objc::web::now()).clamp(0.0, i32::MAX as f64) as c_int);
+    unsafe {
+        let sc = (api.soup_cookie_new)(name.as_ptr(), value.as_ptr(), domain.as_ptr(), path.as_ptr(), age);
+        (api.soup_cookie_set_secure)(sc, p.secure as c_int);
+        sc
+    }
+}
+/// Calls (and releases) a copied completion block that takes no arguments.
+fn complete(block: usize) {
+    if block != 0 {
+        let pool = pool_push();
+        let f: extern "C" fn(Id) = unsafe { std::mem::transmute(block_invoke(block)) };
+        f(block);
+        pool_pop(pool);
+        release(block);
+    }
+}
+extern "C" fn cookie_added(manager: G, result: G, block: usize) {
+    unsafe { (api().unwrap().webkit_cookie_manager_add_cookie_finish)(manager, result, std::ptr::null_mut()) };
+    complete(block);
+}
+extern "C" fn cookie_deleted(manager: G, result: G, block: usize) {
+    unsafe { (api().unwrap().webkit_cookie_manager_delete_cookie_finish)(manager, result, std::ptr::null_mut()) };
+    complete(block);
+}
+extern "C" fn cookies_set(this: Id, _: Sel, cookie: Id, completion: Id) {
+    let block = block_copy(completion);
+    let Some((api, manager)) = cookie_manager(this).filter(|_| cookie != 0) else { return complete(block) };
+    if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {
+        let c = crate::objc::web::cookie_parts(cookie);
+        eprintln!("starlight-rt: webview: page gets cookie {} for {}", c.name, c.domain);
+    }
+    unsafe {
+        let sc = soup_cookie(api, cookie);
+        (api.webkit_cookie_manager_add_cookie)(manager, sc, std::ptr::null_mut(), cookie_added as *const c_void, block as *mut c_void);
+        (api.soup_cookie_free)(sc);
+    }
+}
+extern "C" fn cookies_set_only(this: Id, sel: Sel, cookie: Id) {
+    cookies_set(this, sel, cookie, 0);
+}
+extern "C" fn cookies_delete(this: Id, _: Sel, cookie: Id, completion: Id) {
+    let block = block_copy(completion);
+    let Some((api, manager)) = cookie_manager(this).filter(|_| cookie != 0) else { return complete(block) };
+    unsafe {
+        let sc = soup_cookie(api, cookie);
+        (api.webkit_cookie_manager_delete_cookie)(manager, sc, std::ptr::null_mut(), cookie_deleted as *const c_void, block as *mut c_void);
+        (api.soup_cookie_free)(sc);
+    }
+}
+extern "C" fn cookies_get_all(this: Id, _: Sel, completion: Id) {
+    let block = block_copy(completion);
+    match cookie_manager(this) {
+        Some((api, manager)) => unsafe {
+            (api.webkit_cookie_manager_get_all_cookies)(manager, std::ptr::null_mut(), cookies_got as *const c_void, block as *mut c_void)
+        },
+        None => give_cookies(block, Vec::new()),
+    }
+}
+extern "C" fn cookies_got(manager: G, result: G, block: usize) {
+    let api = api().unwrap();
+    let list = unsafe { (api.webkit_cookie_manager_get_all_cookies_finish)(manager, result, std::ptr::null_mut()) };
+    let cookies: Vec<Id> = take_list(api, list)
+        .into_iter()
+        .map(|sc| unsafe {
+            let expires = (api.soup_cookie_get_expires)(sc);
+            let cookie = crate::objc::web::make_cookie(&crate::objc::web::Parsed {
+                name: text((api.soup_cookie_get_name)(sc)),
+                value: text((api.soup_cookie_get_value)(sc)),
+                domain: text((api.soup_cookie_get_domain)(sc)),
+                path: text((api.soup_cookie_get_path)(sc)),
+                expires: (!expires.is_null()).then(|| (api.g_date_time_to_unix)(expires) as f64),
+                secure: (api.soup_cookie_get_secure)(sc) != 0,
+            });
+            (api.soup_cookie_free)(sc);
+            cookie
+        })
+        .collect();
+    if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {
+        let names: Vec<_> = cookies.iter().map(|&c| crate::objc::web::cookie_parts(c).name).collect();
+        eprintln!("starlight-rt: webview: page has cookies {names:?}");
+    }
+    give_cookies(block, cookies);
+}
+/// Hands owned NSHTTPCookies to a copied `void (^)(NSArray *)` block and releases both.
+fn give_cookies(block: usize, cookies: Vec<Id>) {
+    let list = array(cookies.clone());
+    cookies.into_iter().for_each(|c| release(c));
+    if block != 0 {
+        let pool = pool_push();
+        let f: extern "C" fn(Id, Id) = unsafe { std::mem::transmute(block_invoke(block)) };
+        f(block, list);
+        pool_pop(pool);
+        release(block);
+    }
+    release(list);
 }
 
 /// Script message handlers by name (retained, as WebKit does), and the GTK manager once a
@@ -252,9 +515,11 @@ extern "C" fn rec_source_frame(this: Id, _: Sel) -> Id {
 
 // ---- WKWebView ------------------------------------------------------------------------------
 
-struct Web {
-    view: G,
-    window: G,
+pub(super) struct Web {
+    pub(super) view: G,
+    pub(super) window: G,
+    /// Set when `window` is offscreen and drawn inside the game window.
+    pub(super) panel: Option<webpanel::Panel>,
     config: Id,
     navigation_delegate: Id,
     ui_delegate: Id,
@@ -269,7 +534,7 @@ static DOOMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // ponytail: main-thread-only registry behind a Mutex; one entry per live WKWebView.
 static WEBS: Mutex<Vec<(Id, usize)>> = Mutex::new(Vec::new());
 
-fn web(this: Id) -> Option<&'static mut Web> {
+pub(super) fn web(this: Id) -> Option<&'static mut Web> {
     let p = WEBS.lock().unwrap().iter().find(|w| w.0 == this).map(|w| w.1)?;
     Some(unsafe { &mut *(p as *mut Web) })
 }
@@ -277,23 +542,36 @@ fn web(this: Id) -> Option<&'static mut Web> {
 extern "C" fn web_init(this: Id, _: Sel, frame: Rect, configuration: Id) -> Id {
     view_init_frame(this, sel("initWithFrame:"), frame);
     let configuration = if configuration == 0 { new_of("WKWebViewConfiguration") } else { retain(configuration) };
-    let mut w = Web { view: std::ptr::null_mut(), window: std::ptr::null_mut(), config: configuration, navigation_delegate: 0, ui_delegate: 0, shown: false, forced: false, dismissed: false };
+    let mut w = Web { view: std::ptr::null_mut(), window: std::ptr::null_mut(), panel: None, config: configuration, navigation_delegate: 0, ui_delegate: 0, shown: false, forced: false, dismissed: false };
     if let Some(api) = api() {
         let ctl_obj = config(configuration).controller;
         let ctl = controller(ctl_obj);
         ctl.view = this;
         let fresh = ctl.manager.is_null();
-        if fresh {
-            ctl.manager = unsafe { (api.webkit_user_content_manager_new)() };
-        }
+        // WebKitGTK takes a context or a user content manager, not both: a view of a non-persistent store brings its own manager.
+        let store = state::<Store>(config(configuration).store).filter(|s| fresh && !s.persistent && !s.context.is_null());
         unsafe {
-            w.view = (api.webkit_web_view_new_with_user_content_manager)(ctl.manager);
+            if let Some(store) = store {
+                w.view = (api.webkit_web_view_new_with_context)(store.context);
+                ctl.manager = (api.webkit_web_view_get_user_content_manager)(w.view);
+            } else {
+                if fresh {
+                    ctl.manager = (api.webkit_user_content_manager_new)();
+                }
+                w.view = (api.webkit_web_view_new_with_user_content_manager)(ctl.manager);
+            }
             set_user_agent(api, w.view, &config(configuration).app_name);
-            w.window = (api.gtk_window_new)(0);
-            let size = if frame.size.w >= 320.0 && frame.size.h >= 240.0 { frame.size } else { Size { w: 1000.0, h: 700.0 } };
-            (api.gtk_window_set_default_size)(w.window, size.w as c_int, size.h as c_int);
-            (api.gtk_window_set_title)(w.window, c"Roblox".as_ptr());
-            (api.gtk_container_add)(w.window, w.view);
+            if webpanel::available() {
+                let (window, panel) = webpanel::build(api, w.view, this);
+                (w.window, w.panel) = (window, Some(panel));
+            } else {
+                w.window = (api.gtk_window_new)(0);
+                let size = if frame.size.w >= 320.0 && frame.size.h >= 240.0 { frame.size } else { Size { w: 1000.0, h: 700.0 } };
+                (api.gtk_window_set_default_size)(w.window, size.w as c_int, size.h as c_int);
+                (api.gtk_window_set_title)(w.window, c"Roblox".as_ptr());
+                (api.gtk_container_add)(w.window, w.view);
+                connect(api, w.window, c"delete-event", on_delete as *const (), this);
+            }
         }
         if fresh {
             for (name, _) in controller(ctl_obj).handlers.clone() {
@@ -306,7 +584,6 @@ extern "C" fn web_init(this: Id, _: Sel, frame: Rect, configuration: Id) -> Id {
         connect(api, w.view, c"create", on_create as *const (), this);
         connect(api, w.view, c"close", on_close as *const (), this);
         connect(api, w.view, c"notify::title", on_title as *const (), this);
-        connect(api, w.window, c"delete-event", on_delete as *const (), this);
     }
     WEBS.lock().unwrap().push((this, Box::into_raw(Box::new(w)) as usize));
     super::gl::restore_current();
@@ -314,9 +591,11 @@ extern "C" fn web_init(this: Id, _: Sel, frame: Rect, configuration: Id) -> Id {
 }
 /// WebKitGTK accepts only RFC 9110 product tokens ("name/version", comments in parentheses)
 /// where Apple's WebKit takes any app name. Roblox's "Roblox/DarwinRobloxApp/0.588..." has two
-/// slashes: split such a word into two products ("Roblox DarwinRobloxApp/0.588..."), and turn
-/// anything outside visible ASCII into spaces.
+/// slashes: it becomes "Roblox/Darwin RobloxApp/0.588...", because Roblox's site offers its app
+/// bridge (joining a server from a page) only to user agents with "Roblox/Darwin" in them. Any other
+/// such word is split at its first slash, and anything outside visible ASCII turns into spaces.
 fn valid_product_list(name: &str) -> String {
+    let name = name.replace("Roblox/DarwinRobloxApp/", "Roblox/Darwin RobloxApp/");
     let clean: String = name.chars().map(|ch| if (' '..='~').contains(&ch) { ch } else { ' ' }).collect();
     let mut depth = 0;
     let mut out = String::new();
@@ -468,15 +747,15 @@ fn should_show(this: Id) -> bool {
     view_state(this).is_some_and(|st| st.window != 0)
 }
 
-/// Whether a web window is on screen.
+/// Whether a web view with a window of its own is on screen.
 pub fn any_shown() -> bool {
-    WEBS.lock().unwrap().iter().any(|&(_, p)| unsafe { (*(p as *const Web)).shown })
+    WEBS.lock().unwrap().iter().any(|&(_, p)| unsafe { (*(p as *const Web)).shown && (*(p as *const Web)).panel.is_none() })
 }
 
 /// Runs pending GTK work and shows or hides web windows. Returns whether any web view lives
 /// (the run loop then keeps its waits short).
-pub fn pump() -> bool {
-    let Some(Some(api)) = API.get() else { return false };
+pub fn pump() -> Option<f64> {
+    let Some(Some(api)) = API.get() else { return None };
     for window in std::mem::take(&mut *DOOMED.lock().unwrap()) {
         unsafe { (api.gtk_widget_destroy)(window as G) };
     }
@@ -495,7 +774,9 @@ pub fn pump() -> bool {
             unsafe {
                 if show {
                     (api.gtk_widget_show_all)(w.window);
-                    (api.gtk_window_present)(w.window);
+                    if w.panel.is_none() {
+                        (api.gtk_window_present)(w.window);
+                    }
                 } else {
                     (api.gtk_widget_hide)(w.window);
                 }
@@ -517,28 +798,47 @@ pub fn pump() -> bool {
                     None => at.push((this, now)),
                     Some(i) if now - at[i].1 >= after => {
                         at.remove(i);
-                        close.push(w.window as usize);
+                        close.push((this, w.panel.is_some(), w.window as usize));
                     }
                     Some(_) => {}
                 }
             }
         }
-        for window in close {
+        for (this, embedded, window) in close {
             eprintln!("starlight-rt: webview: debug close");
-            unsafe { (api.gtk_window_close)(window as G) }; // may free the view: nothing above is used after
+            // May free the view: nothing above is used after.
+            if embedded { self::close(this) } else { unsafe { (api.gtk_window_close)(window as G) } }
         }
     }
     let mut worked = false;
+    let start = std::time::Instant::now();
     for _ in 0..64 {
         if unsafe { (api.g_main_context_iteration)(std::ptr::null_mut(), 0) } == 0 {
             break;
         }
         worked = true;
     }
+    let top = WEBS.lock().unwrap().iter().rev().find(|w| unsafe { (*(w.1 as *const Web)).shown && (*(w.1 as *const Web)).panel.is_some() }).map(|w| w.0);
+    if worked && let Some(w) = top.and_then(web) {
+        // Paint now what WebKit just delivered: GTK would wait for its own 60 Hz clock, out of step with WebKit's.
+        unsafe { (api.gdk_window_process_updates)((api.gtk_widget_get_window)(w.window), 1) };
+    }
+    crate::overlay::lag::gtk(start);
+    webpanel::update(api, top);
     if worked || toggled {
         super::gl::restore_current(); // GTK may have left its GL context current on this thread
     }
-    !webs.is_empty()
+    if webs.is_empty() {
+        return None;
+    }
+    // A page frame takes several rounds between WebKit's processes and GTK's clock: look often while there is work.
+    static BUSY: Mutex<f64> = Mutex::new(0.0);
+    let now = super::runloop::now();
+    let mut busy = BUSY.lock().unwrap();
+    if worked {
+        *busy = now;
+    }
+    Some(if top.is_some() && now - *busy < 0.25 { 0.001 } else { 0.008 })
 }
 
 // ---- WebKitGTK signals ----------------------------------------------------------------------
@@ -658,6 +958,9 @@ extern "C" fn on_close(_view: G, this: usize) {
 }
 extern "C" fn on_title(view: G, _spec: G, this: usize) {
     let (Some(w), Some(Some(api))) = (web(this), API.get()) else { return };
+    if w.panel.is_some() {
+        return webpanel::set_title(api, w);
+    }
     unsafe {
         let title = (api.webkit_web_view_get_title)(view);
         if !title.is_null() && *title != 0 {
@@ -672,6 +975,13 @@ extern "C" fn on_delete(window: G, _event: G, this: usize) -> c_int {
     }
     if let Some(w) = web(this) {
         w.shown = false;
+    }
+    close(this);
+    1
+}
+/// The user closed the web view: take it off screen and press the page's own close button.
+pub(super) fn close(this: Id) {
+    if let Some(w) = web(this) {
         w.forced = false;
         w.dismissed = true;
         // Press the in-app browser's own close button (Roblox's controller is the delegate).
@@ -681,7 +991,6 @@ extern "C" fn on_delete(window: G, _event: G, this: usize) -> c_int {
             delegate_call(w.ui_delegate, "webViewDidClose:", &[this]);
         }
     }
-    1
 }
 extern "C" fn on_script_message(_manager: G, result: G, data: *const HandlerRef) {
     let Some(Some(api)) = API.get() else { return };
@@ -754,10 +1063,14 @@ pub fn install() {
         8,
         m! { "userContentController" => config_controller, "preferences" => config_preferences,
              "setApplicationNameForUserAgent:" => config_set_app_name, "_setApplicationNameForUserAgent:" => config_set_app_name,
-             "applicationNameForUserAgent" => config_app_name, "setWebsiteDataStore:" => ignore1,
-             "setMediaTypesRequiringUserActionForPlayback:" => ignore1, "setSuppressesIncrementalRendering:" => ignore1 },
+             "applicationNameForUserAgent" => config_app_name, "setWebsiteDataStore:" => config_set_store,
+             "websiteDataStore" => config_store, "setMediaTypesRequiringUserActionForPlayback:" => ignore1, "setSuppressesIncrementalRendering:" => ignore1 },
         &[],
     );
+    define_class("WKWebsiteDataStore", object, 8, m! { "httpCookieStore" => store_cookies, "isPersistent" => store_is_persistent },
+        m! { "defaultDataStore" => store_default, "nonPersistentDataStore" => store_non_persistent });
+    define_class("WKHTTPCookieStore", object, 8, m! { "setCookie:completionHandler:" => cookies_set, "setCookie:" => cookies_set_only,
+        "deleteCookie:completionHandler:" => cookies_delete, "getAllCookies:" => cookies_get_all }, &[]);
     define_class("WKPreferences", object, 8, m! { "setValue:forKey:" => ignore2, "setJavaScriptEnabled:" => ignore1,
         "setJavaScriptCanOpenWindowsAutomatically:" => ignore1 }, &[]);
     define_class(
@@ -807,6 +1120,18 @@ pub fn install() {
 /// STARLIGHT_DEBUG_WEBVIEW_OPEN=<url>: opens a forced-visible web window inside the running
 /// app (debug aid: checks that web views and the game's GL rendering coexist).
 pub fn debug_open(url: &str) {
+    // Roblox's own web view controller, put on screen the way its app delegate does it.
+    if let Some(class) = class_named("EmbeddedWebView")
+        && let Some(content) = window_state(app().key_window).map(|w| w.content)
+    {
+        let init: extern "C" fn(Id, Sel, Rect, bool, Id, Id, bool) -> Id = unsafe { std::mem::transmute(msgsend::objc_msgSend as *const ()) };
+        let inset: extern "C" fn(Id, Sel, Rect) = unsafe { std::mem::transmute(msgsend::objc_msgSend as *const ()) };
+        let view = init(msg0(class as Id, sel("alloc")), sel("initWithFrame:inFullscreen:withTitle:withDelegate:isVisible:"), view_state(content).unwrap().frame, true, s("Debug"), 0, true);
+        inset(view, sel("updateEdgeInsets:"), Rect::new(0.0, 64.0, 0.0, 0.0)); // top, left, bottom, right
+        msg1(content, sel("addSubview:"), msg0(view, sel("getView")));
+        msg1(view, sel("loadUrl:"), s(url));
+        return;
+    }
     let config = new_of("WKWebViewConfiguration");
     let view = msg0(class_named("WKWebView").unwrap() as Id, sel("alloc"));
     web_init(view, sel("initWithFrame:configuration:"), Rect::new(0.0, 0.0, 800.0, 600.0), config);
@@ -861,7 +1186,7 @@ mod tests {
     fn user_agent_products() {
         assert_eq!(
             super::valid_product_list("Roblox/DarwinRobloxApp/0.588.0.5880517 (GlobalDist; RobloxDirectDownload)"),
-            "Roblox DarwinRobloxApp/0.588.0.5880517 (GlobalDist; RobloxDirectDownload)"
+            "Roblox/Darwin RobloxApp/0.588.0.5880517 (GlobalDist; RobloxDirectDownload)"
         );
         assert_eq!(super::valid_product_list("App/1.0 (a/b/c)\n"), "App/1.0 (a/b/c)");
     }

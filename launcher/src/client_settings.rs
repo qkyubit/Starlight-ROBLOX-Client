@@ -79,11 +79,43 @@ pub fn set(xml: &str, name: &str, value: &str) -> Result<String, String> {
     Ok(format!("{}{inner}{}", &xml[..start], &xml[end..]))
 }
 
+/// Roblox's `appStorage.json` with every account's theme set to its own "follow the system" choice, resolved to
+/// `dark`. `DeviceLevelTheme` holds JSON in a string: account id to light, dark, systemLight or systemDark (the four
+/// values the client's reader knows). None when nothing changes or the file is not what we expect.
+pub fn follow_system_theme(storage: &str, dark: bool) -> Option<String> {
+    use serde_json::{Map, Value};
+    let mut all: Map<String, Value> = serde_json::from_str(storage).ok()?;
+    let old = all.get("DeviceLevelTheme").and_then(Value::as_str).unwrap_or("{}").to_owned();
+    let mut themes: Map<String, Value> = serde_json::from_str(&old).ok()?;
+    if let Some(user) = all.get("UserId").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+        themes.entry(user).or_insert(Value::Null);
+    }
+    let choice = if dark { "systemDark" } else { "systemLight" };
+    themes.values_mut().for_each(|v| *v = choice.into());
+    let new = Value::Object(themes).to_string();
+    if new == old {
+        return None;
+    }
+    all.insert("DeviceLevelTheme".into(), new.into());
+    Some(Value::Object(all).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const XML: &str = "<roblox>\n\t<Item class=\"UserGameSettings\">\n\t\t<Properties>\n\t\t\t<bool name=\"Fullscreen\">true</bool>\n\t\t\t<int name=\"FramerateCap\">240</int>\n\t\t\t<float name=\"MouseSensitivity\">0.519999981</float>\n\t\t\t<Vector2 name=\"StartScreenSize\">\n\t\t\t\t<X>800</X>\n\t\t\t\t<Y>600</Y>\n\t\t\t</Vector2>\n\t\t\t<string name=\"Name\">GameSettings</string>\n\t\t</Properties>\n\t</Item>\n</roblox>";
 
+    #[test]
+    fn theme_follows_the_system() {
+        let old = r#"{"UserId":"7","Username":"a","DeviceLevelTheme":"{\"1\":\"light\"}"}"#;
+        let new = follow_system_theme(old, true).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v["DeviceLevelTheme"], r#"{"1":"systemDark","7":"systemDark"}"#);
+        assert_eq!(v["Username"], "a");
+        assert_eq!(follow_system_theme(&new, true), None);
+        assert!(follow_system_theme(&new, false).unwrap().contains("systemLight"));
+        assert_eq!(follow_system_theme("not json", true), None);
+    }
     #[test]
     fn parse_and_set() {
         let s = parse(XML);

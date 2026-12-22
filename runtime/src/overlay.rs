@@ -4,12 +4,12 @@
 //! (`metal::overlay` for Metal). Nothing here runs per frame unless something is shown.
 
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A rasterised overlay element: premultiplied BGRA (cairo ARGB32 on little-endian), placed at (x, y) in
-/// window pixels. `generation` changes whenever the pixels do; `slot` says which element it is (toast, stats).
+/// window pixels. `generation` changes whenever the pixels do; `slot` says which element it is (toast, stats, web page).
 pub struct Image {
     pub pixels: Vec<u8>,
     pub w: u32,
@@ -19,9 +19,10 @@ pub struct Image {
     pub generation: u64,
     pub slot: usize,
 }
-pub const SLOTS: usize = 2;
+pub const SLOTS: usize = 3;
 const TOAST: usize = 0;
 const STATS: usize = 1;
+pub const WEB: usize = 2;
 
 /// A raster kept for reuse: (generation, window size, image).
 type Raster = (u64, (u32, u32), Arc<Image>);
@@ -36,8 +37,8 @@ struct Toast {
 struct State {
     toast: Option<Toast>,
     generation: u64,
-    /// The last raster per slot.
-    cached: [Option<Raster>; SLOTS],
+    /// The last raster of the toast and the stats.
+    cached: [Option<Raster>; 2],
     /// Present times of the last second (stats only).
     frames: std::collections::VecDeque<Instant>,
     /// Stats rows (label, value) and when they were last rebuilt.
@@ -93,13 +94,8 @@ fn offered() -> bool {
 /// `STARLIGHT_OVERLAY_KEY` (default F7) shows or hides the overlay; `STARLIGHT_REJOIN_KEY` (default F8) takes a rejoin
 /// the launcher offers. True when this key event is one of them: the game never sees it.
 pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
-    static KEYS: OnceLock<[Option<(u32, u16)>; 2]> = OnceLock::new();
-    let keys = KEYS.get_or_init(|| {
-        let spec = |var: &str, default: &str| parse_key(&std::env::var(var).unwrap_or_else(|_| default.into()));
-        [spec("STARLIGHT_OVERLAY_KEY", "F7"), spec("STARLIGHT_REJOIN_KEY", "F8")]
-    });
-    // Shift 0x3, Ctrl 0xC0, Alt 0x300, Super 0xC00: either side counts.
-    let held = [0x3u16, 0xC0, 0x300, 0xC00].iter().fold(0, |m, &bits| m | if sdl_mods & bits != 0 { bits } else { 0 });
+    let keys = hotkeys();
+    let held = held(sdl_mods);
     let is = |k: Option<(u32, u16)>| k == Some((scancode, held));
     if is(keys[1]) && offered() {
         if down && OFFER.lock().unwrap().take().is_some() {
@@ -129,6 +125,21 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
         eprintln!("starlight-rt: overlay {}", if shown { "shown" } else { "hidden" });
     }
     true
+}
+fn hotkeys() -> &'static [Option<(u32, u16)>; 2] {
+    static KEYS: OnceLock<[Option<(u32, u16)>; 2]> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let spec = |var: &str, default: &str| parse_key(&std::env::var(var).unwrap_or_else(|_| default.into()));
+        [spec("STARLIGHT_OVERLAY_KEY", "F7"), spec("STARLIGHT_REJOIN_KEY", "F8")]
+    })
+}
+/// Shift 0x3, Ctrl 0xC0, Alt 0x300, Super 0xC00: either side counts.
+fn held(sdl_mods: u16) -> u16 {
+    [0x3u16, 0xC0, 0x300, 0xC00].iter().fold(0, |m, &bits| m | if sdl_mods & bits != 0 { bits } else { 0 })
+}
+/// Whether this is the overlay key or the rejoin key.
+pub fn is_hotkey(scancode: u32, sdl_mods: u16) -> bool {
+    hotkeys().contains(&Some((scancode, held(sdl_mods))))
 }
 fn parse_key(spec: &str) -> Option<(u32, u16)> {
     let mut mods = 0u16;
@@ -185,9 +196,81 @@ fn hex(s: &str) -> Option<[f64; 3]> {
     Some([(v >> 16 & 255) as f64 / 255.0, (v >> 8 & 255) as f64 / 255.0, (v & 255) as f64 / 255.0])
 }
 
+/// STARLIGHT_DEBUG_WEBVIEW: the page panel's delays, in ms, printed every 2 s: input event to page pixels, to the
+/// frame that shows them, and what copying and uploading the pixels cost.
+pub mod lag {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    /// The oldest input the page has not answered yet, then the one its last pixels answer.
+    static INPUT: Mutex<[Option<Instant>; 2]> = Mutex::new([None; 2]);
+    static SAMPLES: Mutex<[Vec<f32>; 5]> = Mutex::new([const { Vec::new() }; 5]);
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        cfg!(feature = "dev") && *ON.get_or_init(|| std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some())
+    }
+    pub fn gtk(start: Instant) {
+        if on() && start.elapsed().as_micros() > 500 {
+            add(4, start);
+        }
+    }
+    fn add(kind: usize, since: Instant) {
+        SAMPLES.lock().unwrap()[kind].push(since.elapsed().as_secs_f32() * 1000.0);
+    }
+    pub fn input() {
+        if on() {
+            INPUT.lock().unwrap()[0].get_or_insert_with(Instant::now);
+        }
+    }
+    pub fn painted(start: Instant) {
+        if !on() {
+            return;
+        }
+        add(2, start);
+        let mut input = INPUT.lock().unwrap();
+        if let Some(at) = input[0].take() {
+            add(0, at);
+            input[1].get_or_insert(at);
+        }
+    }
+    pub fn uploaded(start: Instant) {
+        if !on() {
+            return;
+        }
+        add(3, start);
+        if let Some(at) = INPUT.lock().unwrap()[1].take() {
+            add(1, at);
+        }
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if last.get_or_insert_with(Instant::now).elapsed().as_secs() >= 2 {
+            *last = None;
+            let line: Vec<String> = SAMPLES.lock().unwrap().iter_mut().zip(["input to pixels", "input to frame", "copy", "upload", "GTK"]).map(|(s, name)| {
+                s.sort_by(f32::total_cmp);
+                let at = |q: f32| s.get((s.len() as f32 * q) as usize).copied().unwrap_or(0.0);
+                let out = format!("{name} {:.1}/{:.1} (n={})", at(0.5), at(0.95), s.len());
+                s.clear();
+                out
+            }).collect();
+            eprintln!("starlight-rt: page lag ms, median/p95: {}", line.join(", "));
+        }
+    }
+}
+
+static WEB_PAGE: Mutex<Option<Arc<Image>>> = Mutex::new(None);
+/// The web page panel (`appkit::webpanel`): its pixels (as in `Image`), size and place. None takes it off screen.
+pub fn set_web(page: Option<(Vec<u8>, u32, u32, i32, i32)>) {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    let generation = GENERATION.fetch_add(1, Relaxed);
+    let gone = page.is_none();
+    *WEB_PAGE.lock().unwrap() = page.map(|(pixels, w, h, x, y)| Arc::new(Image { pixels, w, h, x, y, generation, slot: WEB }));
+    if gone {
+        crate::metal::overlay_forget(WEB);
+    }
+}
+
 /// What to draw over a `w`×`h` frame now, each with its opacity (toasts fade in and out).
 pub fn current(w: u32, h: u32) -> Vec<(Arc<Image>, f32)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Arc<Image>, f32)> = WEB_PAGE.lock().unwrap().iter().map(|page| (page.clone(), 1.0)).collect();
     if !VISIBLE.load(Relaxed) {
         return out;
     }

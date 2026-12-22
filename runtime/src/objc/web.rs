@@ -84,19 +84,19 @@ fn expires(cookie: Id) -> Option<f64> {
     let d = prop(cookie, "Expires");
     (d != 0).then(|| super::collections::date_of(d))
 }
-fn now() -> f64 {
+pub fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// One parsed Set-Cookie line.
+/// A cookie's fields (`expires` in Unix time; None for a session cookie).
 #[derive(Debug, PartialEq)]
-struct Parsed {
-    name: String,
-    value: String,
-    domain: String,
-    path: String,
-    expires: Option<f64>,
-    secure: bool,
+pub struct Parsed {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub expires: Option<f64>,
+    pub secure: bool,
 }
 
 /// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
@@ -171,7 +171,13 @@ fn parse_set_cookie(header: &str, host: &str, at: f64) -> Vec<Parsed> {
         })
         .collect()
 }
-fn make_cookie(p: &Parsed) -> Id {
+/// The fields of an NSHTTPCookie.
+pub fn cookie_parts(cookie: Id) -> Parsed {
+    let [name, value, domain, path] = ["Name", "Value", "Domain", "Path"].map(|k| string(prop(cookie, k)));
+    Parsed { name, value, domain, path, expires: expires(cookie), secure: cookie_secure(cookie, sel("isSecure")) }
+}
+/// A new NSHTTPCookie (owned by the caller).
+pub fn make_cookie(p: &Parsed) -> Id {
     let ns = super::foundation::nsstring;
     let mut entries = vec![
         (ns("Name"), ns(&p.name)),

@@ -71,6 +71,9 @@ pub fn layer_attached(layer: Id, view: Id) {
 pub fn cycle_upscaler() -> &'static str {
     upscale::cycle()
 }
+pub fn overlay_forget(slot: usize) {
+    overlay::forget(slot);
+}
 pub fn debug() -> bool {
     objects::debug()
 }

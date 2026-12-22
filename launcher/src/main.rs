@@ -940,6 +940,28 @@ fn apply_client_pins(config: &Config, uncapped: bool) -> Result<()> {
     }
     fs::write(&path, xml).map_err(|e| format!("{}: {e}", path.display()))
 }
+/// Roblox's UI theme follows the desktop's (light or dark); a theme chosen in Roblox lasts until the next launch.
+/// While it runs, the runtime reports theme changes to it. Skipped while Roblox runs, because it owns the file then.
+fn apply_system_theme(config: &Config) {
+    let path = guest_home(config).join("Library/Roblox/LocalStorage/appStorage.json");
+    let Ok(storage) = fs::read_to_string(&path) else { return };
+    if roblox_running() {
+        return;
+    }
+    // The settings portal: 2 is light, 1 dark, 0 no preference. Like the runtime, anything but light counts as dark.
+    let scheme = Command::new("gdbus")
+        .args(["call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop"])
+        .args(["--method", "org.freedesktop.portal.Settings.ReadOne", "org.freedesktop.appearance", "color-scheme"])
+        .output();
+    let dark = !scheme.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("uint32 2"));
+    if let Some(new) = client_settings::follow_system_theme(&storage, dark) {
+        let tmp = path.with_extension("json.starlight");
+        let written = fs::write(&tmp, new).and_then(|()| fs::set_permissions(&tmp, fs::metadata(&path)?.permissions())).and_then(|()| fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            eprintln!("Roblox theme not set: {}: {e}", path.display());
+        }
+    }
+}
 fn client_settings_path(config: &Config) -> PathBuf {
     guest_home(config).join("Library/Roblox/GlobalBasicSettings_13.xml")
 }
@@ -1007,6 +1029,7 @@ fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, prog
     write_flags(config, &opts.flags)?;
     apply_fps_cap(config, opts.no_fps_cap)?;
     apply_client_pins(config, opts.no_fps_cap)?;
+    apply_system_theme(config);
     customise::build(&config.customise, &current_app(), progress)?;
     progress("Launching the client", &format!("{} with {}", runtime_binary().display(), current_app().display()));
     let mut cmd = Command::new(runtime_binary());

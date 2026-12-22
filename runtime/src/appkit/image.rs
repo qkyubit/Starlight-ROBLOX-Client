@@ -152,11 +152,11 @@ extern "C" fn cursor_init_image(this: Id, _: Sel, img: Id, hot: Point) -> Id {
 }
 /// A custom cursor shows its pixels; the shared system cursors all restore the default arrow.
 pub extern "C" fn cursor_set(this: Id, _: Sel) {
-    unsafe {
-        match state::<Cursor>(this) {
-            Some(c) => sdl::SDL_SetCursor(c.0),
-            None => sdl::SDL_SetCursor(sdl::SDL_GetDefaultCursor()),
-        };
+    show_cursor(state::<Cursor>(this).map_or_else(|| unsafe { sdl::SDL_GetDefaultCursor() }, |c| c.0));
+}
+fn show_cursor(cursor: *mut sdl::Cursor) {
+    if !super::webpanel::hold_cursor(Some(cursor), None) {
+        unsafe { sdl::SDL_SetCursor(cursor) };
     }
 }
 
@@ -195,7 +195,7 @@ pub fn install() {
 
 extern "C" fn cursor_ignore1(_this: Id, _: Sel, _a: usize) {}
 extern "C" fn cursor_pop(_this: Id, _: Sel) {
-    unsafe { sdl::SDL_SetCursor(sdl::SDL_GetDefaultCursor()) };
+    show_cursor(unsafe { sdl::SDL_GetDefaultCursor() });
 }
 
 

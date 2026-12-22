@@ -10,6 +10,7 @@ pub mod runloop;
 #[allow(dead_code)] // the FFI surface is wider than what is used today
 pub mod sdl;
 pub mod textview;
+pub mod webpanel;
 pub mod webview;
 
 use crate::objc::collections::{Num, array, dict, items, number};
@@ -963,6 +964,7 @@ extern "C" fn view_remove_from_superview(this: Id, _: Sel) {
     if sup != 0 {
         v(sup).subviews.retain(|&x| x != this);
         v(this).superview = 0;
+        controls::forget_constraints(this);
         set_view_window(this, 0);
         release(this);
     }
@@ -1076,6 +1078,42 @@ extern "C" fn view_mouse_in_rect(_this: Id, _: Sel, p: Point, r: Rect) -> bool {
     p.x >= r.origin.x && p.y >= r.origin.y && p.x < r.origin.x + r.size.w && p.y < r.origin.y + r.size.h
 }
 
+// ---- appearance -----------------------------------------------------------------------------
+
+/// Whether the desktop uses a dark theme (SDL asks the desktop portal). A desktop that does not say counts as
+/// dark, Roblox's own default.
+pub fn dark_mode() -> bool {
+    const LIGHT: u32 = 1;
+    unsafe { sdl::SDL_GetSystemTheme() != LIGHT }
+}
+/// -effectiveAppearance of the application, a window or a view: always the desktop's theme.
+extern "C" fn effective_appearance(_this: Id, _: Sel) -> Id {
+    autorelease(new_of("NSAppearance"))
+}
+extern "C" fn appearance_name(_this: Id, _: Sel) -> Id {
+    s(if dark_mode() { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" })
+}
+extern "C" fn appearance_best_match(_this: Id, _: Sel, names: Id) -> Id {
+    best_appearance(items(names), dark_mode())
+}
+fn best_appearance(names: &[Id], dark: bool) -> Id {
+    names.iter().copied().find(|&n| string(n).contains("Dark") == dark).or(names.first().copied()).unwrap_or(0)
+}
+/// The desktop switched theme: views hear of it as on macOS (Roblox's view posts its theme notification from there).
+fn theme_changed(window: Id) {
+    fn walk(view: Id) {
+        let Some(st) = view_state(view) else { return };
+        for sub in st.subviews.clone() {
+            walk(sub);
+        }
+        if responds(isa(view), sel("viewDidChangeEffectiveAppearance")) {
+            msg0(view, sel("viewDidChangeEffectiveAppearance"));
+        }
+    }
+    walk(w(window).content);
+    webpanel::theme_changed();
+}
+
 // ---- NSScreen -------------------------------------------------------------------------------
 
 static MAIN_SCREEN: AtomicUsize = AtomicUsize::new(0);
@@ -1146,6 +1184,7 @@ extern "C" fn screen_name(_this: Id, _: Sel) -> Id {
 
 // ---- NSEvent --------------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct Event {
     pub kind: usize,
     pub window: Id,
@@ -1397,7 +1436,14 @@ pub fn handle_sdl_event(e: &sdl::Event) {
         kind, window, location, modifiers: mods, key_code: 0, chars: String::new(), chars_plain: String::new(),
         repeat: false, delta: Point::default(), button: 0, clicks: 0, timestamp: uptime(), precise: false, tracking: 0,
     };
+    if window != 0 && webpanel::handle(e, window) {
+        return;
+    }
     match e.kind() {
+        sdl::EVENT_SYSTEM_THEME_CHANGED => {
+            let windows: Vec<Id> = WINDOWS_BY_SDL.lock().unwrap().iter().map(|w| w.1).collect();
+            windows.into_iter().for_each(theme_changed);
+        }
         sdl::EVENT_QUIT => {
             msg1(NSAPP.load(Acquire), sel("terminate:"), 0);
         }
@@ -1445,6 +1491,9 @@ pub fn handle_sdl_event(e: &sdl::Event) {
             event.repeat = repeat;
             event.chars = key_chars(scancode, key, mods & (1 << 17) != 0);
             event.chars_plain = key_chars(scancode, key, false);
+            if event.kind == 10 && textview::paste_shortcut(w(window).first_responder, mods, &event.chars_plain) {
+                return;
+            }
             dispatch(make_event(event));
         }
         sdl::EVENT_MOUSE_MOTION if window != 0 => {
@@ -1532,10 +1581,14 @@ extern "C" fn cursor_shared(_cls: Id, _: Sel) -> Id {
     obj
 }
 extern "C" fn cursor_hide(_cls: Id, _: Sel) {
-    unsafe { sdl::SDL_HideCursor() };
+    if !webpanel::hold_cursor(None, Some(false)) {
+        unsafe { sdl::SDL_HideCursor() };
+    }
 }
 extern "C" fn cursor_unhide(_cls: Id, _: Sel) {
-    unsafe { sdl::SDL_ShowCursor() };
+    if !webpanel::hold_cursor(None, Some(true)) {
+        unsafe { sdl::SDL_ShowCursor() };
+    }
 }
 
 // ---- CoreGraphics ---------------------------------------------------------------------------
@@ -1653,7 +1706,7 @@ pub fn install() {
             "requestUserAttention:" => app_zero, "setApplicationIconImage:" => app_ignore1,
             "updateWindows" => app_zero, "hide:" => app_ignore1, "unhide:" => app_ignore1,
             "setWindowsMenu:" => app_ignore1, "setServicesMenu:" => app_ignore1,
-            "registerForRemoteNotificationTypes:" => app_ignore1, "isHidden" => app_zero,
+            "registerForRemoteNotificationTypes:" => app_ignore1, "isHidden" => app_zero, "effectiveAppearance" => effective_appearance,
         },
         m! { "sharedApplication" => app_shared },
     );
@@ -1689,7 +1742,7 @@ pub fn install() {
             "setBackgroundColor:" => win_ignore1, "setHasShadow:" => win_ignore1, "setTitleVisibility:" => win_ignore1,
             "setTitlebarAppearsTransparent:" => win_ignore1, "invalidateCursorRectsForView:" => win_ignore1,
             "setAnimationBehavior:" => win_ignore1, "setTabbingMode:" => win_ignore1, "setIgnoresMouseEvents:" => win_ignore1,
-            "makeFirstResponder" => win_ignore, "disableCursorRects" => win_ignore, "enableCursorRects" => win_ignore,
+            "effectiveAppearance" => effective_appearance, "makeFirstResponder" => win_ignore, "disableCursorRects" => win_ignore, "enableCursorRects" => win_ignore,
         },
         m! { "windowNumberAtPoint:belowWindowWithWindowNumber:" => win_number_at_point },
     );
@@ -1716,7 +1769,7 @@ pub fn install() {
             "updateTrackingAreas" => win_ignore, "setAutoresizesSubviews:" => win_ignore1,
             "setPostsFrameChangedNotifications:" => win_ignore1, "setLayer:" => view_set_layer, "layer" => view_layer,
             "lockFocus" => win_ignore, "unlockFocus" => win_ignore, "viewDidMoveToWindow" => win_ignore,
-            "setTranslatesAutoresizingMaskIntoConstraints:" => win_ignore1,
+            "setTranslatesAutoresizingMaskIntoConstraints:" => win_ignore1, "effectiveAppearance" => effective_appearance,
             "setPostsBoundsChangedNotifications:" => win_ignore1,
         },
         &[],
@@ -1754,6 +1807,7 @@ pub fn install() {
     define_class("NSMenu", object, 8, m! { "itemArray" => menu_items, "addItem:" => menu_add_item,
         "addItemWithTitle:action:keyEquivalent:" => menu_item_with, "itemWithTitle:" => menu_item_titled }, &[]);
     define_class("NSMenuItem", object, 8, &[], &[]);
+    define_class("NSAppearance", object, 8, m! { "name" => appearance_name, "bestMatchFromAppearancesWithNames:" => appearance_best_match }, &[]);
     define_class("NSAppleEventDescriptor", object, 8, m! { "paramDescriptorForKeyword:" => desc_param, "stringValue" => desc_string }, &[]);
     define_class("NSTrackingArea", object, 8, m! { "initWithRect:options:owner:userInfo:" => view_init_tracking,
         "rect" => tracking_rect, "options" => tracking_options, "owner" => tracking_owner, "userInfo" => tracking_info }, &[]);
@@ -1847,6 +1901,19 @@ extern "C" fn tracking_owner(this: Id, _: Sel) -> Id {
 }
 extern "C" fn tracking_info(this: Id, _: Sel) -> Id {
     state::<Tracking>(this).map_or(0, |t| t.info)
+}
+
+/// mouseMoved: for the pointer over a web page drawn inside the window. As on macOS, a tracking area sees the pointer
+/// under a view that covers it. `webpanel` also calls this to make an idle Roblox draw a frame.
+fn moved_over_page(window: Id, p: Point) {
+    let mods = modifier_flags(unsafe { sdl::SDL_GetModState() });
+    let event = make_event(Event {
+        kind: 5, window, location: p, modifiers: mods, key_code: 0, chars: String::new(), chars_plain: String::new(), repeat: false,
+        delta: Point::default(), button: 0, clicks: 0, timestamp: uptime(), precise: false, tracking: 0,
+    });
+    for owner in update_tracking(window, Some(p), mods) {
+        msg1(owner, sel("mouseMoved:"), event);
+    }
 }
 
 /// Sends mouseEntered:/mouseExited: to tracking-area owners whose area the pointer (window

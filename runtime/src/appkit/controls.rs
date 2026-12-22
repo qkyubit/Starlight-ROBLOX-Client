@@ -81,10 +81,73 @@ extern "C" fn label_with_string(cls: Id, _: Sel, _text: Id) -> Id {
 extern "C" fn stack_add_view(this: Id, s_: Sel, view: Id, _gravity: isize) {
     view_add_subview(this, s_, view);
 }
-extern "C" fn constraint_new(_cls: Id, _: Sel) -> Id {
-    autorelease(new_of("NSLayoutConstraint"))
+
+/// A layout constraint. There is no layout engine: only `insets` reads them, for the views whose place matters.
+struct Constraint {
+    first: Id,
+    first_attribute: isize,
+    second: Id,
+    second_attribute: isize,
+    constant: f64,
 }
-extern "C" fn constraints_activate(_cls: Id, _: Sel, _list: Id) {}
+/// Active constraints. Unretained: Roblox keeps the ones it changes later, and those are the ones `insets` needs.
+static ACTIVE: Mutex<Vec<Id>> = Mutex::new(Vec::new());
+impl Drop for Constraint {
+    fn drop(&mut self) {
+        let me = self as *mut Constraint as usize;
+        ACTIVE.lock().unwrap().retain(|&c| state::<Constraint>(c).is_some_and(|s| s as *mut Constraint as usize != me));
+    }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn constraint_new(_cls: Id, _: Sel, first: Id, first_attribute: isize, _relation: isize, second: Id, second_attribute: isize, _multiplier: f64, constant: f64) -> Id {
+    let c = new_of("NSLayoutConstraint");
+    set_state(c, Constraint { first, first_attribute, second, second_attribute, constant });
+    autorelease(c)
+}
+extern "C" fn constraint_set_active(this: Id, _: Sel, yes: bool) {
+    let mut active = ACTIVE.lock().unwrap();
+    active.retain(|&c| c != this);
+    if yes {
+        active.push(this);
+    }
+}
+extern "C" fn constraint_constant(this: Id, _: Sel) -> f64 {
+    state::<Constraint>(this).map_or(0.0, |c| c.constant)
+}
+extern "C" fn constraint_set_constant(this: Id, _: Sel, constant: f64) {
+    if let Some(c) = state::<Constraint>(this) {
+        c.constant = constant;
+    }
+}
+extern "C" fn constraints_activate(_cls: Id, s_: Sel, list: Id) {
+    items(list).clone().into_iter().for_each(|c| constraint_set_active(c, s_, true));
+}
+extern "C" fn constraints_deactivate(_cls: Id, s_: Sel, list: Id) {
+    items(list).clone().into_iter().for_each(|c| constraint_set_active(c, s_, false));
+}
+/// A view left its superview: its constraints no longer hold.
+pub fn forget_constraints(view: Id) {
+    ACTIVE.lock().unwrap().retain(|&c| state::<Constraint>(c).is_some_and(|c| c.first != view && c.second != view));
+}
+/// How far inside `view` its content sits (left, right, top, bottom, in points): the largest inset of the subviews
+/// tied to each edge. None when no active constraint ties anything to `view`'s edges.
+pub fn insets(view: Id) -> Option<[f64; 4]> {
+    let mut out: Option<[f64; 4]> = None;
+    for &c in ACTIVE.lock().unwrap().iter() {
+        let Some(c) = state::<Constraint>(c).filter(|c| c.second == view) else { continue };
+        // child.edge = view.edge + constant. Attributes: 1 left, 2 right, 3 top, 4 bottom, 5 leading, 6 trailing.
+        let (i, inward) = match (c.first_attribute, c.second_attribute) {
+            (1 | 5, 1 | 5) => (0, c.constant),
+            (2 | 6, 2 | 6) => (1, -c.constant),
+            (3, 3) => (2, c.constant),
+            (4, 4) => (3, -c.constant),
+            _ => continue,
+        };
+        let edges = out.get_or_insert([0.0; 4]);
+        edges[i] = edges[i].max(inward);
+    }
+    out
+}
 
 pub fn install() {
     let object = class_named("NSObject");
@@ -149,11 +212,41 @@ pub fn install() {
         "NSLayoutConstraint",
         object,
         8,
-        m! { "setActive:" => ignore1, "setPriority:" => ignore1 },
+        m! { "setActive:" => constraint_set_active, "setPriority:" => ignore1, "constant" => constraint_constant,
+             "setConstant:" => constraint_set_constant },
         m! { "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:" => constraint_new,
-             "activateConstraints:" => constraints_activate, "deactivateConstraints:" => constraints_activate },
+             "activateConstraints:" => constraints_activate, "deactivateConstraints:" => constraints_deactivate },
     );
 }
 extern "C" fn stack_add_view_1(this: Id, s_: Sel, view: Id) {
     view_add_subview(this, s_, view);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insets_follow_active_constraints() {
+        crate::objc::foundation::init();
+        super::super::install();
+        let (panel, bar, page) = (new_view("NSView"), new_view("NSBox"), new_view("NSView"));
+        let tie = |view, attribute, constant| constraint_new(0, 0, view, attribute, 0, panel, attribute, 1.0, constant);
+        let (left, top, bottom) = (tie(bar, 1, 0.0), tie(bar, 3, 5.0), tie(page, 4, 0.0));
+        assert_eq!(insets(panel), None);
+        constraints_activate(0, 0, array(vec![left, top, bottom]));
+        constraint_set_constant(left, 0, 60.0);
+        constraint_set_constant(bottom, 0, -10.0);
+        assert_eq!(insets(panel), Some([60.0, 0.0, 5.0, 10.0]));
+        forget_constraints(bar);
+        assert_eq!(insets(panel), Some([0.0, 0.0, 0.0, 10.0]));
+    }
+    #[test]
+    fn appearance_picks_the_dark_name() {
+        crate::objc::foundation::init();
+        let names = [s("NSAppearanceNameAqua"), s("NSAppearanceNameDarkAqua")];
+        assert_eq!(best_appearance(&names, true), names[1]);
+        assert_eq!(best_appearance(&names, false), names[0]);
+        assert_eq!(best_appearance(&names[..1], true), names[0]);
+    }
 }

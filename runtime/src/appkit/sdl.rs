@@ -27,6 +27,10 @@ pub const WINDOW_HIDDEN: u64 = 0x8;
 pub const WINDOW_RESIZABLE: u64 = 0x20;
 pub const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000;
 
+pub const SYSTEM_CURSOR_DEFAULT: u32 = 0;
+pub const SYSTEM_CURSOR_TEXT: u32 = 1;
+pub const SYSTEM_CURSOR_POINTER: u32 = 11;
+
 pub const GL_RED_SIZE: c_int = 0;
 pub const GL_GREEN_SIZE: c_int = 1;
 pub const GL_BLUE_SIZE: c_int = 2;
@@ -46,6 +50,7 @@ pub const GL_CONTEXT_PROFILE_COMPATIBILITY: c_int = 2;
 pub const GL_CONTEXT_FORWARD_COMPATIBLE_FLAG: c_int = 2;
 
 pub const EVENT_QUIT: u32 = 0x100;
+pub const EVENT_SYSTEM_THEME_CHANGED: u32 = 0x108;
 pub const EVENT_WINDOW_EXPOSED: u32 = 0x204;
 pub const EVENT_WINDOW_MOVED: u32 = 0x205;
 pub const EVENT_WINDOW_RESIZED: u32 = 0x206;
@@ -154,8 +159,16 @@ unsafe extern "C" {
     pub fn SDL_SetCursor(c: *mut Cursor) -> bool;
     pub fn SDL_GetDefaultCursor() -> *mut Cursor;
     pub fn SDL_DestroyCursor(c: *mut Cursor);
+    pub fn SDL_GetCursor() -> *mut Cursor;
+    pub fn SDL_CreateSystemCursor(shape: u32) -> *mut Cursor;
+    pub fn SDL_CursorVisible() -> bool;
+    pub fn SDL_GetClipboardText() -> *mut c_char;
+    pub fn SDL_SetClipboardText(text: *const c_char) -> bool;
+    pub fn SDL_GetKeyFromScancode(scancode: u32, mods: u16, key_event: bool) -> u32;
+    pub fn SDL_GetSystemTheme() -> u32;
     pub fn SDL_StartTextInput(w: *mut Window) -> bool;
     pub fn SDL_GetModState() -> u16;
+    pub fn SDL_SetModState(mods: u16);
     pub fn SDL_GL_SetAttribute(attr: c_int, value: c_int) -> bool;
     pub fn SDL_GL_ResetAttributes();
     pub fn SDL_GL_CreateContext(w: *mut Window) -> GlContext;
