@@ -82,10 +82,11 @@ impl Gpu {
         let app = ApplicationInfo { api_version: (1 << 22) | (3 << 12), p_application_name: c"Roblox".as_ptr(), ..Default::default() };
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
         let validate = std::env::var("STARLIGHT_VK_VALIDATE").is_ok_and(|v| v == "1");
-        // NGX (DLSS) may need more; only when DLSS is on.
-        let (ngx_inst, ngx_dev) = super::dlss::extensions();
+        // NGX (DLSS) and XeSS may need more; only when they are on.
+        let (mut more_inst, mut more_dev) = super::dlss::extensions();
+        more_inst.extend(super::xess::instance_extensions());
         let mut inst_ext: Vec<*const c_char> = unsafe { std::slice::from_raw_parts(exts, n as usize) }.to_vec();
-        for e in ngx_inst {
+        for e in more_inst {
             if !inst_ext.iter().any(|&x| unsafe { CStr::from_ptr(x) == CStr::from_ptr(e) }) {
                 inst_ext.push(e);
             }
@@ -138,7 +139,8 @@ impl Gpu {
         if eds3 {
             ext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
         }
-        for e in ngx_dev {
+        more_dev.extend(super::xess::device_extensions(instance, phys));
+        for e in more_dev {
             let name = unsafe { CStr::from_ptr(e) };
             if has(name) && !ext.iter().any(|&x| unsafe { CStr::from_ptr(x) } == name) {
                 ext.push(e);
@@ -178,7 +180,7 @@ impl Gpu {
         let prio = 1.0f32;
         let qci = DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: &prio, ..Default::default() };
         let dci = DeviceCreateInfo {
-            p_next: (&f2 as *const PhysicalDeviceFeatures2).cast(),
+            p_next: super::xess::device_features(instance, phys, (&raw const f2).cast()),
             queue_create_info_count: 1,
             p_queue_create_infos: &qci,
             enabled_extension_count: ext.len() as u32,
@@ -288,6 +290,11 @@ impl Gpu {
         let mut v = 0;
         call!(self.f, get_semaphore_counter_value(self.device, self.timeline, &mut v));
         v
+    }
+
+    /// Waits for everything submitted so far.
+    pub fn wait_submitted(&self) {
+        self.wait(self.submitted.load(Acquire));
     }
 
     pub fn wait(&self, value: u64) {

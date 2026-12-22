@@ -77,7 +77,12 @@ export CARGO_TARGET_DIR="$WORK/target"
 # starlight-rt links SDL3 from the release's lib/ (beside bin/).
 export RUSTFLAGS="-L $WORK/sdl/lib -C link-arg=-Wl,-rpath,\$ORIGIN/../lib"
 cd "$SRC"
-cargo build --release --offline --locked --no-default-features
+case "${FLAVOUR:-release}" in
+    release) name=starlight-linux-x86_64 features=--no-default-features ;;
+    xess-test) name=starlight-xess-test features= ;;
+    *) echo "unknown flavour $FLAVOUR" >&2; exit 1 ;;
+esac
+cargo build --release --offline --locked $features
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' launcher/Cargo.toml | head -1)
 
 # ---- package ----
@@ -97,6 +102,10 @@ cp "$WORK/spirv-tools/LICENSE" "$pkg/licenses/SPIRV-Tools.txt"
 cp "$SRC/runtime/src/metal/fsr1/LICENSE.txt" "$pkg/licenses/AMD-FSR1.txt"
 cp "$SRC/dist/NOTICE.txt" "$pkg/"
 echo "$version" > "$pkg/VERSION"
+if [ "$name" = starlight-xess-test ]; then
+    rm "$pkg/install.sh" "$pkg/uninstall.sh"   # it runs from its folder
+    install -m 755 "$SRC/dist/xess-test.sh" "$pkg/"
+fi
 strip --strip-unneeded "$pkg/lib/libSDL3.so.0"
 
 # Every shared library the binaries need must be on the target system or in lib/.
@@ -106,8 +115,8 @@ done
 objdump -T "$pkg/bin/"* "$pkg/lib/"* | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
 
 mkdir -p "$SRC/dist/out"
-out="$SRC/dist/out/starlight-linux-x86_64.tar.gz"
+out="$SRC/dist/out/$name.tar.gz"
 tar -C "$WORK/pkg" --owner=0 --group=0 -czf "$out" starlight
-(cd "$SRC/dist/out" && sha256sum starlight-linux-x86_64.tar.gz > starlight-linux-x86_64.tar.gz.sha256)
+(cd "$SRC/dist/out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 ls -la "$SRC/dist/out"
 echo "Starlight $version packaged"

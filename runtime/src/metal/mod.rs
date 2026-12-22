@@ -14,6 +14,7 @@ mod temporal;
 mod upscale;
 mod vres;
 mod vk;
+pub mod xess;
 
 use crate::objc::*;
 

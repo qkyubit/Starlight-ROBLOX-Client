@@ -26,25 +26,31 @@ fn sha256(path: &std::path::Path) -> Option<String> {
     String::from_utf8(out.stdout).ok()?.split_whitespace().next().map(str::to_owned)
 }
 
-/// Downloads (or re-checks) NVIDIA's files and links the shim; `progress` gets one line per step.
-pub fn install(progress: &dyn Fn(&str)) -> Result<()> {
-    let dir = dlss_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for (path, hash) in FILES {
+/// Downloads the `files` (path under `base`, SHA-256) that are missing or differ from `vendor` into `dir`.
+pub fn fetch(dir: &std::path::Path, vendor: &str, base: &str, files: &[(&str, &str)], progress: &dyn Fn(&str)) -> Result<()> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for &(path, hash) in files {
         let name = path.rsplit('/').next().unwrap_or(path);
         let dest = dir.join(name);
         if sha256(&dest).as_deref() == Some(hash) {
             continue;
         }
-        progress(&format!("Downloading {name} from NVIDIA"));
+        progress(&format!("Downloading {name} from {vendor}"));
         let part = dir.join(format!("{name}.part"));
-        run(Command::new("curl").args(["-fL", "--retry", "3", "--max-time", "600", "-o"]).arg(&part).arg(format!("{BASE}/{path}")))?;
+        run(Command::new("curl").args(["-fL", "--retry", "3", "--max-time", "600", "-o"]).arg(&part).arg(format!("{base}/{path}")))?;
         if sha256(&part).as_deref() != Some(hash) {
             let _ = fs::remove_file(&part);
             return Err(format!("{name}: checksum mismatch (download corrupted or changed upstream)"));
         }
         fs::rename(&part, &dest).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// Downloads (or re-checks) NVIDIA's files and links the shim; `progress` gets one line per step.
+pub fn install(progress: &dyn Fn(&str)) -> Result<()> {
+    let dir = dlss_dir();
+    fetch(&dir, "NVIDIA", BASE, &FILES, progress)?;
     progress("Linking the DLSS shim");
     let cc = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
         .ok_or("DLSS needs a C compiler to link NVIDIA's library: install gcc (or clang) and try again")?;

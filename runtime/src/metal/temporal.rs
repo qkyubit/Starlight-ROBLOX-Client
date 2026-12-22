@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub fn enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "1" || v == "mv") || super::dlss::available())
+    *E.get_or_init(|| std::env::var("STARLIGHT_TEMPORAL").is_ok_and(|v| v == "1" || v == "mv") || super::dlss::available()) || super::xess::available()
 }
 fn show_mv() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -65,7 +65,7 @@ pub fn halton(mut i: u32, base: u32) -> f32 {
 /// to cover every output pixel of a scene rendered at 1/k; 32 at k = 2).
 pub fn jitter() -> (f32, f32) {
     static N: OnceLock<u64> = OnceLock::new();
-    let n = *N.get_or_init(|| (8.0 * crate::appkit::point_scale().powi(2)).round().max(8.0) as u64);
+    let n = *N.get_or_init(|| (8.0 * super::upscale::ratio().powi(2)).round().max(8.0) as u64);
     let i = (frame() % n) as u32 + 1;
     (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
 }
@@ -201,7 +201,7 @@ fn pipeline(g: &Gpu, ms: bool) -> Option<(u64, u64, u64)> {
     Some((p, layout, s))
 }
 
-fn storage_texture(format: u64, w: u32, h: u32) -> Id {
+pub fn storage_texture(format: u64, w: u32, h: u32) -> Id {
     let desc = new_of("MTLTextureDescriptor");
     let b = objects::bag(desc);
     for (k, v) in [("pixelFormat", format), ("width", w as u64), ("height", h as u64), ("usage", 1 | 2)] {

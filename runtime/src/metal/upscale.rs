@@ -66,8 +66,8 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { pipes: None, tried: false, scene: 0, mid: 0, out: 0 });
 
-/// Debug: 0 = DLSS when available, 1 = FSR 1 only, 2 = off (Roblox's own stretch). `cycle` (F9) steps through them;
-/// entering DLSS again drops its history.
+/// Debug: 0 = DLSS or XeSS when available, 1 = FSR 1 only, 2 = off (Roblox's own stretch). `cycle` (F9) steps through them;
+/// entering the first again drops its history.
 static MODE: AtomicU8 = AtomicU8::new(0);
 static RESET: AtomicBool = AtomicBool::new(false);
 pub fn cycle() -> &'static str {
@@ -76,7 +76,7 @@ pub fn cycle() -> &'static str {
     if m == 0 {
         RESET.store(true, Relaxed);
     }
-    ["DLSS (history reset)", "FSR 1", "off (Roblox's stretch)"][m as usize]
+    ["DLSS / XeSS (history reset)", "FSR 1", "off (Roblox's stretch)"][m as usize]
 }
 
 /// Debug: logs the path the drawable pass takes, each time it changes.
@@ -96,20 +96,24 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| std::env::var("STARLIGHT_UPSCALE").map_or(true, |v| v != "0"))
 }
 
+/// Output size over scene size (2 = half-size scene).
+pub fn ratio() -> f64 {
+    crate::appkit::point_scale() / super::vres::scale() as f64
+}
+
 /// Texture LOD bias while the scene renders at 1/k of the drawable: textures then pick the mips they would at the
 /// output size (log2(1/k), AMD's FSR 1 values and NVIDIA's DLSS guidance). Without it distant textures blur.
 /// `STARLIGHT_LOD_BIAS` overrides it.
 pub fn lod_bias() -> f32 {
     static B: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        let k = crate::appkit::point_scale();
-        let k = k * (1.0 / super::vres::scale()) as f64;
+        let k = ratio();
         let auto = if enabled() && k > 1.0 { -(k.log2() as f32) } else { 0.0 };
         std::env::var("STARLIGHT_LOD_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(auto)
     })
 }
 
-/// RCAS after DLSS, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0 (user's pick on
+/// RCAS after DLSS or XeSS, in stops (0 = sharpest, 2 = mild): `STARLIGHT_DLSS_SHARPNESS`, default 0 (user's pick on
 /// Pressure, 2026-12-18); `off` skips it.
 fn dlss_sharpness() -> Option<f32> {
     static S: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -226,13 +230,18 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     let (p, mid, out) = (st.pipes.as_ref()?, texture(st.mid)?, texture(st.out)?);
     let f = f32::to_bits;
     if let Some(t) = &temporal {
-        // DLSS into `mid`, then RCAS into `out` (DLSS 2.5+ has no sharpening of its own); without it, into `out`.
+        // DLSS or XeSS into `mid`, then RCAS into `out` (neither sharpens by itself); without it, into `out`.
         let sharp = dlss_sharpness();
         let dst: &Texture = if sharp.is_some() { &*mid } else { &*out };
         let reset = t.reset || RESET.swap(false, Relaxed);
-        if super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, reset) {
-            path(&format!("DLSS {}x{} -> {w}x{h} (depth {}x{}, motion {}x{})", scene.width, scene.height, t.depth.width, t.depth.height, t.motion.width, t.motion.height));
-            super::encode::global_barrier(g, cmd); // DLSS's writes → RCAS / Roblox's final pass
+        let used = if super::dlss::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, reset) {
+            Some("DLSS")
+        } else {
+            super::xess::evaluate(g, cmd, scene, t.depth, t.motion, dst, t.jitter, reset).then_some("XeSS")
+        };
+        if let Some(name) = used {
+            path(&format!("{name} {}x{} -> {w}x{h} (depth {}x{}, motion {}x{})", scene.width, scene.height, t.depth.width, t.depth.height, t.motion.width, t.motion.height));
+            super::encode::global_barrier(g, cmd); // its writes → RCAS / Roblox's final pass
             if let Some(s) = sharp {
                 let mut rcas = [0u32; 16];
                 rcas[0] = f((-s).exp2());

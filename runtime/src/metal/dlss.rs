@@ -63,7 +63,7 @@ const SUCCESS: u32 = 1;
 
 pub fn enabled() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
-    *E.get_or_init(|| std::env::var("STARLIGHT_DLSS").is_ok_and(|v| v == "1"))
+    *E.get_or_init(|| std::env::var("STARLIGHT_DLSS").is_ok_and(|v| v == "1") && !super::xess::enabled())
 }
 
 /// DLSS is on and its library loaded (without it the jitter would only add shimmer: FSR 1 takes over).

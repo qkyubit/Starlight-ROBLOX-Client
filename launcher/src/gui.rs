@@ -482,18 +482,24 @@ fn editor(config: &Config) -> Value {
             number("memory_cap_gb", "Memory cap", "GiB of RAM Roblox is told it has, so it keeps its caches smaller. 0 = off.", (0.0, 256.0, 1.0), false),
         ]),
         group("Upscaling", {
-            let dlss = if crate::dlss::installed() { "DLSS is installed." } else { "DLSS needs NVIDIA's files: use Download DLSS below (falls back to FSR 1 until then)." };
+            let missing: Vec<&str> = [("DLSS", crate::dlss::installed()), ("XeSS", crate::xess::installed())].into_iter().filter(|f| !f.1).map(|f| f.0).collect();
+            let missing = if missing.is_empty() { String::new() } else { format!(" Not downloaded yet: {} (FSR 1 is used until then).", missing.join(", ")) };
             let mut download = item("action:dlss".into(), "Download DLSS",
                 &format!("Downloads NVIDIA's DLSS SDK files (about 60 MB) from NVIDIA's GitHub and links them here (needs gcc). By downloading you accept NVIDIA's DLSS SDK license: {}", crate::dlss::LICENSE_URL),
                 "action", json!(if crate::dlss::installed() { "Check again" } else { "Download" }));
             download["busy"] = json!(false);
+            let mut xess = item("action:xess".into(), "Download XeSS",
+                &format!("Downloads Intel's XeSS library (about 78 MB) from Intel's GitHub. By downloading you accept Intel's license: {}", crate::xess::LICENSE_URL),
+                "action", json!(if crate::xess::installed() { "Check again" } else { "Download" }));
+            xess["busy"] = json!(false);
             vec![
                 download,
+                xess,
                 choice("upscaling.render_scale", "Render scale", "Renders the 3D scene smaller and upscales it: Quality 67 %, Balanced 58 %, Performance 50 %. Faster when the GPU is the limit; the UI stays sharp. Metal only.", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance")]),
-                choice("upscaling.upscaler", "Upscaler", &format!("For a scene below native. FSR 1 works on any GPU; DLSS needs an NVIDIA RTX GPU and replaces Roblox's MSAA. {dlss}"), &[("fsr1", "FSR 1"), ("dlss", "DLSS"), ("bilinear", "Bilinear")]),
+                choice("upscaling.upscaler", "Upscaler", &format!("For a scene below native. FSR 1 works on any GPU; DLSS needs an NVIDIA RTX GPU; XeSS suits Intel and other recent GPUs. Both replace Roblox's MSAA.{missing}"), &[("fsr1", "FSR 1"), ("dlss", "DLSS"), ("xess", "XeSS"), ("bilinear", "Bilinear")]),
                 number("upscaling.fsr_sharpness", "FSR sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
                 choice("upscaling.dlss_preset", "DLSS model", "K: best quality. M: NVIDIA's pick for performance mode. Default: NVIDIA chooses.", &[("K", "K"), ("M", "M"), ("L", "L"), ("J", "J"), ("default", "Default")]),
-                number("upscaling.dlss_sharpness", "DLSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
+                number("upscaling.dlss_sharpness", "DLSS and XeSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
             ]
         }),
         group("Overlay", vec![
@@ -675,14 +681,15 @@ fn main_window(config: &Config) -> &'static Page {
                 Ok(c) => page.send(&json!({ "state": state(&c) })),
                 Err(e) => page.send(&json!({ "error": e })),
             },
-            Some("action") if v["id"] == "action:dlss" => {
-                page.send(&json!({ "busy": "action:dlss" }));
+            Some("action") if v["id"] == "action:dlss" || v["id"] == "action:xess" => {
+                page.send(&json!({ "busy": v["id"] }));
+                let xess = v["id"] == "action:xess";
                 std::thread::spawn(move || {
-                    let result = crate::dlss::install(&|_| {});
+                    let (name, result) = if xess { ("XeSS", crate::xess::install(&|_| {})) } else { ("DLSS", crate::dlss::install(&|_| {})) };
                     on_main(move || APP.with(|a| if let Some(p) = a.borrow().main {
                         let c = load_config().unwrap_or_default();
                         match result {
-                            Ok(()) => p.send(&json!({ "state": state(&c), "notice": "DLSS ready: choose DLSS as the upscaler." })),
+                            Ok(()) => p.send(&json!({ "state": state(&c), "notice": format!("{name} ready: choose {name} as the upscaler.") })),
                             Err(e) => p.send(&json!({ "state": state(&c), "error": e })),
                         }
                     }));

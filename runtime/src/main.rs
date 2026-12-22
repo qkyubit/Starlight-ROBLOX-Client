@@ -48,6 +48,7 @@ mod shims;
 #[allow(dead_code)] // some parsed fields are not consumed yet
 mod macho;
 mod metal;
+mod pe;
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -179,6 +180,15 @@ fn main() -> ExitCode {
         ["--binds", path] if cfg!(feature = "dev") => binds(path),
         ["--load", path] if cfg!(feature = "dev") => report(path),
         ["--webview", url] if cfg!(feature = "dev") => appkit::webview::selftest(url),
+        ["--xess", out] if cfg!(feature = "dev") => {
+            fault::install();
+            let r = metal::xess::selftest(out);
+            if let Err(e) = &r {
+                eprintln!("starlight-rt: {e}");
+            }
+            // No exit handlers: NVIDIA's driver crashes in its background compiler when a process ends this soon.
+            unsafe { libc::_exit(r.is_err() as i32) }
+        }
         ["--audio-devices"] => {
             shims::audio::list_devices();
             Ok(())

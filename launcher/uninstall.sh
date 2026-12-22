@@ -1,6 +1,6 @@
 #!/bin/sh
 # Removes Starlight completely: the program, its app-menu entry and Roblox link handler (the previous handler comes
-# back), and everything it stored: settings, mods, the downloaded Roblox client and its login, DLSS files, caches.
+# back), and everything it stored: settings, mods, the downloaded Roblox client and its login, DLSS and XeSS files, caches.
 #
 #   ~/.local/lib/starlight/uninstall.sh        (asks first)
 #   ~/.local/lib/starlight/uninstall.sh --yes  (no question)

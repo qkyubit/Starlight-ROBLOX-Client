@@ -10,6 +10,7 @@ mod gui;
 mod servers;
 mod session;
 mod update;
+mod xess;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -102,15 +103,15 @@ system_cursor = false
 # Size of the 3D scene: "native", "quality" (67 %), "balanced" (58 %) or "performance" (50 %). Below native the
 # scene is rendered smaller and upscaled to the screen (faster in GPU-heavy games); Roblox's UI stays native.
 render_scale = "native"
-# How a smaller scene is upscaled: "fsr1" (AMD FSR 1, any GPU), "dlss" (NVIDIA RTX; needs NVIDIA's DLSS files
-# in the data folder's dlss/; also turns Roblox's MSAA off, unless [fflags] sets FIntDebugForceMSAASamples)
-# or "bilinear" (Roblox's own stretch).
+# How a smaller scene is upscaled: "fsr1" (AMD FSR 1, any GPU), "dlss" (NVIDIA RTX; needs NVIDIA's files:
+# `starlight dlss`), "xess" (Intel XeSS, any recent GPU; needs Intel's file: `starlight xess`) or "bilinear"
+# (Roblox's own stretch). DLSS and XeSS also turn Roblox's MSAA off, unless [fflags] sets FIntDebugForceMSAASamples.
 upscaler = "fsr1"
 # FSR 1 sharpening in stops: 0 = sharpest, 2 = mild.
 fsr_sharpness = 0.25
 # DLSS model: "K" (best quality), "M", "L", "J", or "default" (NVIDIA picks per mode).
 dlss_preset = "K"
-# Sharpening after DLSS in stops: 0 = sharpest, 2 = mild.
+# Sharpening after DLSS or XeSS in stops: 0 = sharpest, 2 = mild.
 dlss_sharpness = 0.0
 
 # The in-game overlay (Metal renderer): a stats panel and toasts, in the launcher's theme colours.
@@ -330,7 +331,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("audio.input_volume", Kind::Number(0.0, 2.0)),
     ("audio.microphone", Kind::Bool),
     ("upscaling.render_scale", Kind::Choice(&["native", "quality", "balanced", "performance"])),
-    ("upscaling.upscaler", Kind::Choice(&["fsr1", "dlss", "bilinear"])),
+    ("upscaling.upscaler", Kind::Choice(&["fsr1", "dlss", "xess", "bilinear"])),
     ("upscaling.fsr_sharpness", Kind::Number(0.0, 2.0)),
     ("upscaling.dlss_preset", Kind::Choice(&["K", "M", "L", "J", "default"])),
     ("upscaling.dlss_sharpness", Kind::Number(0.0, 2.0)),
@@ -580,8 +581,8 @@ fn write_flags(config: &Config, extra: &BTreeMap<String, String>) -> Result<()> 
     }
     let mut flags: BTreeMap<String, String> =
         config.fflags.iter().map(|(k, v)| (k.clone(), flag_string(v))).collect();
-    if dlss_upscales(config) {
-        // DLSS anti-aliases better than Roblox's MSAA, which would only cost time (a config value wins).
+    if temporal_upscales(config) {
+        // DLSS and XeSS anti-alias better than Roblox's MSAA, which would only cost time (a config value wins).
         flags.entry("FIntDebugForceMSAASamples".into()).or_insert_with(|| "1".into());
     }
     flags.extend(extra.clone());
@@ -710,9 +711,14 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
                 env.insert("STARLIGHT_DLSS_PRESET".into(), u.dlss_preset.clone());
                 env.insert("STARLIGHT_DLSS_SHARPNESS".into(), u.dlss_sharpness.to_string());
             }
+            "xess" => {
+                env.insert("STARLIGHT_XESS".into(), "1".into());
+                env.insert("STARLIGHT_XESS_DIR".into(), xess_dir().display().to_string());
+                env.insert("STARLIGHT_DLSS_SHARPNESS".into(), u.dlss_sharpness.to_string());
+            }
             _ => {}
         }
-        // DLSS falls back to FSR 1 when its files are missing, so FSR's sharpness always goes along.
+        // DLSS and XeSS fall back to FSR 1 when their files are missing, so FSR's sharpness always goes along.
         env.insert("STARLIGHT_UPSCALE_SHARPNESS".into(), u.fsr_sharpness.to_string());
     }
     let o = &config.overlay;
@@ -727,15 +733,21 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     env
 }
 
-/// DLSS will upscale this run: Metal, a scene below native, DLSS chosen and its files present.
-fn dlss_upscales(config: &Config) -> bool {
+/// DLSS or XeSS will upscale this run: Metal, a scene below native, one of them chosen and its files present.
+fn temporal_upscales(config: &Config) -> bool {
     let u = &config.upscaling;
-    config.renderer != "gl" && u.render_scale != "native" && u.upscaler == "dlss" && dlss::installed()
+    config.renderer != "gl" && u.render_scale != "native"
+        && (u.upscaler == "dlss" && dlss::installed() || u.upscaler == "xess" && xess::installed())
 }
 
 /// NVIDIA's DLSS files (the model library and our locally linked NGX shim; never shipped by Starlight).
 fn dlss_dir() -> PathBuf {
     data_dir().join("dlss")
+}
+
+/// Intel's XeSS library (never shipped by Starlight).
+fn xess_dir() -> PathBuf {
+    data_dir().join("xess")
 }
 
 /// The runtime beside this launcher, else the one `register` recorded (the launcher copy in
@@ -1317,6 +1329,8 @@ const USAGE: &str = "usage: starlight [launch] [PLACE_ID|LINK] [ff=Name=Value,..
   install                 install or update the macOS Roblox player
   update                  update the Roblox player, then Starlight when a newer release is out
   flags                   write FastFlags from the config into the client
+  dlss                    download NVIDIA's DLSS files
+  xess                    download Intel's XeSS library
   mtu [HOST]              probe the path MTU and remember it
   env                     print the runtime environment
   paths                   print config, data and cache locations
@@ -1352,6 +1366,10 @@ fn main() -> ExitCode {
         ["dlss"] => {
             println!("Downloading NVIDIA's DLSS SDK files. By continuing you accept NVIDIA's DLSS SDK license: {}", dlss::LICENSE_URL);
             dlss::install(&|line| println!("{line}…")).map(|()| println!("DLSS ready: choose DLSS under Settings → Upscaling."))
+        }
+        ["xess"] => {
+            println!("Downloading Intel's XeSS library. By continuing you accept Intel's license: {}", xess::LICENSE_URL);
+            xess::install(&|line| println!("{line}…")).map(|()| println!("XeSS ready: choose XeSS under Settings → Upscaling."))
         }
         ["mtu"] => mtu(&config, None).map(drop),
         ["mtu", host] => mtu(&config, Some(host)).map(drop),
@@ -1400,6 +1418,10 @@ mod tests {
         assert_eq!(c.audio.output_volume, 0.5);
         assert!(set_setting("audio.output_volume", &serde_json::json!(5.0)).is_err(), "out of range");
         assert!(set_setting("renderer", &serde_json::json!("dx12")).is_err(), "not a choice");
+        set_setting("upscaling.upscaler", &serde_json::json!("xess")).unwrap();
+        let c = set_setting("upscaling.render_scale", &serde_json::json!("quality")).unwrap();
+        let env = runtime_env(&c);
+        assert!(env["STARLIGHT_XESS"] == "1" && env["STARLIGHT_XESS_DIR"].ends_with("/xess") && !env.contains_key("STARLIGHT_DLSS"));
         assert!(fs::read_to_string(config_path()).unwrap().contains("# Sound devices"), "comments kept");
 
         let c = edit_config("fflags.FFlagDebugSkyGray", Some(toml_edit::value(true))).unwrap();

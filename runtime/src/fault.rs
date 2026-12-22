@@ -103,6 +103,10 @@ fn describe(buf: &mut Buf, addr: usize) {
                 let _ = write!(buf, "{addr:#x} ({name}+{offset:#x})");
                 return;
             }
+            if let Some(offset) = crate::pe::image_offset(addr) {
+                let _ = write!(buf, "{addr:#x} (libxess.dll+{offset:#x})");
+                return;
+            }
             // Host code: shared object and nearest exported symbol.
             let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
             if unsafe { libc::dladdr(addr as *const _, &mut info) } != 0 && !info.dli_fname.is_null() {
@@ -226,6 +230,9 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
         }
         let _ = writeln!(buf);
         libc::write(2, buf.bytes.as_ptr().cast(), buf.len);
+        if crate::pe::recover(gregs) {
+            return;
+        }
         libc::_exit(128 + sig);
     }
 }

@@ -17,4 +17,5 @@ Bundled third-party software (licenses in licenses/):
   - AMD FidelityFX Super Resolution 1 (compiled into bin/starlight-rt), MIT: licenses/AMD-FSR1.txt
 
 Not bundled: NVIDIA DLSS. When you choose DLSS, Starlight downloads NVIDIA's DLSS SDK files from NVIDIA and you
-accept NVIDIA's DLSS SDK license (saved beside them as LICENSE.txt).
+accept NVIDIA's DLSS SDK license (saved beside them as LICENSE.txt). The same goes for Intel XeSS: Starlight
+downloads Intel's libxess.dll from Intel when you choose it, and you accept Intel's license (saved beside it).
