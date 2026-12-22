@@ -1479,8 +1479,8 @@ pub fn handle_sdl_event(e: &sdl::Event) {
         }
         sdl::EVENT_KEY_DOWN | sdl::EVENT_KEY_UP if window != 0 => {
             let (scancode, key, down, repeat) = (e.u32(24), e.u32(28), e.0[36] != 0, e.0[37] != 0); // after mod u16 @32, raw u16 @34
-            if crate::overlay::key(scancode, e.u16(32), down) {
-                return; // Starlight's overlay and rejoin keys: the game never sees them
+            if crate::overlay::key(scancode, e.u16(32), down && !repeat) {
+                return; // Starlight's own keys: the game never sees them
             }
             let Some(code) = mac_keycode(scancode) else { return };
             let mut event = base(if down { 10 } else { 11 }, *MOUSE.lock().unwrap());

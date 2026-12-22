@@ -2,6 +2,7 @@
 //! Shaders come pre-translated by `air2spv` (shaders.rs); see docs/ROADMAP.md "Resume here".
 
 pub mod dlss;
+pub mod effects;
 mod encode;
 mod format;
 pub mod fsr3;
@@ -31,6 +32,7 @@ pub fn device() -> Id {
     *DEVICE.get_or_init(|| {
         gpu::gpu();
         fsr3::start();
+        effects::start();
         create_instance(class_named("StarlightMTLDevice").unwrap())
     })
 }
@@ -60,6 +62,19 @@ pub fn install() {
     encode::register_classes();
     layer::register_classes(object);
     layer::register_display_link(object);
+}
+
+/// For the self-tests: Metal without a window, with these environment variables set.
+fn headless(vars: &[&std::ffi::CStr]) {
+    unsafe {
+        for k in vars.iter().chain(&[c"STARLIGHT_METAL"]) {
+            libc::setenv(k.as_ptr(), c"1".as_ptr(), 1);
+        }
+        crate::appkit::sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"offscreen".as_ptr());
+        crate::appkit::sdl::SDL_Init(crate::appkit::sdl::INIT_VIDEO);
+    }
+    crate::shims::pthread::init_main_thread();
+    crate::objc::foundation::init();
 }
 
 /// NSView setLayer: hands us the view a CAMetalLayer belongs to (its drawables present into that view's window).

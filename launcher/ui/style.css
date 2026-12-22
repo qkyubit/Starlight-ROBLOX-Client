@@ -161,6 +161,12 @@ input.filter { width: 100%; margin-bottom: 4px; }
 .slider { display: flex; align-items: center; gap: 10px; flex: none; }
 .slider input { width: 160px; accent-color: var(--accent-1); }
 .slider span { width: 44px; text-align: right; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.slider.wide input { width: 220px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 12px; }
+.chips button { border: 1px solid var(--border); background: rgba(0,0,0,.25); border-radius: 999px; padding: 6px 14px; cursor: pointer; color: var(--text-dim); }
+.chips button:hover { background: var(--surface-hover); color: var(--text); }
+.chips button.mine { color: var(--accent-1); }
+.chips button.on { background: var(--accent); border-color: transparent; color: #0b0f24; font-weight: 600; }
 .pin { border: 0; background: transparent; width: 30px; height: 30px; border-radius: 8px; cursor: pointer; color: var(--text-dim); opacity: .45; flex: none; display: grid; place-items: center; }
 .pin svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.7; fill: none; }
 .pin:hover { opacity: 1; background: var(--surface); }

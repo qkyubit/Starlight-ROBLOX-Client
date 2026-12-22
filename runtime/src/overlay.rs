@@ -92,7 +92,7 @@ fn offered() -> bool {
 
 /// Starlight's keys, as SDL key names with Ctrl, Shift, Alt, Super ("F7", "Insert", "Ctrl+Shift+O"):
 /// `STARLIGHT_OVERLAY_KEY` (default F7) shows or hides the overlay; `STARLIGHT_REJOIN_KEY` (default F8) takes a rejoin
-/// the launcher offers. True when this key event is one of them: the game never sees it.
+/// the launcher offers; `STARLIGHT_EFFECTS_KEY` (default F6) asks it for the next effects profile. True when this key event is one of them: the game never sees it.
 pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
     let keys = hotkeys();
     let held = held(sdl_mods);
@@ -101,6 +101,12 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
         if down && OFFER.lock().unwrap().take().is_some() {
             notify(r#"{"rejoin":true}"#);
             toast("Rejoining…", 3.0);
+        }
+        return true;
+    }
+    if is(keys[2]) && crate::metal::enabled() {
+        if down {
+            notify(r#"{"effects_key":true}"#);
         }
         return true;
     }
@@ -126,18 +132,18 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
     }
     true
 }
-fn hotkeys() -> &'static [Option<(u32, u16)>; 2] {
-    static KEYS: OnceLock<[Option<(u32, u16)>; 2]> = OnceLock::new();
+fn hotkeys() -> &'static [Option<(u32, u16)>; 3] {
+    static KEYS: OnceLock<[Option<(u32, u16)>; 3]> = OnceLock::new();
     KEYS.get_or_init(|| {
         let spec = |var: &str, default: &str| parse_key(&std::env::var(var).unwrap_or_else(|_| default.into()));
-        [spec("STARLIGHT_OVERLAY_KEY", "F7"), spec("STARLIGHT_REJOIN_KEY", "F8")]
+        [spec("STARLIGHT_OVERLAY_KEY", "F7"), spec("STARLIGHT_REJOIN_KEY", "F8"), spec("STARLIGHT_EFFECTS_KEY", "F6")]
     })
 }
 /// Shift 0x3, Ctrl 0xC0, Alt 0x300, Super 0xC00: either side counts.
 fn held(sdl_mods: u16) -> u16 {
     [0x3u16, 0xC0, 0x300, 0xC00].iter().fold(0, |m, &bits| m | if sdl_mods & bits != 0 { bits } else { 0 })
 }
-/// Whether this is the overlay key or the rejoin key.
+/// Whether this is one of Starlight's keys.
 pub fn is_hotkey(scancode: u32, sdl_mods: u16) -> bool {
     hotkeys().contains(&Some((scancode, held(sdl_mods))))
 }
@@ -554,7 +560,8 @@ fn render_panel(rows: &[(String, String)], w: u32, h: u32, generation: u64, slot
 // ---- control channel ----------------------------------------------------------------------------
 
 /// The launcher's control socket ($STARLIGHT_CONTROL, a Unix stream socket path): JSON lines such as
-/// `{"toast": {"text": "...", "secs": 5}}`, `{"stats": {"server": "Frankfurt, DE"}}`, `{"rejoin_offer": 15}` (seconds). A host thread reads it; nothing here touches guest state.
+/// `{"toast": {"text": "...", "secs": 5}}`, `{"stats": {"server": "Frankfurt, DE"}}`, `{"rejoin_offer": 15}` (seconds),
+/// `{"effects": …}` (see `metal::effects`). A host thread reads it; nothing here touches guest state.
 pub fn start_control() {
     let Some(path) = std::env::var_os("STARLIGHT_CONTROL") else { return };
     let spawned = std::thread::Builder::new().name("sl-control".into()).spawn(move || {
@@ -606,6 +613,9 @@ fn handle(line: &str) {
             s.server = sv.as_str().map(str::to_owned);
         }
         s.rows_at = None;
+    }
+    if let Some(e) = v.get("effects") {
+        crate::metal::effects::set(e);
     }
     if let Some(t) = v.get("toast") {
         let text = t.get("text").and_then(|x| x.as_str()).unwrap_or_default();

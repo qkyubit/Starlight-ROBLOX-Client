@@ -23,6 +23,8 @@
       <button data-page="play" class="active"><svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>Play</button>
       <button data-page="mods"><svg viewBox="0 0 24 24"><path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3z"/></svg>Mods</button>
       <div class="subnav" data-for="mods"></div>
+      <button data-page="effects"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 8h7.4M12 12h8.5M12 16h7.4"/></svg>Effects</button>
+      <div class="subnav" data-for="effects"></div>
       <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Settings</button>
       <div class="subnav" data-for="settings"></div>
       <button data-page="servers"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><path d="M8 7h.01M8 17h.01"/></svg>Servers</button>
@@ -119,6 +121,26 @@
           <ul class="list" id="mod-files"></ul>
         </div>
         <input type="file" id="picker" hidden>
+      </section>
+
+      <section id="effects">
+        <h1>Effects</h1>
+        <p class="lead">Change how games look. While Roblox runs, it follows the sliders as you move them. Move a slider on a
+          preset, or with effects off, and Starlight makes a profile of your own that you can name.</p>
+        <div class="banner" id="fx-gl">Effects need the Metal renderer. Choose it in Settings → Game.</div>
+        <h2>Profile</h2>
+        <div class="card" id="fx-profile">
+          <div class="chips" id="fx-chips"></div>
+          <div class="setting" id="fx-own">
+            <div class="label">Name<small>Changes to your profiles are saved as you make them.</small></div>
+            <input type="text" class="value" id="fx-name" maxlength="40" spellcheck="false">
+            <button class="btn small" id="fx-delete">Delete</button>
+          </div>
+          <div class="setting">
+            <div class="label">Applies to<small>Starlight's own overlay never changes.</small></div>
+            <div class="segmented" id="fx-menus"><button data-value="">Game world only</button><button data-value="1">Menus and buttons too</button></div>
+          </div>
+        </div>
       </section>
 
       <section id="settings">
@@ -359,6 +381,7 @@ function render() {
   for (const f of state.mods || []) { const li = document.createElement('li'); li.textContent = f; $('#mod-files').append(li); }
   if (!(state.mods || []).length) $('#mod-files').innerHTML = '<li>No mods yet.</li>';
   renderMods();
+  renderEffects();
   subnav();
   const kv = $('#about-kv'); kv.innerHTML = '';
   renderServers();
@@ -526,6 +549,61 @@ $('#ce-save').onclick = () => {
   if (state.settings['customise.cursors'] !== 'custom') send('set', { key: 'customise.cursors', value: 'custom' });
   $('#cursor-editor').classList.remove('open');
 };
+
+// ---- Effects page: Starlight's presets stay as they are; changing one makes a profile of your own from it.
+let fx = { own: false, name: '', menus: false, values: {} };
+const fxArgs = () => ({ menus: fx.menus, ...fx.values });
+function fxSave() {
+  let name = fx.name;
+  if (!fx.own) {
+    const base = name ? 'My ' + name : 'My look', used = [...state.effects.own, ...state.effects.presets].map(p => p.name);
+    name = base; for (let i = 2; used.includes(name); i++) name = `${base} ${i}`;
+  }
+  send('effects', { op: 'save', name, effects: fxArgs() });
+}
+function fxShow(row) {
+  const v = fx.values[row.dataset.key] || 0;
+  $('input', row).value = v;
+  $('span', row).textContent = (v > 0 && $('input', row).min < 0 ? '+' : '') + v + (row.dataset.key === 'hue' ? '°' : '');
+}
+function fxBuild() {
+  const cards = {};
+  for (const [key, group, label, desc, min, max] of state.effects.sliders) {
+    if (!cards[group]) {
+      const h = document.createElement('h2'); h.textContent = group;
+      cards[group] = document.createElement('div'); cards[group].className = 'card';
+      $('#effects').append(h, cards[group]);
+    }
+    const row = document.createElement('div'); row.className = 'setting'; row.dataset.key = key; row.title = 'Double-click to reset';
+    row.innerHTML = `<div class="label">${label}<small>${desc}</small></div><div class="slider wide"><input type="range" min="${min}" max="${max}" step="1"><span></span></div>`;
+    const input = $('input', row); input.setAttribute('aria-label', label);
+    input.oninput = () => { fx.values[key] = Number(input.value); fxShow(row); send('effects', { op: 'live', effects: fxArgs() }); };
+    input.onchange = fxSave;
+    row.ondblclick = () => { if (fx.values[key]) { fx.values[key] = 0; fxShow(row); fxSave(); } };
+    cards[group].append(row);
+  }
+  $('#fx-profile').append(control(state.effectsKey));
+}
+function renderEffects() {
+  const e = state.effects; if (!e) return;
+  if (!$('#effects [data-key]')) fxBuild();
+  else $('[data-id="set:effects.hotkey"]').replaceWith(control(state.effectsKey));
+  const own = e.own.find(p => p.name === e.profile), p = own || e.presets.find(p => p.name === e.profile) || { name: '', menus: false, values: {} };
+  fx = { own: !!own, name: p.name, menus: p.menus, values: { ...p.values } };
+  const chips = $('#fx-chips'); chips.innerHTML = '';
+  const chip = (name, mine) => {
+    const b = document.createElement('button'); b.textContent = name || 'Off'; b.classList.toggle('on', name === p.name); b.classList.toggle('mine', mine);
+    b.onclick = () => send('effects', { op: 'use', name }); chips.append(b);
+  };
+  chip('', false); e.own.forEach(p => chip(p.name, true)); e.presets.forEach(p => chip(p.name, false));
+  $('#fx-own').style.display = own ? '' : 'none'; $('#fx-name').value = p.name;
+  $$('#fx-menus button').forEach(b => b.classList.toggle('on', !!b.dataset.value === fx.menus));
+  $('#fx-gl').style.display = state.settings.renderer === 'gl' ? 'block' : 'none';
+  $$('#effects [data-key]').forEach(fxShow);
+}
+$$('#fx-menus button').forEach(b => b.onclick = () => { fx.menus = !!b.dataset.value; fxSave(); });
+$('#fx-name').onchange = e => send('effects', { op: 'rename', from: fx.name, name: e.target.value });
+$('#fx-delete').onclick = () => send('effects', { op: 'delete', name: fx.name });
 
 // Loading popup: low shows only the heading, detailed one line, verbose the whole log.
 function progress(p) {

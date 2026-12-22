@@ -6,6 +6,7 @@ mod client_settings;
 mod customise;
 mod discord;
 mod dlss;
+mod effects;
 mod gui;
 mod servers;
 mod session;
@@ -115,6 +116,18 @@ dlss_preset = "K"
 # Sharpening after FSR 3.1, DLSS or XeSS in stops: 0 = sharpest, 2 = mild.
 dlss_sharpness = 0.0
 
+# Visual effects (Metal renderer only), made on the launcher's Effects page.
+[effects]
+# The profile in use: "" (off), one of yours, or a preset: "Vivid", "Cinematic", "Golden hour", "Cold", "Dreamy",
+# "Crisp", "Old photo" or "Noir".
+profile = ""
+# In a game: the next profile, or off.
+hotkey = "F6"
+# Your own, as [effects.profiles."My look"]: menus = true changes Roblox's menus and buttons too, not only the game
+# world. The rest is in percent, 0 or left out = unchanged. -100 to 100: saturation, vibrance, temperature, tint,
+# brightness, contrast, gamma, shadows, highlights; 0 to 100: sepia, black_white, vignette, grain, fringes, sharpen,
+# glow; hue in degrees, -180 to 180.
+
 # The in-game overlay (Metal renderer): a stats panel and toasts, in the launcher's theme colours.
 [overlay]
 # Shows or hides the whole overlay in a game (SDL key names: "F7", "Insert", "Ctrl+Shift+O", ...).
@@ -174,6 +187,7 @@ struct Config {
     client_pins: BTreeMap<String, String>,
     customise: CustomiseConfig,
     upscaling: UpscalingConfig,
+    effects: effects::EffectsConfig,
     overlay: OverlayConfig,
     region: RegionConfig,
     discord: DiscordConfig,
@@ -303,6 +317,7 @@ impl Default for Config {
             client_pins: BTreeMap::new(),
             customise: CustomiseConfig::default(),
             upscaling: UpscalingConfig::default(),
+            effects: effects::EffectsConfig::default(),
             overlay: OverlayConfig::default(),
             region: RegionConfig::default(),
             discord: DiscordConfig::default(),
@@ -336,6 +351,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("upscaling.fsr_sharpness", Kind::Number(0.0, 2.0)),
     ("upscaling.dlss_preset", Kind::Choice(&["K", "M", "L", "J", "default"])),
     ("upscaling.dlss_sharpness", Kind::Number(0.0, 2.0)),
+    ("effects.hotkey", Kind::Text),
     ("overlay.hotkey", Kind::Text),
     ("overlay.position", Kind::Choice(&["top-left", "top-right", "bottom-left", "bottom-right"])),
     ("overlay.fps", Kind::Bool),
@@ -378,6 +394,7 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("upscaling.fsr_sharpness", Value::from(u.fsr_sharpness)),
         ("upscaling.dlss_preset", Value::from(u.dlss_preset.as_str())),
         ("upscaling.dlss_sharpness", Value::from(u.dlss_sharpness)),
+        ("effects.hotkey", Value::from(config.effects.hotkey.as_str())),
         ("overlay.hotkey", Value::from(o.hotkey.as_str())),
         ("overlay.position", Value::from(o.position.as_str())),
         ("overlay.fps", Value::from(o.fps)),
@@ -420,12 +437,15 @@ fn set_setting(key: &str, value: &Value) -> Result<Config> {
 
 /// Sets (or with None removes) one dotted key in config.toml, keeping comments and layout; returns the new config.
 fn edit_config(key: &str, item: Option<toml_edit::Item>) -> Result<Config> {
+    edit_config_at(&key.split('.').collect::<Vec<_>>(), item)
+}
+/// The same with the key's parts given one by one (a profile's name may hold dots).
+fn edit_config_at(parts: &[&str], item: Option<toml_edit::Item>) -> Result<Config> {
     load_config()?; // writes the default file first if there is none
     let path = config_path();
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
     let mut table = doc.as_table_mut();
-    let parts: Vec<&str> = key.split('.').collect();
     for part in &parts[..parts.len() - 1] {
         table = table.entry(part).or_insert(toml_edit::table()).as_table_mut().ok_or(format!("{part} is not a table"))?;
     }
@@ -733,6 +753,8 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     env.insert("STARLIGHT_OVERLAY_POS".into(), o.position.clone());
     env.insert("STARLIGHT_OVERLAY_KEY".into(), o.hotkey.clone());
     env.insert("STARLIGHT_REJOIN_KEY".into(), config.region.rejoin_key.clone());
+    env.insert("STARLIGHT_EFFECTS".into(), config.effects.message().to_string());
+    env.insert("STARLIGHT_EFFECTS_KEY".into(), config.effects.hotkey.clone());
     env.insert("STARLIGHT_OVERLAY_THEME".into(), gui::overlay_theme());
     env.extend(config.env.clone());
     env
@@ -1080,6 +1102,11 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
                     c.send(&serde_json::json!({ "quit": true }));
                 }
             }
+            if m["effects_key"].as_bool() == Some(true)
+                && let Err(e) = effects::next()
+            {
+                eprintln!("starlight: effects: {e}");
+            }
             from_runtime(m)
         })
     };
@@ -1096,6 +1123,7 @@ fn run_game(config: &Config, mut cmd: Command, from_runtime: session::OnMessage)
     let since = std::time::SystemTime::now();
     let mut child = cmd.spawn().map_err(|e| format!("start {:?}: {e}", cmd.get_program()))?;
     *session::ACTIVE.lock().unwrap() = Some(control.clone());
+    effects::new_game();
     if config.gamemode {
         request_gamemode(child.id());
     }
@@ -1148,11 +1176,14 @@ struct Session<'a> {
     discord: Option<discord::Discord>,
     /// Last Discord (re)connect or refresh: Discord may start, or restart, while the game runs.
     discord_at: Option<std::time::Instant>,
+    /// The saved effects profile, and when config.toml last changed.
+    effects: Value,
+    config_at: Option<std::time::SystemTime>,
 }
 
 impl<'a> Session<'a> {
     fn new(config: &'a Config, control: session::Control) -> Self {
-        Session { config, control, place: None, job: String::new(), info: servers::Place::default(), joined_at: 0, location: None, discord: None, discord_at: None }
+        Session { config, control, place: None, job: String::new(), info: servers::Place::default(), joined_at: 0, location: None, discord: None, discord_at: None, effects: config.effects.message(), config_at: None }
     }
 
     fn on(&mut self, event: session::Event) {
@@ -1208,9 +1239,19 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Effects changed in config.toml (by hand, or by another Starlight window) reach the game too.
     /// Every 15 s in a game: connect to Discord if it was not running yet, or refresh the activity (which also
     /// notices a Discord that went away).
     fn tick(&mut self) {
+        let at = fs::metadata(config_path()).and_then(|m| m.modified()).ok();
+        if at != self.config_at {
+            self.config_at = at;
+            match load_config() {
+                Ok(c) => self.effects = c.effects.message(),
+                Err(e) => eprintln!("starlight: {e}"),
+            }
+        }
+        effects::push(&self.effects);
         if self.place.is_some() && self.discord_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15)) {
             self.presence();
         }
@@ -1453,6 +1494,16 @@ mod tests {
         let c = set_setting("upscaling.upscaler", &serde_json::json!("fsr3")).unwrap();
         assert!(runtime_env(&c)["STARLIGHT_FSR3"] == "1" && temporal_upscales(&c));
         assert!(fs::read_to_string(config_path()).unwrap().contains("# Sound devices"), "comments kept");
+
+        // Effects profiles: saved, renamed (dots in names), deleted.
+        let command = |v: Value| effects::command(&v).map(|c| c.unwrap());
+        let c = command(serde_json::json!({ "op": "save", "name": "My look", "effects": { "menus": true, "sepia": 40, "hue": 0 } })).unwrap();
+        assert!(c.effects.profile == "My look" && runtime_env(&c)["STARLIGHT_EFFECTS"] == r#"{"menus":true,"values":{"sepia":40.0}}"#);
+        let c = command(serde_json::json!({ "op": "rename", "from": "My look", "name": "v2.0" })).unwrap();
+        assert!(c.effects.profile == "v2.0" && c.effects.profiles.len() == 1 && c.effects.profiles["v2.0"].menus);
+        assert!(command(serde_json::json!({ "op": "save", "name": " ", "effects": {} })).is_err(), "no name");
+        let c = command(serde_json::json!({ "op": "delete", "name": "v2.0" })).unwrap();
+        assert!(c.effects.profile.is_empty() && c.effects.profiles.is_empty());
 
         let c = edit_config("fflags.FFlagDebugSkyGray", Some(toml_edit::value(true))).unwrap();
         assert_eq!(c.fflags.get("FFlagDebugSkyGray"), Some(&Value::Bool(true)));

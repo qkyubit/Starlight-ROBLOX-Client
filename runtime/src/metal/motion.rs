@@ -581,15 +581,7 @@ pub fn selftest() -> Result<(), String> {
         let f: extern "C" fn(Id, Sel $(, $t)*) -> Id = unsafe { std::mem::transmute(msgsend::objc_msgSend as *const ()) };
         f($o, sel($s) $(, $a)*)
     }} }
-    unsafe {
-        for (k, v) in [(c"STARLIGHT_TEMPORAL", c"1"), (c"STARLIGHT_METAL", c"1")] {
-            libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-        }
-        crate::appkit::sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"offscreen".as_ptr());
-        crate::appkit::sdl::SDL_Init(crate::appkit::sdl::INIT_VIDEO);
-    }
-    crate::shims::pthread::init_main_thread();
-    crate::objc::foundation::init();
+    super::headless(&[c"STARLIGHT_TEMPORAL"]);
     super::install();
     let g = gpu::gpu();
     const W: u32 = 640;

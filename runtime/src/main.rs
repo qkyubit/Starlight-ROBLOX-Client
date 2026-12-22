@@ -193,6 +193,14 @@ fn main() -> ExitCode {
             // No exit handlers: NVIDIA's driver crashes in its background compiler when a process ends this soon.
             unsafe { libc::_exit(r.is_err() as i32) }
         }
+        ["--effects", out, ref rest @ ..] if cfg!(feature = "dev") => {
+            fault::install();
+            let r = metal::effects::selftest(out, rest.first().copied(), rest.get(1).copied());
+            if let Err(e) = &r {
+                eprintln!("starlight-rt: {e}");
+            }
+            unsafe { libc::_exit(r.is_err() as i32) } // as above
+        }
         ["--motion"] if cfg!(feature = "dev") => {
             fault::install();
             let r = metal::motion::selftest();

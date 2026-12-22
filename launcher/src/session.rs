@@ -72,10 +72,9 @@ impl Control {
         });
         Ok(control)
     }
-    pub fn send(&self, message: &serde_json::Value) {
-        if let Some(s) = self.0.lock().unwrap().as_mut() {
-            let _ = writeln!(s, "{message}");
-        }
+    /// False when the runtime is not (or no longer) connected.
+    pub fn send(&self, message: &serde_json::Value) -> bool {
+        self.0.lock().unwrap().as_mut().is_some_and(|s| writeln!(s, "{message}").is_ok())
     }
     pub fn toast(&self, text: &str, secs: f32) {
         self.send(&serde_json::json!({ "toast": { "text": text, "secs": secs } }));

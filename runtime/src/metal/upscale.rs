@@ -61,12 +61,14 @@ struct State {
     tried: bool,
     /// Roblox's scene texture (retained) last seen stretched onto a drawable.
     scene: Id,
+    /// It is smaller than the drawable: something to upscale. (At native size only the effects need the scene.)
+    small: bool,
     /// EASU output and RCAS output (MTLTextures, drawable size).
     mid: Id,
     out: Id,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { pipes: None, tried: false, scene: 0, mid: 0, out: 0 });
+static STATE: Mutex<State> = Mutex::new(State { pipes: None, tried: false, scene: 0, small: false, mid: 0, out: 0 });
 
 /// Debug: 0 = DLSS, XeSS or FSR 3.1 when available, 1 = its motion vectors, 2 = FSR 1 only, 3 = off (Roblox's own stretch). `cycle` (F9) steps through them;
 /// entering the first again drops its history.
@@ -200,10 +202,21 @@ fn dispatch(g: &Gpu, cmd: usize, p: &Pipelines, (pipeline, sampler): (u64, u64),
     call!(g.f, cmd_dispatch(cmd, dst.width.div_ceil(16), dst.height.div_ceil(16), 1));
 }
 
-/// Before a render pass into `color0` (`w`×`h`): if it is a drawable and we know Roblox's scene texture, upscale it
-/// now (outside the pass). Returns (scene view, our view) for `substitute`.
+/// Before a render pass into `color0` (`w`×`h`): if it is a drawable and we know Roblox's scene texture, upscale it and
+/// apply the visual effects now (outside the pass). Returns (scene view, our view): the pass samples ours instead.
 pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u64, u64)> {
-    if !enabled() || !texture(color0).is_some_and(|t| t.borrowed) {
+    if !texture(color0).is_some_and(|t| t.borrowed) {
+        return None;
+    }
+    let upscaled = upscale(g, cmd, w, h);
+    let scene = texture(STATE.lock().unwrap().scene)?;
+    let ours = super::effects::world(g, cmd, upscaled.unwrap_or(scene)).or(upscaled)?;
+    Some((scene.view, ours.view))
+}
+
+/// The scene at the drawable's size, or None when there is nothing to upscale.
+fn upscale(g: &Gpu, cmd: usize, w: u32, h: u32) -> Option<&'static Texture> {
+    if !enabled() {
         return None;
     }
     if MODE.load(Relaxed) == 3 {
@@ -238,7 +251,7 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
         temporal::finish(g, cmd);
     }
     if let Some(t) = &temporal && temporal::showing_mv() {
-        return Some((scene.view, t.motion.view));
+        return Some(t.motion);
     }
     let (p, mid, out) = (st.pipes.as_ref()?, texture(st.mid)?, texture(st.out)?);
     let f = f32::to_bits;
@@ -258,7 +271,7 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
                 dispatch(g, cmd, p, (p.rcas, p.nearest), mid, out, &rcas);
                 super::encode::global_barrier(g, cmd);
             }
-            return Some((scene.view, out.view));
+            return Some(out);
         }
     }
     let (iw, ih, ow, oh) = (scene.width as f32, scene.height as f32, w as f32, h as f32);
@@ -276,25 +289,27 @@ pub fn before_pass(g: &Gpu, cmd: usize, color0: Id, w: u32, h: u32) -> Option<(u
     super::encode::global_barrier(g, cmd);
     dispatch(g, cmd, p, (p.rcas, p.nearest), mid, out, &rcas);
     super::encode::global_barrier(g, cmd); // our writes → Roblox's final pass
-    Some((scene.view, out.view))
+    Some(out)
 }
 
 /// The size of Roblox's scene image (when smaller than the drawable), from the last frame.
 pub fn scene_size() -> Option<(u32, u32)> {
     let st = STATE.lock().unwrap();
-    texture(st.scene).map(|t| (t.width, t.height))
+    texture(st.scene).filter(|_| st.small).map(|t| (t.width, t.height))
 }
 
-/// A texture bound for sampling in a drawable pass (`w`×`h`): remember it if it is a smaller scene image.
 /// The first texture sampled in a drawable pass (`w`×`h`): Roblox's scene, upscaled from the next frame on, if it is
-/// a smaller render target; otherwise the scene is forgotten (no stale scene after a teleport or a size change).
+/// a smaller render target (or, for effects on the world only, one of the drawable's size); otherwise the scene is forgotten (no stale scene after a teleport or a size change).
 pub fn seen(tex: Id, w: u32, h: u32) {
     let Some(t) = texture(tex) else { return };
     // The scene colour: a render target (UI images are not), smaller than the drawable but over a quarter of its
     // width (bloom levels are smaller), same aspect within 1 %, single-sampled.
     let (a, b) = (t.width as u64 * h as u64, t.height as u64 * w as u64);
+    // At native size it must also have the format of Roblox's scene (RGB10A2): full-screen UI layers are that large too.
+    let native = (t.width, t.height) == (w, h) && t.format == 90 && super::effects::wants_scene();
     let mut st = STATE.lock().unwrap();
-    if t.usage & 4 == 0 || t.width >= w || t.height >= h || t.width * 4 <= w || t.samples > 1 || a.abs_diff(b) * 100 > a {
+    st.small = !native;
+    if t.usage & 4 == 0 || !native && (t.width >= w || t.height >= h) || t.width * 4 <= w || t.samples > 1 || a.abs_diff(b) * 100 > a {
         if st.scene != 0 {
             if objects::debug() {
                 eprintln!("starlight-rt: upscale: first texture {}x{} (usage {:#x}) is no scene: upscaling stops", t.width, t.height, t.usage);
@@ -332,15 +347,7 @@ type Evaluate<'a> = &'a dyn Fn(&Gpu, usize, &Texture, &Inputs, &Texture, bool) -
 /// the opposite one, then the same picture moving, then see-through things in front of a moving one, and prints how far each result is from the picture drawn at full
 /// size (dB, higher is closer). Writes the first result to `out`.
 pub fn selftest(out_path: &str, switch: &CStr, ready: &dyn Fn(&Gpu) -> bool, evaluate: Evaluate) -> Result<(), String> {
-    unsafe {
-        for (k, v) in [(switch, c"1"), (c"STARLIGHT_METAL", c"1")] {
-            libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-        }
-        crate::appkit::sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"offscreen".as_ptr());
-        crate::appkit::sdl::SDL_Init(crate::appkit::sdl::INIT_VIDEO);
-    }
-    crate::shims::pthread::init_main_thread();
-    crate::objc::foundation::init();
+    super::headless(&[switch]);
     let g = gpu::gpu();
     if !ready(g) {
         return Err("the upscaler did not load".into());

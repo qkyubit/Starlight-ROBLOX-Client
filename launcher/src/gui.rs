@@ -377,6 +377,8 @@ fn state(config: &Config) -> Value {
         "customCss": custom_css_path().display().to_string(),
         "mods": mods,
         "custom": customise::gui_state(&current_app()),
+        "effects": crate::effects::gui_state(config),
+        "effectsKey": item("set:effects.hotkey".into(), "Key in games", "Turns on the next profile, or turns effects off.", "key", json!(config.effects.hotkey)),
         "about": about,
         "servers": crate::servers::recent(40).into_iter().map(|mut v| {
             let (place, job) = (v["place"].as_u64().unwrap_or(0), v["job"].as_str().unwrap_or_default().to_owned());
@@ -677,6 +679,11 @@ fn main_window(config: &Config) -> &'static Page {
                 Ok(c) => page.send(&json!({ "state": state(&c), "saved": v["id"] })),
                 Err(e) => page.send(&json!({ "state": state(&config), "error": e })),
             },
+            Some("effects") => match crate::effects::command(&v) {
+                Ok(None) => {}
+                Ok(Some(c)) => page.send(&json!({ "state": state(&c) })),
+                Err(e) => page.send(&json!({ "state": state(&config), "error": e })),
+            },
             Some("pin") => match pin(&config, v["id"].as_str().unwrap_or_default(), v["on"].as_bool().unwrap_or(false)) {
                 Ok(c) => page.send(&json!({ "state": state(&c) })),
                 Err(e) => page.send(&json!({ "error": e })),
@@ -853,6 +860,9 @@ fn start_game(target: Option<String>, opts: RunOptions) {
                 run_game(&config, cmd, std::sync::Arc::new(|m: Value| {
                     if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
                         eprintln!("starlight: from runtime {m}");
+                    }
+                    if m["effects_key"].as_bool() == Some(true) {
+                        reply(Ok(String::new())); // the Effects page shows the profile now in use
                     }
                     if m["first_frame"].as_bool() == Some(true) {
                         on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));

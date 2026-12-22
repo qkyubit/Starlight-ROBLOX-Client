@@ -300,6 +300,7 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     let image = t.image;
     let old = if sc.fresh[d.index as usize] { 0 } else { 1 };
     if old == 1 {
+        super::effects::screen(g, cmd, t);
         super::overlay::draw(g, cmd, t.view, t.vk_format, sc.width, sc.height);
     }
     let mut dump = None;
