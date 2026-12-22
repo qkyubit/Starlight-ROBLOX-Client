@@ -15,7 +15,9 @@ Bundled third-party software (licenses in licenses/):
     Exceptions: licenses/LLVM.txt
   - SPIRV-Tools (linked into bin/air2spv), Apache License 2.0: licenses/SPIRV-Tools.txt
   - AMD FidelityFX Super Resolution 1 (compiled into bin/starlight-rt), MIT: licenses/AMD-FSR1.txt
+  - AMD FidelityFX Super Resolution 3.1 upscaler (shader source in bin/starlight-rt), MIT: licenses/AMD-FSR3.txt
 
-Not bundled: NVIDIA DLSS. When you choose DLSS, Starlight downloads NVIDIA's DLSS SDK files from NVIDIA and you
-accept NVIDIA's DLSS SDK license (saved beside them as LICENSE.txt). The same goes for Intel XeSS: Starlight
-downloads Intel's libxess.dll from Intel when you choose it, and you accept Intel's license (saved beside it).
+Not bundled: NVIDIA DLSS and DLSS Frame Generation. When you choose DLSS, Starlight downloads NVIDIA's DLSS SDK
+files from NVIDIA and you accept NVIDIA's DLSS SDK license (saved beside them as LICENSE.txt). The same goes for
+Intel XeSS: Starlight downloads Intel's libxess.dll from Intel when you choose it, and you accept Intel's license
+(saved beside it).

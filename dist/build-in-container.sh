@@ -100,6 +100,7 @@ cp "$WORK/llvm-src/llvm/LICENSE.TXT" "$pkg/licenses/LLVM.txt"          # air2spv
 cp "$WORK/sdl-src/LICENSE.txt" "$pkg/licenses/SDL3.txt"
 cp "$WORK/spirv-tools/LICENSE" "$pkg/licenses/SPIRV-Tools.txt"
 cp "$SRC/runtime/src/metal/fsr1/LICENSE.txt" "$pkg/licenses/AMD-FSR1.txt"
+cp "$SRC/runtime/src/metal/fsr3/LICENSE.txt" "$pkg/licenses/AMD-FSR3.txt"
 cp "$SRC/dist/NOTICE.txt" "$pkg/"
 echo "$version" > "$pkg/VERSION"
 if [ "$name" = starlight-xess-test ]; then
