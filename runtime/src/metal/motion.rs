@@ -12,6 +12,10 @@
 //! shader reduced to its opacity: where that is at least 30 %, or less in fine detail (air2spv's `makeCoverage`), the
 //! surface's own motion and depth replace those.
 //!
+//! Roblox also gives an object's number to another one, and then "last frame's place" is somewhere else entirely. So a
+//! far jump counts only if what was at that place last frame moved the same way (`TRUST`); otherwise the object keeps the
+//! camera's motion. Upscalers hide such a wrong vector, FSR 3 frame generation showed it as a patch of another place.
+//!
 //! Then the object buffers are copied for the next frame. Roblox's buffers are only read. `STARLIGHT_OBJECT_MOTION=0`
 //! turns this off.
 
@@ -38,8 +42,9 @@ pub fn wanted() -> bool {
 pub const SLOTS: [usize; 5] = [0, 1, 9, 10, 11];
 /// Variants read last frame's slot n at binding 192 + n.
 const LAST: u32 = 192;
-/// The scene depth, for the fragment shader.
+/// The scene depth and last frame's motion vectors, for the fragment shader.
 const DEPTH: u32 = 96;
+const PAST: u32 = 97;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bind {
@@ -130,19 +135,37 @@ pub fn pipeline(shader: &Arc<Shader>, fragment: Option<&Arc<Shader>>, attrs: &[V
     }).clone()
 }
 
+/// Is this the object's own past? `moved`: its way back to last frame's place, `own`: that without the camera's part (pixels).
+/// Motion vector images keep `own` in their last two channels.
+/// ponytail: a row of equal objects whose numbers all shift by one, frame after frame, still passes for motion.
+const TRUST: &str = "
+bool trusted(vec2 px, vec2 moved, vec2 own) {
+    const float NEAR = 4.0; // a wrong vector this short does not show; a tool in first person hardly moves on the screen
+    if (min(length(moved), length(own)) < NEAR) return true;
+    const ivec2 AROUND[5] = ivec2[](ivec2(0), ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2)); // thin things
+    for (int i = 0; i < 5; i++) {
+        ivec2 at = ivec2(floor(px + moved)) + AROUND[i];
+        if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, textureSize(past, 0))) && distance(texelFetch(past, at, 0).ba, own) < 0.5 * length(own)) return true;
+    }
+    return false;
+}
+";
+
 const FRAGMENT: &str = "#version 450
 layout(location=0) in vec4 now;
 layout(location=1) in vec4 last; // where it was, seen by this frame's camera
 layout(location=0) out vec4 mv;
 layout(push_constant) uniform P { mat4 reproj; vec2 size; float show; } p; // see temporal.rs
 layout(set=0, binding=96) uniform sampler2D depth;
+layout(set=0, binding=97) uniform sampler2D past;
+TRUST
 void main() {
     float d = texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r;
-    vec4 q = p.reproj * last;
+    vec4 q = p.reproj * last, c = p.reproj * now;
     // Another surface is visible here (in front of this one, or behind a hole in its texture).
     if (abs(gl_FragCoord.z - d) > d * 2e-3 + 1e-7 || q.w <= 0.0) discard;
-    vec2 m = (q.xy / q.w - now.xy / now.w) * vec2(0.5, -0.5) * p.size;
-    mv = p.show > 0.5 ? vec4(1.0, clamp(0.06 + m.x * 0.05, 0.0, 0.3), clamp(0.06 + m.y * 0.05, 0.0, 0.3), 1.0) : vec4(m, 0.0, 1.0);
+    vec2 m = (q.xy / q.w - now.xy / now.w) * vec2(0.5, -0.5) * p.size, own = (q.xy / q.w - c.xy / c.w) * vec2(0.5, -0.5) * p.size;
+    mv = p.show > 0.5 ? vec4(1.0, clamp(0.06 + m.x * 0.05, 0.0, 0.3), clamp(0.06 + m.y * 0.05, 0.0, 0.3), 1.0) : vec4(trusted(gl_FragCoord.xy, m, own) ? m : m - own, own);
 }
 ";
 
@@ -150,12 +173,12 @@ fn build(g: &Gpu, shader: &Shader, see_through: Option<&Shader>, attrs: &[Vertex
     static FS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     let fs = match see_through {
         Some(f) => &f.spirv,
-        None => FS.get_or_init(|| super::shaders::glsl("object-motion", "frag", FRAGMENT)).as_ref().ok_or("no fragment shader")?,
+        None => FS.get_or_init(|| super::shaders::glsl("object-motion", "frag", &FRAGMENT.replace("TRUST", TRUST))).as_ref().ok_or("no fragment shader")?,
     };
     let mut bindings: Vec<_> = shader.binds.iter().map(|b| DescriptorSetLayoutBinding {
         binding: b.binding, descriptor_type: if b.uniform { 6 } else { 7 }, descriptor_count: 1, stage_flags: 1, ..Default::default()
     }).collect();
-    let fragment = see_through.map_or(vec![(DEPTH, 1)], |f| f.fragment.clone());
+    let fragment = see_through.map_or(vec![(DEPTH, 1), (PAST, 1)], |f| f.fragment.clone());
     bindings.extend(fragment.iter().map(|&(binding, descriptor_type)| DescriptorSetLayoutBinding { binding, descriptor_type, descriptor_count: 1, stage_flags: 0x10, ..Default::default() }));
     if bindings.len() > MAX_BINDS {
         return Err(format!("{} bindings", bindings.len()));
@@ -299,6 +322,8 @@ pub struct Frame<'a> {
     /// Last frame's clip space from this frame's (column-major); None without a last frame.
     pub reproj: Option<&'a [f32; 16]>,
     pub motion: &'a Texture,
+    /// Last frame's.
+    pub past: &'a Texture,
     /// The single-sample copy of the scene depth.
     pub depth: &'a Texture,
     pub jitter: (f32, f32),
@@ -338,7 +363,7 @@ pub fn solid(g: &Gpu, cmd: usize, f: &Frame) {
         let mut pc = [0f32; 19];
         pc[..16].copy_from_slice(reproj);
         pc[16..].copy_from_slice(&[f.motion.width as f32, f.motion.height as f32, f.show as u32 as f32]);
-        repeat(g, cmd, st, &ready(&draws), f.motion, Some((&pc, f.depth)));
+        repeat(g, cmd, st, &ready(&draws), f.motion, Some((&pc, [f.depth, f.past])));
     }
     st.draws = draws; // `finish` keeps their buffers
     st.stats.time += start.elapsed();
@@ -385,6 +410,8 @@ layout(push_constant) uniform P { mat4 reproj; vec2 size; vec2 jitter; float sho
 layout(set=0, binding=0, rgba32f) uniform readonly image2D layer; // last frame's place (seen by this camera), depth now
 layout(set=0, binding=1, rgba16f) uniform writeonly image2D mv;
 layout(set=0, binding=2, r32f) uniform image2D depth;
+layout(set=0, binding=3) uniform sampler2D past;
+TRUST
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(p.size.x) || px.y >= int(p.size.y)) return;
@@ -393,9 +420,10 @@ void main() {
     vec4 q = p.reproj * vec4(s.xyz, 1.0);
     if (q.w <= 0.0) return;
     vec2 uv = (vec2(px) + 0.5 - p.jitter) / p.size;
-    vec2 m = (q.xy / q.w * vec2(0.5, -0.5) + 0.5 - uv) * p.size;
+    vec4 c = p.reproj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, s.w, 1.0);
+    vec2 m = (q.xy / q.w * vec2(0.5, -0.5) + 0.5 - uv) * p.size, own = (q.xy / q.w - c.xy / c.w) * vec2(0.5, -0.5) * p.size;
     imageStore(depth, px, vec4(s.w));
-    imageStore(mv, px, p.show > 0.5 ? vec4(1.0, clamp(0.06 + m.x * 0.05, 0.0, 0.3), 1.0, 1.0) : vec4(m, 0.0, 1.0));
+    imageStore(mv, px, p.show > 0.5 ? vec4(1.0, clamp(0.06 + m.x * 0.05, 0.0, 0.3), 1.0, 1.0) : vec4(trusted(vec2(px) + 0.5, m, own) ? m : m - own, own));
 }
 ";
 
@@ -410,25 +438,25 @@ fn see_through_layer(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipe
         st.layer = super::temporal::drawn_texture(125, w, h); // RGBA32Float
     }
     let layer = objects::texture(st.layer)?;
-    let (pipe, layout) = (*st.merge.get_or_insert_with(|| super::temporal::compute(g, "see-through", MERGE, &[3, 3, 3], 84)))?;
+    let (pipe, layout) = (*st.merge.get_or_insert_with(|| super::temporal::compute(g, "see-through", &MERGE.replace("TRUST", TRUST), &[3, 3, 3, 1], 84)))?;
     repeat(g, cmd, st, draws, layer, None);
     global_barrier(g, cmd);
     let mut pc = [0f32; 21];
     pc[..16].copy_from_slice(reproj);
     pc[16..].copy_from_slice(&[w as f32, h as f32, f.jitter.0, f.jitter.1, f.show as u32 as f32]);
-    let images = [layer, f.motion, f.depth].map(|t| DescriptorImageInfo { sampler: 0, image_view: t.view, image_layout: 1 });
-    let writes: [_; 3] = std::array::from_fn(|i| WriteDescriptorSet { dst_binding: i as u32, descriptor_count: 1, descriptor_type: 3, p_image_info: &images[i], ..Default::default() });
+    let images = [layer, f.motion, f.depth, f.past].map(|t| DescriptorImageInfo { sampler: st.sampler, image_view: t.view, image_layout: 1 });
+    let writes: [_; 4] = std::array::from_fn(|i| WriteDescriptorSet { dst_binding: i as u32, descriptor_count: 1, descriptor_type: if i == 3 { 1 } else { 3 }, p_image_info: &images[i], ..Default::default() });
     call!(g.f, cmd_bind_pipeline(cmd, 1, pipe));
-    call!(g.f, cmd_push_descriptor_set_khr(cmd, 1, layout, 0, 3, writes.as_ptr()));
+    call!(g.f, cmd_push_descriptor_set_khr(cmd, 1, layout, 0, 4, writes.as_ptr()));
     call!(g.f, cmd_push_constants(cmd, layout, 0x20, 0, 84, pc.as_ptr().cast()));
     call!(g.f, cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1));
     Some(())
 }
 
-/// Draws objects again with their motion pipelines. `solid`: push constants and the scene depth, over what `target`
+/// Draws objects again with their motion pipelines. `solid`: push constants, the scene depth and last frame's motion, over what `target`
 /// holds; None: see-through surfaces, into a cleared `target`, those that did not move included (what is behind them,
 /// at another distance, moves differently with the camera).
-fn repeat(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipeline, u64)], target: &Texture, solid: Option<(&[f32; 19], &Texture)>) {
+fn repeat(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipeline, u64)], target: &Texture, solid: Option<(&[f32; 19], [&Texture; 2])>) {
     if st.sampler == 0 {
         call!(g.f, create_sampler(g.device, &SamplerCreateInfo { address_mode_u: 2, address_mode_v: 2, address_mode_w: 2, ..Default::default() }, gpu::null(), &mut st.sampler));
     }
@@ -439,7 +467,7 @@ fn repeat(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipeline, u64)]
     };
     global_barrier(g, cmd);
     call!(g.f, cmd_begin_rendering(cmd, &ri));
-    let depth = solid.map(|s| DescriptorImageInfo { sampler: st.sampler, image_view: s.1.view, image_layout: 1 }).unwrap_or_default();
+    let read = solid.map(|s| s.1.map(|t| DescriptorImageInfo { sampler: st.sampler, image_view: t.view, image_layout: 1 })).unwrap_or_default();
     let mut bound = 0;
     for (d, p, key) in draws {
         // Reserved, so the writes can point into them.
@@ -472,8 +500,8 @@ fn repeat(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipeline, u64)]
             writes[i] = WriteDescriptorSet { dst_binding: b.binding, descriptor_count: 1, descriptor_type: if b.uniform { 6 } else { 7 }, p_buffer_info: &infos[i], ..Default::default() };
         }
         let mut n = p.binds.len();
-        if solid.is_some() {
-            writes[n] = WriteDescriptorSet { dst_binding: DEPTH, descriptor_count: 1, descriptor_type: 1, p_image_info: &depth, ..Default::default() };
+        for (binding, image) in [DEPTH, PAST].into_iter().zip(&read).filter(|_| solid.is_some()) {
+            writes[n] = WriteDescriptorSet { dst_binding: binding, descriptor_count: 1, descriptor_type: 1, p_image_info: image, ..Default::default() };
             n += 1;
         }
         for (&(binding, ty), r) in p.fragment.iter().zip(&d.fragment) {
@@ -580,8 +608,9 @@ fn keep(g: &Gpu, cmd: usize, st: &mut State, draws: &[(&Draw, &Pipeline, u64)]) 
 
 /// `--motion`: draws two squares with each kind of Roblox's object shaders, through the Metal calls Roblox makes. The
 /// camera moves; one square moves along with it (its true motion is none), the other stays (its motion is the
-/// camera's). Then the same with see-through squares in front of a solid wall. Prints the squares' motion vectors
-/// in pixels and fails if one is wrong.
+/// camera's). Then the same with see-through squares in front of a solid wall. Then both with the squares' data trading
+/// places (Roblox reuses an object's number for another), and with a square that really is fast. Prints the squares'
+/// motion vectors in pixels and fails if one is wrong.
 pub fn selftest() -> Result<(), String> {
     use super::objects::{bag, new_of};
     macro_rules! send { ($o:expr, $s:literal $(, $a:expr => $t:ty)*) => {{
@@ -659,7 +688,10 @@ pub fn selftest() -> Result<(), String> {
         ("clusters", 3456, &|x| vec![(1, x.map(|x| padded(place(x).to_vec(), 3456)).to_vec()), (11, vec![vec![0; 8192]])]),
     ];
     let mut bad = 0;
-    for (see_through, (kind, which, data)) in [false, true].into_iter().flat_map(|s| kinds.map(|k| (s, k))) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scene { Plain, Traded, Fast }
+    let scenes = [Scene::Plain, Scene::Traded, Scene::Fast].into_iter().flat_map(|scene| [(scene, false), (scene, true)]);
+    for ((scene, see_through), (kind, which, data)) in scenes.flat_map(|s| kinds.map(|k| (s, k))) {
         let fragment = if !see_through { fragment } else if which == 9 { tinted } else { opaque };
         let vertex = super::shaders::find_variant(b'm', |notes, _| match which {
             9 => notes == ["u0:992", "r9:112", "r201:112"],
@@ -696,14 +728,18 @@ pub fn selftest() -> Result<(), String> {
         bag(ds).vals.extend([("depthCompareFunction".into(), 6), ("depthWriteEnabled".into(), !see_through as u64)]);
         let ds = send!(device, "newDepthStencilStateWithDescriptor:", ds => Id);
 
-        // The squares start at x = -2 (moves with the camera) and x = 2 (stays); 0.2 studs a frame.
+        // The squares start at x = -2 (moves with the camera) and x = 2 (stays, or flies against it); 0.2 studs a frame.
         for frame in 0..3 {
             super::layer::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let shift = frame as f32 * 0.2;
             let mut globals = vec![0.8, 0.0, 0.0, -0.8 * shift, 0.0, 1.42, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, -1.0, 0.0];
             globals.resize(248, 0.0);
             let globals = buffer(&bytes(&globals));
-            let slots: Vec<(u64, Vec<Id>)> = data([shift - 2.0, 2.0]).iter().map(|(slot, v)| (*slot, v.iter().map(|b| buffer(b)).collect())).collect();
+            let slots: Vec<(u64, Vec<Id>)> = data(match scene {
+                Scene::Traded if frame == 2 => [2.0, shift - 2.0],
+                Scene::Fast => [shift - 2.0, 2.4 - 3.0 * shift],
+                _ => [shift - 2.0, 2.0],
+            }).iter().map(|(slot, v)| (*slot, v.iter().map(|b| buffer(b)).collect())).collect();
             let cmd = send!(queue, "commandBuffer");
             let pass = |color: Id, depth: Id, load: u64| {
                 let rp = new_of("MTLRenderPassDescriptor");
@@ -768,8 +804,19 @@ pub fn selftest() -> Result<(), String> {
         let expected = 0.2 * 0.8 / 10.0 * W as f32 / 2.0;
         let kind = format!("{}{kind}", if see_through { "see-through " } else { "" });
         // The wall is twice as far away as the squares.
-        let other = if see_through && which == 9 { ("almost invisible, so the wall's", 1.6, expected / 2.0) } else { ("stays", 1.6, expected) };
-        for (what, x, want) in [("moves with the camera", -2.0, 0.0), other, ("the wall", 0.0, expected / 2.0)] {
+        let faint = ("almost invisible, so the wall's", expected / 2.0);
+        let (one, other, at) = match scene {
+            Scene::Plain => (("moves with the camera", 0.0), ("stays", expected), 1.6),
+            // What it did is unknown, so the camera's motion.
+            Scene::Traded => (("now has the other's number", expected), ("now has the other's number", expected), 1.6),
+            Scene::Fast => (("moves with the camera", 0.0), ("is fast", expected * 4.0), 0.8),
+        };
+        let (one, other) = match see_through && which == 9 {
+            true if scene == Scene::Traded => (faint, other),
+            true => (one, faint),
+            false => (one, other),
+        };
+        for ((what, want), x) in [(one, -2.0), (other, at), (("the wall", expected / 2.0), -0.6)] {
             let px = ((x * 0.08 + 1.0) * 0.5 * W as f32) as usize;
             let i = ((H / 2) as usize * W as usize + px) * 4;
             let (mx, my) = (half(i), half(i + 1));

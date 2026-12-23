@@ -34,7 +34,8 @@ struct State {
     jitter: (f32, f32),
     /// Single-sample scene depth (retained).
     depth: Id,
-    mv: Id,
+    /// This frame's motion vectors (x, y; in z, w what an object did by itself) and last frame's.
+    mv: [Id; 2],
     /// Single-sample R32Float copy of the depth (DLSS cannot read multisampled depth).
     depth_copy: Id,
     /// (pipeline, layout, sampler) for single-sample and multisampled depth; None until built (Some(None): failed).
@@ -46,7 +47,7 @@ struct State {
     reproj: Option<[f32; 16]>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { frame: u64::MAX, vp: [0.0; 16], prev: None, jitter: (0.0, 0.0), depth: 0, mv: 0, depth_copy: 0, pipes: [None, None], geo_frame: u64::MAX, mv_frame: u64::MAX, reproj: None });
+static STATE: Mutex<State> = Mutex::new(State { frame: u64::MAX, vp: [0.0; 16], prev: None, jitter: (0.0, 0.0), depth: 0, mv: [0; 2], depth_copy: 0, pipes: [None, None], geo_frame: u64::MAX, mv_frame: u64::MAX, reproj: None });
 
 pub fn frame() -> u64 {
     super::layer::FRAMES.load(Relaxed)
@@ -171,7 +172,7 @@ void main() {
     vec4 q = p.reproj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     vec2 prev = vec2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
     vec2 m = (prev - uv) * p.size; // pixels, previous minus current, without jitter
-    imageStore(mv, px, p.show > 0.5 ? vec4(min(d * 300.0, 1.0), clamp(0.06 + m.x * 0.05, 0.0, 0.3), clamp(0.06 + m.y * 0.05, 0.0, 0.3), 1.0) : vec4(m, 0.0, 1.0));
+    imageStore(mv, px, p.show > 0.5 ? vec4(min(d * 300.0, 1.0), clamp(0.06 + m.x * 0.05, 0.0, 0.3), clamp(0.06 + m.y * 0.05, 0.0, 0.3), 1.0) : vec4(m, 0.0, 0.0));
 }
 ";
 
@@ -249,7 +250,7 @@ pub fn inputs() -> Option<Inputs> {
     if st.mv_frame != frame() {
         return None;
     }
-    let (depth, motion) = (texture(st.depth_copy)?, texture(st.mv)?);
+    let (depth, motion) = (texture(st.depth_copy)?, texture(st.mv[0])?);
     Some(Inputs { depth, motion, jitter: st.jitter, camera: st.vp, reset: st.prev.is_none() || st.frame != frame() })
 }
 
@@ -260,7 +261,7 @@ pub fn previous_camera() -> Option<Option<[f32; 16]>> {
 }
 
 fn motion_frame(st: &State) -> Option<super::motion::Frame<'_>> {
-    Some(super::motion::Frame { number: frame(), reproj: st.reproj.as_ref(), motion: texture(st.mv)?, depth: texture(st.depth_copy)?, jitter: st.jitter, show: show_mv() })
+    Some(super::motion::Frame { number: frame(), reproj: st.reproj.as_ref(), motion: texture(st.mv[0])?, past: texture(st.mv[1])?, depth: texture(st.depth_copy)?, jitter: st.jitter, show: show_mv() })
 }
 /// All of the frame's scene is drawn (outside rendering): completes the motion vectors and depth for the upscaler.
 pub fn finish(g: &Gpu, cmd: usize) {
@@ -279,16 +280,17 @@ fn motion(g: &Gpu, cmd: usize, st: &mut State) -> Option<()> {
         *slot = Some(pipeline(g, ms));
     }
     let (pipe, layout, sampler) = (*slot).flatten()?;
-    if texture(st.mv).is_none_or(|t| t.width != depth.width || t.height != depth.height) {
-        for old in [st.mv, st.depth_copy] {
+    st.mv.swap(0, 1);
+    if texture(st.mv[0]).is_none_or(|t| t.width != depth.width || t.height != depth.height) {
+        for old in [st.mv[0], st.mv[1], st.depth_copy] {
             if old != 0 {
                 release(old);
             }
         }
-        st.mv = drawn_texture(115, depth.width, depth.height); // RGBA16Float
+        st.mv = std::array::from_fn(|_| drawn_texture(115, depth.width, depth.height)); // RGBA16Float
         st.depth_copy = storage_texture(55, depth.width, depth.height); // R32Float
     }
-    let (motion, copy) = (texture(st.mv)?, texture(st.depth_copy)?);
+    let (motion, copy) = (texture(st.mv[0])?, texture(st.depth_copy)?);
     let current = st.frame == frame();
     let reproj = match (st.prev, inverse(&st.vp)) {
         (Some(prev), Some(inv)) if current => mul(&prev, &inv),
