@@ -10,25 +10,31 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
 // ---- the frame: the middle column. Stars are drawn only beside it; a grid spotlight inside it follows the pointer --
-const frameEl = $('.frame'), glow = $('.frame-glow');
+const frameEl = $('.frame'), gridEl = $('.grid'), glow = $('.grid-glow');
 let frameL = 0, frameR = 0, gridL = 0, gridW = 0;
 function measureFrame() {
   const r = frameEl.getBoundingClientRect();
   frameL = r.left; frameR = r.right;
-  gridL = r.left + frameEl.clientLeft; gridW = frameEl.clientWidth;
+  gridL = gridEl.getBoundingClientRect().left; gridW = gridEl.clientWidth;
 }
 measureFrame();
 addEventListener('resize', measureFrame);
 if (fine) {
   const G = 56, R = 280; // grid cell (style.css), spotlight radius
-  addEventListener('pointermove', e => {
-    const gx = e.clientX - gridL - R, gy = e.clientY - R;
-    const ox = (gridW - G) / 2 - gx; // the frame's grid is centred (background-position: 50% 0)
+  let px = 0, py = 0;
+  const light = () => { // the grid scrolls with the page, the pointer does not
+    const gx = px - gridL - R, gy = py + scrollY - R;
+    const ox = (gridW - G) / 2 - gx; // the grid is centred (background-position: 50% 0)
     glow.style.transform = `translate(${gx}px, ${gy}px)`;
     glow.style.backgroundPosition = `${ox}px ${-gy}px, ${ox}px ${-gy}px, 0 0`;
-    frameEl.classList.add('lit');
+  };
+  addEventListener('pointermove', e => {
+    px = e.clientX; py = e.clientY;
+    light();
+    gridEl.classList.add('lit');
   }, { passive: true });
-  addEventListener('mouseout', e => { if (!e.relatedTarget) frameEl.classList.remove('lit'); });
+  addEventListener('scroll', light, { passive: true });
+  addEventListener('mouseout', e => { if (!e.relatedTarget) gridEl.classList.remove('lit'); });
 }
 
 // ---- star field: points in 3D flying toward the viewer; scroll speed turns them into streaks ----------------------
@@ -280,6 +286,11 @@ const tick = () => {
 tick();
 setInterval(tick, 1000);
 $$('.mod-list li').forEach(li => li.addEventListener('click', () => li.querySelector('.sw').classList.toggle('on')));
+$$('[data-play]').forEach(b => b.addEventListener('click', () => {
+  const on = b.getAttribute('aria-pressed') !== 'true';
+  b.setAttribute('aria-pressed', on);
+  b.textContent = on ? 'Running' : 'Play';
+}));
 
 // ---- screenshot coverflow ----------------------------------------------------------------------------------------
 const slides = $$('.slide');

@@ -7,11 +7,17 @@ leaves it unpacked; the dev build calls itself one under Updates), with a Roblox
     S=$(mktemp -d); mkdir -p $S/config/starlight $S/data/starlight/roblox
     ln -s "$(readlink ~/.local/share/starlight/roblox/current)" $S/data/starlight/roblox/current
     printf '[effects]\\nprofile = "Cinematic"\\n' > $S/config/starlight/config.toml
+    mkdir -p $S/data/starlight/profiles/testing
+    echo '{"profiles":[{"id":"main","name":"Main"},{"id":"testing","name":"Testing"}]}' > $S/data/starlight/profiles/profiles.json
     XDG_CONFIG_HOME=$S/config XDG_DATA_HOME=$S/data XDG_CACHE_HOME=$S/cache STARLIGHT_DEBUG_GUI=1 \\
       timeout -s KILL 10 target/release-build/pkg/starlight/bin/starlight > $S/gui.log 2>&1
     grep 'GUI send {"state"' $S/gui.log | tail -1 | sed 's/^starlight: GUI send //' > $S/state.json
     tools/site-shots.py $S/state.json $S
 
+Then once more for the Network picture alone (`tools/site-shots.py $S/state.json $S network`), from a state with
+`[proxy]` mode = "custom", address = "socks5://127.0.0.1:1080", game_traffic = true in the config: with such a proxy the
+update check fails, and the other pictures would show that.
+The launcher window is single: with one open, give this run its own XDG_RUNTIME_DIR (and WAYLAND_DISPLAY as a full path).
 (needs chromium and ImageMagick's magick; run outside the sandbox). Paths in the state are shown as a player's defaults.
 """
 import json, pathlib, subprocess, sys
@@ -32,16 +38,20 @@ go = lambda name: ("setTimeout(()=>{const m=document.querySelector('main');const
                    ".find(e=>e.textContent.trim().toLowerCase()=='%s');m.scrollTop+=h.getBoundingClientRect().top-m.getBoundingClientRect().top-12;},300);" % name)
 SHOTS = [('play', 'play', ''), ('settings', 'settings', ''), ('mods', 'mods', ''), ('upscaling', 'settings', tab('graphics') + go('upscaling')),
          ('effects', 'effects', ''),
-         ('overlay', 'settings', tab('overlay')), ('region', 'settings', tab('overlay') + go('region')), ('flags', 'settings', tab('flags')),
-         ('appearance', 'settings', tab('appearance'))]
+         ('overlay', 'settings', tab('overlay')), ('region', 'settings', tab('overlay') + go('region')),
+         ('flags', 'settings', tab('flags')),
+         ('appearance', 'settings', tab('appearance')),
+         ('network', 'settings', tab('network') + go('proxy'))]
 
 work = pathlib.Path(prof)
 for name, page, js in SHOTS:
+    if sys.argv[3:] and name not in sys.argv[3:]:
+        continue
     stub = ("<script>window.webkit={messageHandlers:{starlight:{postMessage(){}}}};"
             "addEventListener('load',()=>{starlight.receive({state:%s});"
             "document.querySelector('[data-page=%s]')?.click();%s});</script>" % (json.dumps(state), page, js))
     page_file, png = work / f'{name}.html', work / f'{name}.png'
-    still = '<style>section, section * { animation: none !important; transition: none !important }</style>'  # no half-faded page
+    still = '<style>*, *::before, *::after { animation: none !important; transition: none !important }</style>'  # nothing half-way
     page_file.write_text(html.replace('<head>', '<head>' + stub, 1).replace('</head>', still + '</head>', 1))
     subprocess.run(['chromium', '--headless', '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=2',
                     '--window-size=980,640', '--virtual-time-budget=3000', f'--screenshot={png}', page_file.as_uri()],

@@ -23,7 +23,7 @@
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; scroll-padding-top: 80px; }
 body {
-  margin: 0; font: 16px/1.6 var(--font); color: var(--text); overflow-x: hidden;
+  position: relative; margin: 0; font: 16px/1.6 var(--font); color: var(--text); overflow-x: hidden;
   background: radial-gradient(1200px 800px at 70% -10%, #1a1f4d 0%, transparent 60%), var(--bg-0);
   -webkit-font-smoothing: antialiased;
 }
@@ -43,24 +43,26 @@ em { font-style: normal; color: var(--text); background: var(--accent); -webkit-
 .aurora i:nth-child(3) { background: #4b3bbd; left: 20vw; bottom: -40vmax; animation-duration: 38s; animation-delay: -15s; }
 @keyframes blob { to { transform: translate(8vmax, 6vmax) scale(1.15); } }
 /* The frame: a fixed column the page scrolls through. Its dark outer shadow fades the stars out before they reach
-   it, and its grid fades out towards its edges, so the two meet softly. */
+   it, and the grid on it fades out towards its edges, so the two meet softly. */
 .frame {
   position: fixed; z-index: -1; inset: 0; margin: 0 auto; width: var(--framew); overflow: hidden; pointer-events: none;
   background: linear-gradient(90deg, rgba(166,139,255,.07), transparent 9%, transparent 91%, rgba(95,176,255,.07)), rgba(8, 11, 28, .93);
   border-inline: 1px solid rgba(166,139,255,.16);
   box-shadow: 0 0 70px 14px rgba(5, 7, 18, .92);
 }
-.frame::before, .frame-glow {
+/* the grid is part of the page, so it scrolls with it */
+.grid { position: absolute; z-index: -1; inset: 0; margin: 0 auto; width: var(--framew); overflow: hidden; pointer-events: none; }
+.grid::before, .grid-glow {
   background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
   background-size: 56px 56px;
 }
-.frame::before {
+.grid::before {
   content: ""; position: absolute; inset: 0; --line: rgba(255,255,255,.045); background-position: 50% 0;
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 90px, #000 calc(100% - 90px), transparent);
   mask-image: linear-gradient(90deg, transparent, #000 90px, #000 calc(100% - 90px), transparent);
 }
-/* a spotlight on the grid under the pointer (main.js moves it and keeps its lines on the frame's grid) */
-.frame-glow {
+/* a spotlight on the grid under the pointer (main.js moves it and keeps its lines on the grid) */
+.grid-glow {
   position: absolute; left: 0; top: 0; width: 560px; height: 560px; --line: rgba(186,168,255,.6);
   background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px),
     radial-gradient(closest-side, rgba(166,139,255,.2), transparent);
@@ -68,7 +70,7 @@ em { font-style: normal; color: var(--text); background: var(--accent); -webkit-
   -webkit-mask-image: radial-gradient(closest-side, #000 30%, transparent); mask-image: radial-gradient(closest-side, #000 30%, transparent);
   opacity: 0; transition: opacity .5s; will-change: transform;
 }
-.frame.lit .frame-glow { opacity: 1; }
+.grid.lit .grid-glow { opacity: 1; }
 
 /* ---- nav ---- */
 .nav {
@@ -337,6 +339,12 @@ main > section:not(.hero, .numbers)::after {
 .pr-text { display: grid; font-size: 13px; color: var(--text-dim); line-height: 1.45; }
 .pr-text b { color: var(--text); font-size: 14px; }
 .pr-time { font-variant-numeric: tabular-nums; }
+
+/* profiles demo */
+.prof-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 7px; font-size: 14.5px; }
+.prof-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 6px 6px 12px; border-radius: 10px; background: rgba(5, 8, 20, .6); border: 1px solid var(--border); }
+.prof-list button { min-width: 78px; font: 600 12.5px var(--font); color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+.prof-list button[aria-pressed="true"] { color: #7ef0b5; border-color: rgba(126, 240, 181, .4); }
 
 /* mods demo */
 .mod-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 9px; font-size: 14.5px; color: var(--text-dim); }

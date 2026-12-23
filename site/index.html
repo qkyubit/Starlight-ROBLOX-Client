@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Starlight: Roblox on Linux</title>
-<meta name="description" content="Starlight runs the official macOS Roblox client natively on Linux. No Wine, no virtual machine, no modified game. Metal graphics on Vulkan, DLSS, XeSS and FSR upscaling, frame generation, visual effects, mods and a launcher that gets out of your way.">
+<meta name="description" content="Starlight runs the official macOS Roblox client natively on Linux. No Wine, no virtual machine, no modified game. Metal graphics on Vulkan, DLSS, XeSS and FSR upscaling, frame generation, visual effects, profiles, mods and a launcher that gets out of your way.">
 <meta name="theme-color" content="#070a18">
 <meta property="og:title" content="Starlight: Roblox on Linux">
 <meta property="og:description" content="The official macOS Roblox client, running natively on Linux. One command to install.">
@@ -15,7 +15,8 @@
 <body>
 <canvas id="stars" aria-hidden="true"></canvas>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
-<div class="frame" aria-hidden="true"><i class="frame-glow"></i></div>
+<div class="frame" aria-hidden="true"></div>
+<div class="grid" aria-hidden="true"><i class="grid-glow"></i></div>
 
 <header class="nav">
   <a class="brand" href="#top"><img src="icon.svg" alt="" width="30" height="30"> Starlight</a>
@@ -35,7 +36,7 @@
   <!-- ---- hero ---------------------------------------------------------------------------------------------- -->
   <section class="hero">
     <div class="hero-text">
-      <span class="pill"><span class="dot"></span> v0.2.0 · FSR 3.1, XeSS, visual effects</span>
+      <span class="pill"><span class="dot"></span> v0.3.0 · Profiles, FSR 3 frame gen</span>
       <h1><span class="glow-text">Roblox on Linux.</span><br>The real client.</h1>
       <p class="lead">Starlight runs the official macOS Roblox client <em>natively</em> on Linux. No Wine, no virtual
         machine, no modified game: full Metal graphics on Vulkan, DLSS, XeSS and FSR, mods, and a launcher that gets out of your way.</p>
@@ -193,8 +194,8 @@
       <article class="card tilt b-fx">
         <div class="card-top">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 8h7.4M12 12h8.5M12 16h7.4"/></svg>
-          <div><h3>Visual effects</h3><p>17 sliders for colour, light, film and detail, eight presets, and profiles you
-            name yourself. Changes show live in the running game, and one key switches profiles.</p></div>
+          <div><h3>Visual effects</h3><p>19 sliders for colour, light, bloom, film and detail, eight presets, and looks you
+            name yourself. Changes show live in the running game, and one key switches between them.</p></div>
         </div>
         <div class="game fx">
           <div class="fx-world"><div class="game-floor"></div><div class="game-sun"></div></div>
@@ -203,8 +204,8 @@
           <span class="fx-name" data-fx-name>Off</span>
         </div>
         <div class="demo-controls">
-          <button class="key" type="button" data-fx-next aria-label="Next effects profile">F6</button>
-          <span class="hint">next profile</span>
+          <button class="key" type="button" data-fx-next aria-label="Next look">F6</button>
+          <span class="hint">next look</span>
           <span class="sep"></span>
           <div class="seg" role="group" aria-label="Effects preset" data-fx-presets></div>
         </div>
@@ -219,8 +220,8 @@
       <article class="card tilt b-fg" data-fg="on">
         <div class="card-top">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="9" height="12" rx="2"/><path d="M14 6h1m3 0h2a2 2 0 0 1 2 2v1m0 3v1m0 3a2 2 0 0 1-2 2h-1m-3 0h-2"/></svg>
-          <div><h3>Frame generation</h3><p>NVIDIA's DLSS Frame Generation makes a picture between every two that Roblox
-            draws. Needs an RTX 40 or 50 card.</p></div>
+          <div><h3>Frame generation</h3><p>A made-up picture between every two that Roblox draws: FSR 3 on any GPU, or
+            DLSS on RTX 40 and 50 cards.</p></div>
         </div>
         <div class="fg-view" aria-hidden="true">
           <div class="fg-track"><img class="fg-star" src="icon.svg" alt="" width="40" height="40"></div>
@@ -229,11 +230,25 @@
         </div>
         <div class="demo-controls">
           <div class="seg" role="group" aria-label="Frame generation">
-            <button type="button" data-fg-set="off">Off</button><button type="button" data-fg-set="on" class="on">On</button>
+            <button type="button" data-fg-set="off">Off</button><button type="button" data-fg-set="on" class="on">FSR 3</button><button type="button" data-fg-set="on">DLSS</button>
           </div>
           <span class="hint">slowed down to show the steps</span>
         </div>
-        <p class="up-note">Motion looks smoother, but controls react a little later. Off until you turn it on.</p>
+        <p class="up-note">Motion looks smoother, but controls react a little later. Works together with DLSS, XeSS or FSR 3.1
+          upscaling. Off until you turn it on.</p>
+      </article>
+
+      <!-- profiles demo -->
+      <article class="card tilt b-profiles">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.5A6.5 6.5 0 0 1 21.5 20"/></svg>
+        <h3>Profiles</h3>
+        <p>Each has its own Roblox login, settings, mods and server history. Play several at once, and lock a login
+          with a password.</p>
+        <ul class="prof-list">
+          <li><span>Main</span><button type="button" data-play aria-pressed="true">Running</button></li>
+          <li><span>Second account</span><button type="button" data-play aria-pressed="false">Play</button></li>
+          <li><span>Testing</span><button type="button" data-play aria-pressed="false">Play</button></li>
+        </ul>
       </article>
 
       <!-- discord demo -->
@@ -258,15 +273,25 @@
           <li><span class="sw on"></span>Classic movement sounds</li>
           <li><span class="sw"></span>Classic sky</li>
           <li><span class="sw"></span>Your own font and cursors</li>
-          <li><span class="sw"></span>Any texture or sound, by file name</li>
+          <li><span class="sw"></span>Any single file, picked from a list</li>
         </ul>
       </article>
 
       <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-5"/></svg>
         <h3>Low latency</h3>
-        <p>Uncapped frame rate at your monitor's real refresh rate, automatic network MTU tuning, Feral GameMode,
+        <p>Uncapped frame rate at your monitor's real refresh rate, Feral GameMode, network MTU tuning for VPNs,
           and Roblox's telemetry blocked.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 12H12m0 0 4.7-5M12 12l4.7 5"/></svg>
+        <h3>Proxy</h3>
+        <p>Use your desktop's proxy or your own, HTTP or SOCKS5. Game traffic can go through a SOCKS5 proxy too.</p>
+      </article>
+      <article class="card tilt b-small">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9.5 9.5h5v5h-5zM9 6V3m6 3V3M9 21v-3m6 3v-3M6 9H3m3 6H3m18-6h-3m3 6h-3"/></svg>
+        <h3>Tuned to your PC</h3>
+        <p>Choose the vsync mode, the GPU, how many CPU cores Roblox may use, and how much memory.</p>
       </article>
       <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/></svg>
@@ -281,7 +306,7 @@
       <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="11" rx="5"/><path d="M7 11v3M5.5 12.5h3M15 12h.01M17.5 13.5h.01"/></svg>
         <h3>Gamepads</h3>
-        <p>Controllers work the way they do on a Mac: Roblox sees them as Apple game controllers.</p>
+        <p>Controllers work the way they do on a Mac: Roblox sees them as Apple game controllers. Set the stick dead zone yourself.</p>
       </article>
       <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
@@ -290,8 +315,8 @@
       </article>
       <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
-        <h3>Themes in plain CSS</h3>
-        <p>The launcher, its loading popup and the in-game overlay share one theme. Restyle anything with a CSS file.</p>
+        <h3>Your theme, your icons</h3>
+        <p>The launcher, its loading popup and the in-game overlay share one theme: restyle anything with a CSS file. Pick the icons too.</p>
       </article>
       <article class="card tilt b-small">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
@@ -350,8 +375,8 @@
         real and made-up pictures at equal distances.</p></div>
       <div class="spec"><code>pe</code><b>XeSS on Linux</b><p>Intel ships XeSS for Windows only. A small loader runs that
         one library, and FSR 1 takes over if it ever fails.</p></div>
-      <div class="spec"><code>effects</code><b>One pass, or none</b><p>All 17 visual effects share a single compute pass.
-        With every slider at neutral, it isn't there at all.</p></div>
+      <div class="spec"><code>effects</code><b>One pass, or none</b><p>17 effects share a single compute pass, and the bloom
+        sliders need none. With every slider at neutral, it isn't there at all.</p></div>
       <div class="spec"><code>appkit</code><b>Windows &amp; input</b><p>AppKit windows, views and events on SDL3,
         with macOS key codes and relative mouse.</p></div>
       <div class="spec"><code>audio</code><b>CoreAudio on SDL3</b><p>Roblox's sound and microphone paths, routed
@@ -359,7 +384,15 @@
       <div class="spec"><code>webview</code><b>Web views</b><p>Roblox's captcha and web pages run in WebKitGTK,
         drawn inside the game window.</p></div>
       <div class="spec"><code>net</code><b>Network tuning</b><p>Telemetry hosts are refused inside the game,
-        and the path MTU is probed and applied for you.</p></div>
+        and the path MTU can be measured and applied.</p></div>
+      <div class="spec"><code>fsr3gen</code><b>Frames for every GPU</b><p>AMD's FSR 3 shaders in 17 compute passes, fed with
+        Starlight's own depth and motion vectors.</p></div>
+      <div class="spec"><code>vault</code><b>Locked logins</b><p>A password encrypts a login with AES-256. While you play, it is
+        decrypted in memory only, never on disk.</p></div>
+      <div class="spec"><code>relay</code><b>No way around the proxy</b><p>If the proxy for game traffic fails, the game doesn't
+        connect. It never falls back to a direct line.</p></div>
+      <div class="spec"><code>vblank</code><b>At your screen's rate</b><p>The launcher draws at 144 Hz, or whatever your screen
+        does, while you use it, and rests when you don't.</p></div>
       <div class="spec"><code>mods</code><b>File overlay</b><p>Your mod files replace Roblox's as the game opens
         them. The installed client stays byte-for-byte original.</p></div>
     </div>
@@ -373,15 +406,16 @@
       <p>Everything in one window, with plain-language labels. These are real screenshots.</p>
     </div>
     <div class="flow" aria-roledescription="carousel">
-      <figure class="slide"><img src="img/play.webp" alt="Starlight's Play page" width="980" height="640" loading="lazy"><figcaption>Play: a place ID or any Roblox link</figcaption></figure>
-      <figure class="slide"><img src="img/settings.webp" alt="Settings: updates, renderer, GameMode and memory cap" width="980" height="640" loading="lazy"><figcaption>Settings: updates, renderer, GameMode, memory</figcaption></figure>
+      <figure class="slide"><img src="img/play.webp" alt="Starlight's Play page" width="980" height="640" loading="lazy"><figcaption>Play: profiles, a place ID or any Roblox link</figcaption></figure>
+      <figure class="slide"><img src="img/settings.webp" alt="Settings: updates, GameMode, CPU cores and memory cap" width="980" height="640" loading="lazy"><figcaption>Settings: eight tabs and a search</figcaption></figure>
       <figure class="slide"><img src="img/upscaling.webp" alt="Settings: DLSS and XeSS downloads, render scale and upscaler" width="980" height="640" loading="lazy"><figcaption>Upscaling: DLSS and XeSS downloads, render scale, upscaler</figcaption></figure>
       <figure class="slide"><img src="img/effects.webp" alt="Effects: presets and sliders" width="980" height="640" loading="lazy"><figcaption>Effects: presets, sliders and your own profiles</figcaption></figure>
       <figure class="slide"><img src="img/overlay.webp" alt="Settings: overlay key, position and stats" width="980" height="640" loading="lazy"><figcaption>Overlay: key, corner and stats</figcaption></figure>
-      <figure class="slide"><img src="img/region.webp" alt="Settings: region toast and Discord presence" width="980" height="640" loading="lazy"><figcaption>Region and Discord</figcaption></figure>
+      <figure class="slide"><img src="img/region.webp" alt="Settings: server location toast, your country and the rejoin key" width="980" height="640" loading="lazy"><figcaption>Region: server location and rejoin</figcaption></figure>
+      <figure class="slide"><img src="img/network.webp" alt="Settings: proxy, game traffic through it, and blocked telemetry" width="980" height="640" loading="lazy"><figcaption>Network: proxy and privacy</figcaption></figure>
       <figure class="slide"><img src="img/flags.webp" alt="Settings: FastFlags with labels" width="980" height="640" loading="lazy"><figcaption>FastFlags, labelled</figcaption></figure>
       <figure class="slide"><img src="img/mods.webp" alt="Mods: death sound, movement sounds, font and sky" width="980" height="640" loading="lazy"><figcaption>Mods: sounds, font, sky, cursors</figcaption></figure>
-      <figure class="slide"><img src="img/appearance.webp" alt="Appearance: eye candy, loading popup and custom CSS" width="980" height="640" loading="lazy"><figcaption>Appearance: effects and custom CSS</figcaption></figure>
+      <figure class="slide"><img src="img/appearance.webp" alt="Appearance: eye candy, loading popup, custom CSS and icons" width="980" height="640" loading="lazy"><figcaption>Appearance: icons and custom CSS</figcaption></figure>
     </div>
     <div class="flow-nav">
       <button class="arrow" type="button" data-step="-1" aria-label="Previous screenshot">‹</button>
@@ -484,18 +518,24 @@
       </details>
       <details>
         <summary>Is my login safe?</summary>
-        <p>You sign in on Roblox's own login screen; its captcha opens inside the game window. Starlight never stores your password; Roblox's
-          session is kept in your home folder, readable only by you, as it would be on a Mac.</p>
+        <p>You sign in on Roblox's own login screen; its captcha opens inside the game window. Starlight never stores your Roblox password; Roblox's
+          session is kept in your home folder, readable only by you, as it would be on a Mac. You can lock it with a
+          password of your own, which encrypts it.</p>
+      </details>
+      <details>
+        <summary>Can I use more than one account?</summary>
+        <p>Yes. Make a profile for each, with its own login, settings and mods. They can play at the same time, and links
+          from your browser ask which profile to use.</p>
       </details>
       <details>
         <summary>Which graphics cards work?</summary>
         <p>Any GPU with a current Vulkan driver should work. Starlight is developed on NVIDIA and also tested on Intel
-          Panther Lake graphics; reports from AMD users are very welcome. FSR 3.1 works on any GPU. DLSS needs an NVIDIA
-          RTX card, and frame generation an RTX 40 or 50.</p>
+          Panther Lake graphics; reports from AMD users are very welcome. FSR 3.1 and FSR 3 frame generation work on any
+          GPU. DLSS needs an NVIDIA RTX card, and its frame generation an RTX 40 or 50.</p>
       </details>
       <details>
         <summary>Where are my files?</summary>
-        <p>Settings in <code>~/.config/starlight</code>, mods and the Roblox client in
+        <p>Settings in <code>~/.config/starlight</code>, mods, the Roblox client and further profiles in
           <code>~/.local/share/starlight</code>, the program in <code>~/.local/lib/starlight</code>. The uninstall script
           removes all of them.</p>
       </details>
