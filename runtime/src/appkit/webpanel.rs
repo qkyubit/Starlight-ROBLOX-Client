@@ -68,6 +68,9 @@ pub(super) fn build(api: &Api, view: G, this: Id) -> (G, Panel) {
     style(api);
     unsafe {
         let window = (api.gtk_offscreen_window_new)();
+        // Else GTK looks for a held Alt when the window gets the focus, and on X11 asks the server for the pointer in
+        // a window that does not exist there: BadWindow, which ended the game at Roblox's login check (2026-12-23, i3).
+        (api.gtk_window_set_mnemonic_modifier)(window, 0);
         let overlay = (api.gtk_overlay_new)();
         let column = (api.gtk_box_new)(1, 0);
         let bar = (api.gtk_box_new)(0, 0);

@@ -108,6 +108,9 @@ api! {
     g_date_time_to_unix: fn(G) -> i64;
     g_list_free: fn(*mut GList);
     gtk_offscreen_window_new: fn() -> G;
+    gtk_window_set_mnemonic_modifier: fn(G, u32);
+    gdk_error_trap_push: fn();
+    g_type_name_from_instance: fn(G) -> *const c_char;
     gtk_offscreen_window_get_surface: fn(G) -> G;
     gtk_box_new: fn(c_int, c_int) -> G;
     gtk_box_pack_start: fn(G, G, c_int, c_int, u32);
@@ -219,10 +222,8 @@ static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
 /// Loads WebKitGTK and initialises GTK on first use (main thread only).
 pub(super) fn api() -> Option<&'static Api> {
     API.get_or_init(|| unsafe {
-        // NVIDIA's driver often shows a blank page with WebKit's DMA-BUF renderer. Without
-        // compositing mode, WebKit's UI process (ours) creates no GL contexts of its own.
+        // NVIDIA's driver often shows a blank page with WebKit's DMA-BUF renderer.
         libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 0);
-        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 0);
         if libc::dlopen(c"libwebkit2gtk-4.1.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null() {
             eprintln!("starlight-rt: webview: WebKitGTK (webkit2gtk-4.1) not found; web pages will not show");
             return None;
@@ -233,6 +234,14 @@ pub(super) fn api() -> Option<&'static Api> {
             eprintln!("starlight-rt: webview: gtk_init failed");
             return None;
         }
+        // On X11 GDK ends the program at any X error, and our offscreen windows are none to the X server.
+        // Never popped: an error of GTK's is not worth the game.
+        (api.gdk_error_trap_push)();
+        // Without compositing mode, WebKit's UI process (ours) creates no GL contexts of its own. On X11 such pages get no
+        // mouse wheel (WebKit 2.54), so there it stays on when the game does not draw with GL.
+        let x11 = text((api.g_type_name_from_instance)((api.gdk_display_get_default)())) == "GdkX11Display";
+        let off = if x11 && webpanel::available() { c"0" } else { c"1" };
+        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), off.as_ptr(), 0);
         Some(api)
     })
     .as_ref()
