@@ -8,6 +8,7 @@ mod discord;
 mod dlss;
 mod effects;
 mod gui;
+mod icons;
 mod profiles;
 mod proxy;
 mod servers;
@@ -15,6 +16,7 @@ mod session;
 mod socks;
 mod update;
 mod vault;
+mod vblank;
 mod xess;
 
 use serde::Deserialize;
@@ -144,8 +146,8 @@ profile = ""
 hotkey = "F6"
 # Your own, as [effects.profiles."My look"]: menus = true changes Roblox's menus and buttons too, not only the game
 # world. The rest is in percent, 0 or left out = unchanged. -100 to 100: saturation, vibrance, temperature, tint,
-# brightness, contrast, gamma, shadows, highlights; 0 to 100: sepia, black_white, vignette, grain, fringes, sharpen,
-# glow; hue in degrees, -180 to 180.
+# brightness, contrast, gamma, shadows, highlights, bloom, bloom_threshold; 0 to 100: sepia, black_white, vignette,
+# grain, fringes, sharpen, glow; hue in degrees, -180 to 180.
 
 # The in-game overlay (Metal renderer): a stats panel and toasts, in the launcher's theme colours.
 [overlay]
@@ -191,6 +193,8 @@ buttons = "game"
 [window]
 # Its title: any text; empty: the one Roblox sets.
 title = "Roblox"
+# Its icon: "starlight", "roblox" or "own" (a picture chosen in Settings, Appearance).
+icon = "starlight"
 
 # The launcher window and loading popup. Custom CSS: custom.css beside this file.
 [launcher]
@@ -200,6 +204,8 @@ eye_candy = true
 loading_detail = "detailed"
 # Plain `starlight` starts Roblox at once, without this window; `starlight settings` still opens it.
 skip = false
+# Its icon, also in the tray and the app menu: "starlight", "roblox" or "own".
+icon = "starlight"
 
 # Extra environment for the runtime; overrides Starlight's defaults (see `starlight env`).
 [env]
@@ -346,10 +352,11 @@ impl Default for AudioConfig {
 #[serde(default, deny_unknown_fields)]
 struct WindowConfig {
     title: String,
+    icon: String,
 }
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { title: "Roblox".into() }
+        WindowConfig { title: "Roblox".into(), icon: "starlight".into() }
     }
 }
 
@@ -359,10 +366,11 @@ struct LauncherConfig {
     eye_candy: bool,
     loading_detail: String,
     skip: bool,
+    icon: String,
 }
 impl Default for LauncherConfig {
     fn default() -> Self {
-        LauncherConfig { eye_candy: true, loading_detail: "detailed".into(), skip: false }
+        LauncherConfig { eye_candy: true, loading_detail: "detailed".into(), skip: false, icon: "starlight".into() }
     }
 }
 
@@ -461,6 +469,8 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("discord.application_id", Kind::Text),
     ("discord.buttons", Kind::Choice(&["game", "game_and_server", "none"])),
     ("window.title", Kind::Text),
+    ("window.icon", Kind::Choice(icons::CHOICES)),
+    ("launcher.icon", Kind::Choice(icons::CHOICES)),
     ("launcher.eye_candy", Kind::Bool),
     ("launcher.loading_detail", Kind::Choice(&["low", "detailed", "verbose"])),
     ("customise.death_sound", Kind::Choice(&["default", "oof", "custom"])),
@@ -516,6 +526,8 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("discord.application_id", Value::from(d.application_id.as_str())),
         ("discord.buttons", Value::from(d.buttons.as_str())),
         ("window.title", Value::from(config.window.title.as_str())),
+        ("window.icon", Value::from(config.window.icon.as_str())),
+        ("launcher.icon", Value::from(l.icon.as_str())),
         ("launcher.eye_candy", Value::from(l.eye_candy)),
         ("launcher.loading_detail", Value::from(l.loading_detail.as_str())),
         ("customise.death_sound", Value::from(c.death_sound.as_str())),
@@ -914,6 +926,9 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     env.insert("STARLIGHT_EFFECTS".into(), config.effects.message().to_string());
     env.insert("STARLIGHT_EFFECTS_KEY".into(), config.effects.hotkey.clone());
     env.insert("STARLIGHT_WINDOW_TITLE".into(), config.window.title.clone());
+    if let Some(icon) = icons::game_file(config) {
+        env.insert("STARLIGHT_WINDOW_ICON".into(), icon.display().to_string());
+    }
     env.insert("STARLIGHT_OVERLAY_THEME".into(), gui::overlay_theme());
     env.extend(config.env.clone());
     env
@@ -1699,18 +1714,17 @@ fn desktop_entry(exe: &std::path::Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Roblox (Starlight)\nComment=Play Roblox through Starlight\n\
          Exec=\"{quoted}\" launch --ask %u\nIcon={}\nTerminal=false\nNoDisplay=true\nCategories=Game;\nMimeType={mimes}\n",
-        gui::install_icon().join("starlight.svg").display()
+        icons::install(&load_config().unwrap_or_default())[1].display()
     )
 }
 const MENU_FILE: &str = "starlight.desktop";
 fn menu_entry(exe: &std::path::Path) -> String {
     let quoted: String = exe.display().to_string().chars().flat_map(|c| if "\\\"`$".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
-    let icon = gui::install_icon().join("starlight.svg");
     format!(
         "[Desktop Entry]\nType=Application\nName=Starlight\nGenericName=Roblox launcher\nComment=Play Roblox through Starlight\n\
          Exec=\"{quoted}\"\nIcon={}\nTerminal=false\nCategories=Game;\nStartupWMClass=starlight\nActions=settings;\n\n\
          [Desktop Action settings]\nName=Settings\nExec=\"{quoted}\" settings\n",
-        icon.display()
+        icons::install(&load_config().unwrap_or_default())[0].display()
     )
 }
 fn handler_of(scheme: &str) -> Option<String> {

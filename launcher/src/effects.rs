@@ -22,11 +22,13 @@ pub const SLIDERS: &[(&str, &str, &str, &str, f64, f64)] = &[
     ("gamma", "Light", "Gamma", "Lightens or darkens the middle tones; black and white stay.", -100.0, 100.0),
     ("shadows", "Light", "Shadows", "Lifts or deepens dark areas.", -100.0, 100.0),
     ("highlights", "Light", "Highlights", "Raises or lowers bright areas.", -100.0, 100.0),
+    ("bloom", "Light", "Bloom", "Strength of the glow that games themselves put around bright things. Does nothing in games without it.", -100.0, 100.0),
+    ("bloom_threshold", "Light", "Bloom threshold", "How bright something must be to glow so. Lower: more of the world glows.", -100.0, 100.0),
     ("vignette", "Film", "Vignette", "Darkens the corners.", 0.0, 100.0),
     ("grain", "Film", "Film grain", "", 0.0, 100.0),
     ("fringes", "Film", "Colour fringes", "Colours split towards the edges, as in a cheap lens.", 0.0, 100.0),
     ("sharpen", "Detail", "Sharpen", "On top of the upscaler's own sharpening.", 0.0, 100.0),
-    ("glow", "Detail", "Glow", "A soft glow around bright spots.", 0.0, 100.0),
+    ("glow", "Detail", "Glow", "A soft glow of Starlight's own around bright spots, in every game.", 0.0, 100.0),
 ];
 
 const PRESETS: &[(&str, &[(&str, f64)])] = &[

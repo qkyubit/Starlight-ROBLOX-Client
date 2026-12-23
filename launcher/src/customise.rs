@@ -78,7 +78,7 @@ fn variants(res: &Path, path: &str) -> Vec<String> {
 
 /// Slots for the user's own files (stored in `custom_dir()` under the slot's name).
 pub fn slots() -> Vec<String> {
-    let mut s = vec!["death".to_owned(), "font".to_owned()];
+    let mut s = vec!["death".to_owned(), "font".to_owned(), icons::LAUNCHER.to_owned(), icons::GAME.to_owned()];
     s.extend(FILES.iter().map(|f| f.slot.to_owned()));
     s.extend(SKY_FACES.iter().map(|(f, _)| format!("sky_{f}")));
     s.extend(CURSORS.iter().map(|c| format!("cursor_{c}")));
@@ -220,6 +220,8 @@ fn check(slot: &str, b: &[u8]) -> Result<()> {
         (starts(&[b"OggS", b"ID3", b"RIFF"]) || matches!(b, [0xff, x, ..] if x & 0xe0 == 0xe0), "a sound (.ogg, .mp3 or .wav)")
     } else if slot == "font" {
         (starts(&[b"\0\x01\0\0", b"OTTO", b"true", b"ttcf"]), "a font (.ttf or .otf)")
+    } else if slot.starts_with("icon_") {
+        (starts(&[b"\x89PNG"]), "a picture (.png)") // the page turns others into one
     } else {
         (starts(&[b"\x89PNG", b"\xff\xd8\xff", b"DDS "]), "a picture (.png, .jpg or .dds)")
     };

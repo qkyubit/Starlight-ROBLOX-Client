@@ -86,7 +86,11 @@ fn sizes() -> Option<Vec<Sized>> {
 
 /// Whether a post-effect block (Roblox's `CB1`, 288 bytes) starts with a screen-derived `TextureSize` (w, h, 1/w, 1/h).
 pub fn is_post(first: [f32; 4]) -> bool {
-    sizes().is_some_and(|s| s.iter().any(|(v, _)| first[0] == v.0 && first[1] == v.1 && (first[2] * v.0 - 1.0).abs() < 1e-4 && (first[3] * v.1 - 1.0).abs() < 1e-4))
+    is_texture_size(first) && sizes().is_some_and(|s| s.iter().any(|(v, _)| first[0] == v.0 && first[1] == v.1))
+}
+/// The same for a picture of any size.
+pub fn is_texture_size([w, h, iw, ih]: [f32; 4]) -> bool {
+    w >= 1.0 && h >= 1.0 && (iw * w - 1.0).abs() < 1e-4 && (ih * h - 1.0).abs() < 1e-4
 }
 
 /// In a post-effect block, every float pair that is a screen-derived size or inverse size becomes the real one
@@ -119,6 +123,12 @@ mod tests {
         assert_eq!(super::sized((2560, 1440), 0.5, 1), (640, 360));
         assert_eq!(super::sized((2560, 1440), 2.0 / 3.0, 0), (1707, 960));
         assert_eq!(super::sized((2560, 1440), 2.0 / 3.0, 5), (53, 30));
+    }
+
+    #[test]
+    fn texture_sizes() {
+        assert!(super::is_texture_size([1707.0, 960.0, 1.0 / 1707.0, 1.0 / 960.0]));
+        assert!(!super::is_texture_size([1.0, 0.0, 1.0, 0.0]) && !super::is_texture_size([f32::NAN; 4]) && !super::is_texture_size([2.0, 2.0, 1.0, 1.0]));
     }
 
     #[test]

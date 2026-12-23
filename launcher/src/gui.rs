@@ -8,7 +8,9 @@ use crate::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 type G = *mut c_void;
 
@@ -89,6 +91,17 @@ api! {
     gtk_css_provider_load_from_data: fn(G, *const c_char, isize, *mut G) -> c_int;
     gtk_style_context_add_provider_for_screen: fn(G, G, u32);
     gdk_screen_get_default: fn() -> G;
+    gtk_widget_get_window: fn(G) -> G;
+    gdk_window_set_invalidate_handler: fn(G, *const c_void);
+    gdk_window_process_updates: fn(G, c_int);
+    gdk_window_freeze_updates: fn(G);
+    gdk_window_thaw_updates: fn(G);
+    g_timeout_add_full: fn(c_int, u32, *const c_void, *mut c_void, *const c_void) -> u32;
+    gdk_window_get_display: fn(G) -> G;
+    gdk_display_get_monitor_at_window: fn(G, G) -> G;
+    gdk_monitor_get_refresh_rate: fn(G) -> c_int;
+    g_object_ref: fn(G) -> G;
+    g_object_unref: fn(G);
 }
 
 static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
@@ -212,6 +225,7 @@ fn page(title: &str, size: (i32, i32), popup: bool, verbose: bool, lite: bool, h
         (a.webkit_user_content_manager_register_script_message_handler)(manager, c"starlight".as_ptr());
         let view = (a.webkit_web_view_new_with_user_content_manager)(manager);
         (a.webkit_web_view_set_background_color)(view, &[0.0, 0.0, 0.0, 0.0]);
+        full_refresh_rate((a.webkit_web_view_get_settings)(view));
         if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
             (a.webkit_settings_set_enable_write_console_messages_to_stdout)((a.webkit_web_view_get_settings)(view), 1);
         }
@@ -225,12 +239,90 @@ fn page(title: &str, size: (i32, i32), popup: bool, verbose: bool, lite: bool, h
             on_close: RefCell::new(Box::new(|p| p.hide())),
         }));
         connect(manager, c"script-message-received::starlight", on_script as *const c_void, page, false);
+        connect(view, c"event", on_event as *const c_void, page, false);
         connect(view, c"button-press-event", on_press as *const c_void, page, false);
+        connect(window, c"realize", on_realize as *const c_void, page, false);
         connect(window, c"window-state-event", on_state as *const c_void, page, true);
         connect(window, c"delete-event", on_delete as *const c_void, page, false);
         let html = CString::new(ui_html(popup, verbose, lite)).unwrap_or_default();
         (a.webkit_web_view_load_html)(view, html.as_ptr(), c"starlight://ui/".as_ptr());
         page
+    }
+}
+
+/// GTK 3 draws a window like ours at most 60 times a second: its clock does not learn the screen's rate when the
+/// drawing goes through OpenGL, as WebKit's does. So while the window is in use we draw each new picture of the page
+/// ourselves, at the screen's rate; WebKit makes the next one when the last is drawn, and none while nothing moves.
+/// The star field always moves, but slowly: a second after the last input GTK's 60 a second do, for a third of the work.
+extern "C" fn on_realize(widget: G, _data: *mut c_void) {
+    unsafe { (api().gdk_window_set_invalidate_handler)((api().gtk_widget_get_window)(widget), on_invalidate as *const c_void) };
+}
+/// The windows waiting to be drawn, when the last drawing was due, and the last pointer movement, key press or the like.
+static TO_DRAW: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+static INPUT: Mutex<Option<Instant>> = Mutex::new(None);
+extern "C" fn on_event(_view: G, _event: G, _data: *mut c_void) -> c_int {
+    *INPUT.lock().unwrap() = Some(Instant::now());
+    0 // go on
+}
+extern "C" fn on_invalidate(window: G, _region: G) {
+    let now = Instant::now();
+    let in_use = INPUT.lock().unwrap().is_some_and(|t| now - t < Duration::from_secs(1));
+    let mut waiting = TO_DRAW.lock().unwrap();
+    if !in_use || waiting.contains(&(window as usize)) {
+        return;
+    }
+    waiting.push(window as usize);
+    let mut due = DUE.lock().unwrap();
+    // One period after the last one was due, so that whole milliseconds of waiting still average to the right rate.
+    let next = due.map_or(now, |d| d + Duration::from_nanos(crate::vblank::PERIOD.load(Relaxed))).max(now);
+    *due = Some(next);
+    let wait = ((next - now).as_micros() as u32 + 500) / 1000;
+    const REDRAW: c_int = 120; // GDK_PRIORITY_REDRAW
+    unsafe {
+        (api().gdk_window_freeze_updates)(window); // else GTK's clock draws in between
+        (api().g_timeout_add_full)(REDRAW, wait, draw_now as *const c_void, (api().g_object_ref)(window), std::ptr::null());
+    }
+}
+extern "C" fn draw_now(window: *mut c_void) -> c_int {
+    TO_DRAW.lock().unwrap().retain(|&w| w != window as usize);
+    let a = api();
+    unsafe {
+        let monitor = (a.gdk_display_get_monitor_at_window)((a.gdk_window_get_display)(window), window);
+        let rate = if monitor.is_null() { 0 } else { (a.gdk_monitor_get_refresh_rate)(monitor) }; // in mHz
+        if let 20_000..=1_000_000 = rate {
+            crate::vblank::PERIOD.store(1_000_000_000_000 / rate as u64, Relaxed);
+        }
+        (a.gdk_window_thaw_updates)(window);
+        (a.gdk_window_process_updates)(window, 1);
+        (a.g_object_unref)(window);
+    }
+    0 // G_SOURCE_REMOVE
+}
+
+/// Lets the page follow the screen's refresh rate: WebKit holds pages near 60 updates a second on faster screens.
+/// Looked up by name, because an older WebKit lacks these functions; its pages stay at 60.
+fn full_refresh_rate(settings: G) {
+    let find = |name: &CStr| Some(unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }).filter(|p| !p.is_null());
+    let (Some(all), Some(by_name), Some(set), Some(unref)) = (
+        find(c"webkit_settings_get_all_features"),
+        find(c"webkit_feature_list_find"),
+        find(c"webkit_settings_set_feature_enabled"),
+        find(c"webkit_feature_list_unref"),
+    ) else {
+        return;
+    };
+    unsafe {
+        let all: extern "C" fn() -> G = std::mem::transmute(all);
+        let by_name: extern "C" fn(G, *const c_char) -> G = std::mem::transmute(by_name);
+        let set: extern "C" fn(G, G, c_int) = std::mem::transmute(set);
+        let unref: extern "C" fn(G) = std::mem::transmute(unref);
+        let list = all();
+        let near_60 = by_name(list, c"PreferPageRenderingUpdatesNear60FPS".as_ptr());
+        if !near_60.is_null() {
+            set(settings, near_60, 0);
+        }
+        unref(list);
     }
 }
 
@@ -339,7 +431,6 @@ fn custom_css() -> String {
 }
 
 fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
-    let icon: String = ICON.replace('"', "'").replace('#', "%23").replace('\n', " ");
     let mut class = Vec::new();
     if popup {
         class.push("popup");
@@ -352,7 +443,7 @@ fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
     }
     INDEX.replace("/*STYLE*/", STYLE)
         .replace("/*CUSTOM*/", &custom_css().replace("</style", ""))
-        .replace("data:image/svg+xml;base64,/*ICON*/", &format!("data:image/svg+xml;utf8,{icon}"))
+        .replace("data:image/svg+xml;base64,/*ICON*/", &crate::icons::launcher_url(&load_config().unwrap_or_default()))
         .replace("/*BODYCLASS*/", &class.join(" "))
 }
 
@@ -388,6 +479,7 @@ fn state(config: &Config) -> Value {
         "profiles": crate::profiles::gui_state(),
         "editor": editor(config),
         "version": format!("v{}", env!("CARGO_PKG_VERSION")),
+        "icons": { "launcher": crate::icons::launcher_url(config), "window": crate::icons::game_url(config) },
         "customCss": custom_css_path().display().to_string(),
         "mods": mods,
         "custom": customise::gui_state(&current_app()),
@@ -824,7 +916,12 @@ fn main_window(config: &Config) -> &'static Page {
                 page.debug_script();
             }
             Some("set") => match set_setting(v["key"].as_str().unwrap_or_default(), &v["value"]) {
-                Ok(c) => page.send(&json!({ "state": state(&c) })),
+                Ok(c) => {
+                    if v["key"].as_str().is_some_and(|k| k.ends_with(".icon")) {
+                        crate::icons::refresh(&c);
+                    }
+                    page.send(&json!({ "state": state(&c) }));
+                }
                 Err(e) => page.send(&json!({ "error": e })),
             },
             Some("edit") => match apply_edit(&config, v["id"].as_str().unwrap_or_default(), &v["value"]) {
@@ -915,7 +1012,16 @@ fn main_window(config: &Config) -> &'static Page {
             // Passwords take a moment of work, games a question to Roblox.
             Some("profile") => drop(std::thread::spawn(move || reply(crate::profiles::command(&v)))),
             Some("save-custom") => match customise::save(v["slot"].as_str().unwrap_or_default(), v["data"].as_str().unwrap_or_default()) {
-                Ok(()) => page.send(&json!({ "state": state(&config), "notice": "Saved. Applies the next time Roblox starts." })),
+                Ok(()) => {
+                    // A picture for an icon is also the choice of it.
+                    let icon = [("icon_launcher", "launcher.icon"), ("icon_game", "window.icon")].iter().find(|(slot, _)| v["slot"] == *slot);
+                    let config = icon.and_then(|(_, key)| set_setting(key, &json!("own")).ok()).unwrap_or(config);
+                    if icon.is_some() {
+                        crate::icons::refresh(&config);
+                    }
+                    let notice = if v["slot"] == "icon_launcher" { "Saved." } else { "Saved. Applies the next time Roblox starts." };
+                    page.send(&json!({ "state": state(&config), "notice": notice }));
+                }
                 Err(e) => page.send(&json!({ "error": e })),
             },
             Some("preview-custom") => page.send(&json!({ "preview": customise::preview(&current_app(), v["slot"].as_str().unwrap_or_default()) })),
@@ -1158,8 +1264,10 @@ fn tray(show: bool) {
             let set_title: unsafe extern "C" fn(G, *const c_char) = std::mem::transmute(f(c"app_indicator_set_title")?);
             let store = crate::profiles::load().unwrap_or_default();
             let name = if store.profiles.len() > 1 { format!(" ({})", store.name(&crate::profiles::active())) } else { String::new() };
-            let icons = CString::new(install_icon().display().to_string()).ok()?;
-            let indicator = new(c"starlight".as_ptr(), c"starlight".as_ptr(), 0); // application status
+            let [icon, _] = crate::icons::install(&load_config().unwrap_or_default());
+            let icons = CString::new(icon.parent()?.display().to_string()).ok()?;
+            let icon = CString::new(icon.file_stem()?.to_str()?).ok()?;
+            let indicator = new(c"starlight".as_ptr(), icon.as_ptr(), 0); // application status
             set_theme_path(indicator, icons.as_ptr());
             let title = CString::new(format!("Starlight{name}")).ok()?;
             set_title(indicator, title.as_ptr());
@@ -1189,16 +1297,4 @@ extern "C" fn tray_quit(_item: G, _data: *mut c_void) {
     if let Some(c) = session::ACTIVE.lock().unwrap().as_ref() {
         c.send(&json!({ "quit": true }));
     }
-}
-
-/// Starlight's icon as `<data>/icons/starlight.svg` (and in hicolor layout): the tray and the menu entry use it.
-pub fn install_icon() -> PathBuf {
-    let dir = data_dir().join("icons");
-    for path in [dir.join("starlight.svg"), dir.join("hicolor/scalable/apps/starlight.svg")] {
-        if fs::read_to_string(&path).ok().as_deref() != Some(ICON) {
-            let _ = fs::create_dir_all(path.parent().unwrap_or(&dir));
-            let _ = fs::write(&path, ICON);
-        }
-    }
-    dir
 }

@@ -4,12 +4,16 @@
 //! at start (`STARLIGHT_EFFECTS`) and whenever it changes (control socket, `{"effects": …}`), as
 //! `{"menus": bool, "values": {"saturation": 20, …}}`: percent, hue in degrees, missing or 0 = neutral. With
 //! everything neutral nothing runs.
+//!
+//! `bloom` and `bloom_threshold` are no part of that pass: they change the bloom Roblox itself draws. Its shaders read
+//! strength and threshold from the post-effect constants, and `encode.rs` binds a changed copy of those.
 
 use super::gpu::{self, Gpu, call};
 use super::objects::{Texture, texture};
 use super::temporal;
 use super::vk::*;
 use crate::objc::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// The sliders, in the order of the shader's push constants (which take their names from here).
@@ -28,7 +32,41 @@ struct Look {
 
 /// None: no profile, or a neutral one.
 static LOOK: LazyLock<Mutex<Option<Look>>> =
-    LazyLock::new(|| Mutex::new(std::env::var("STARLIGHT_EFFECTS").ok().and_then(|v| parse(&serde_json::from_str(&v).ok()?))));
+    LazyLock::new(|| Mutex::new(from_env().as_ref().and_then(parse)));
+
+fn from_env() -> Option<serde_json::Value> {
+    serde_json::from_str(&std::env::var("STARLIGHT_EFFECTS").ok()?).ok()
+}
+
+const BLOOM_KEYS: [&str; 2] = [
+    "bloom",
+    "bloom_threshold",
+];
+/// Factors for Roblox's bloom strength and threshold (two `f32`).
+static BLOOM: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(pack(from_env().map_or([1.0; 2], |v| bloom_of(&v)))));
+
+/// -100 % = 0, neutral = 1, 100 % = 4 times Roblox's value.
+fn bloom_of(v: &serde_json::Value) -> [f32; 2] {
+    BLOOM_KEYS.map(|k| v["values"][k].as_f64().unwrap_or(0.0) as f32 / 100.0).map(|x| x.clamp(-1.0, 1.0)).map(|x| if x < 0.0 { 1.0 + x } else { 1.0 + 3.0 * x })
+}
+fn pack([a, b]: [f32; 2]) -> u64 {
+    (a.to_bits() as u64) << 32 | b.to_bits() as u64
+}
+/// None: Roblox's bloom stays as it is.
+pub fn bloom() -> Option<[f32; 2]> {
+    let v = BLOOM.load(Relaxed);
+    (v != pack([1.0; 2])).then(|| [f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32)])
+}
+/// In a copy of a post-effect block (Roblox's `CB1`): its `Bloom` is at byte 176, strength and threshold first.
+pub fn patch_bloom(block: &mut [f32], by: [f32; 2]) {
+    static SEEN: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
+    let now = [block[44], block[45], by[0], by[1]];
+    if super::debug() && now[..2] != [0.0; 2] && std::mem::replace(&mut *SEEN.lock().unwrap(), now) != now {
+        eprintln!("starlight-rt: bloom: Roblox's strength {} and threshold {}, times {} and {}", now[0], now[1], by[0], by[1]);
+    }
+    block[44] *= by[0];
+    block[45] *= by[1];
+}
 
 fn parse(v: &serde_json::Value) -> Option<Look> {
     let look = Look {
@@ -41,6 +79,7 @@ fn parse(v: &serde_json::Value) -> Option<Look> {
 /// A new profile from the launcher.
 pub fn set(v: &serde_json::Value) {
     *LOOK.lock().unwrap() = parse(v);
+    BLOOM.store(pack(bloom_of(v)), Relaxed);
 }
 fn look(menus: bool) -> Option<Look> {
     LOOK.lock().unwrap().filter(|l| l.menus == menus)
@@ -399,5 +438,14 @@ mod tests {
         assert_eq!((KEYS[16], look.v[16]), ("glow", 1.0), "clamped; `apply` reads the glow from there");
         assert_eq!(parse(&serde_json::json!({ "values": { "saturation": 0 } })), None, "neutral: nothing to do");
         assert_eq!(parse(&serde_json::json!({})), None);
+    }
+    #[test]
+    fn roblox_bloom() {
+        let of = |bloom, threshold| bloom_of(&serde_json::json!({ "values": { "bloom": bloom, "bloom_threshold": threshold } }));
+        assert_eq!((of(0, 0), of(-100, 100), of(-50, 50), of(-900, 900)), ([1.0, 1.0], [0.0, 4.0], [0.5, 2.5], [0.0, 4.0]));
+        assert_eq!(parse(&serde_json::json!({ "values": { "bloom": 50 } })), None, "no regrade pass for it");
+        let mut block = [1.0; 72];
+        patch_bloom(&mut block, of(-50, 100));
+        assert!(block[44] == 0.5 && block[45] == 4.0 && block.iter().filter(|&&v| v != 1.0).count() == 2);
     }
 }

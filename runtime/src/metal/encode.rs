@@ -161,7 +161,7 @@ pub struct CmdBuf {
     ring: Option<(u64, usize, u64)>,
     /// `vres` patches per (buffer, offset, slot): Some(copy) or None (not a block to patch). Roblox's buffers sit in
     /// GPU memory the CPU reads uncached, so each is looked at once per command buffer.
-    vcache: std::collections::HashMap<(Id, u64, usize), Option<BufBind>>,
+    vcache: std::collections::HashMap<(Id, u64, usize, bool, bool), Option<BufBind>>,
 }
 
 /// Host-visible rings of `RING` bytes, reused across command buffers.
@@ -364,10 +364,13 @@ pub struct Encoder {
     jitter: bool,
     /// Into (render) or reading (compute) targets `vres` made smaller: real / Roblox's size.
     vscale: Option<(f32, f32)>,
-    /// Buffers bound at slots 0 and 1 per stage (for offset-only rebinds).
+    /// Buffers bound as copies at slots 0 and 1 per stage (for offset-only rebinds).
     vsrc: [[Id; 2]; 2],
     /// Not a geometry pass (post effect, depth-only) or compute: slot 1 may hold a post-effect block.
     post: bool,
+    /// Such a render pass while the player changes Roblox's bloom (`effects::bloom`); in the drawable pass only until its
+    /// first draw, because the interface follows.
+    bloom: bool,
     /// State that `motion` repeats with a draw.
     viewport: vk::Viewport,
     scissor: Rect2D,
@@ -427,7 +430,7 @@ fn new_encoder(cmdbuf: Id, kind: u8, class: &str) -> (Id, &'static mut Encoder) 
     let b = Box::new(Bindings { topology: u32::MAX, ..Default::default() });
     set_state(obj, Encoder { cmdbuf, cmd: c.cmd, kind, b, render_pipeline: 0, compute_pipeline: 0, vertex_dirty: false,
                              queries: 0, query_count: 0, visibility: 0, pending_queries: Vec::new(), query_open: false, width: 0, height: 0,
-                             upscale: None, drawable: false, scene_checked: false, bound: Vec::new(), jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c',
+                             upscale: None, drawable: false, scene_checked: false, bound: Vec::new(), jitter: false, vscale: None, vsrc: [[0; 2]; 2], post: kind == b'c', bloom: false,
                              viewport: Default::default(), scissor: Default::default(), cull: 0, front: front_face(0), depth_write: false, record: false, solid: false, draws: Vec::new(), cut: None });
     (autorelease(obj), enc(obj))
 }
@@ -523,6 +526,7 @@ extern "C" fn cb_render_encoder(this: Id, _: Sel, desc: Id) -> Id {
         .or_else(|| { let a = objects::o(desc, "depthAttachment"); (a != 0).then(|| bag(a).o("texture")) });
     // Not a geometry pass (colour and depth): post effects, and depth-only passes such as the depth resolve.
     e.post = colors.is_empty() || depth.image_view == 0;
+    e.bloom = e.post && !colors.is_empty() && super::effects::bloom().is_some();
     e.vscale = first.and_then(texture).and_then(|t| t.virt.map(|v| (t.width as f32 / v.0 as f32, t.height as f32 / v.1 as f32)));
 
     // Occlusion queries (visibility result buffer): reset outside rendering.
@@ -636,9 +640,11 @@ fn set_buffer(this: Id, stage: usize, buf: Id, offset: u64, index: u64) {
     }
     let Some(i) = (index as usize).checked_sub(0).filter(|&i| i < 31) else { return };
     let mut new = buffer(buf).map_or(BufBind::default(), |b| BufBind { buf: b.buf, offset, size: b.size - offset.min(b.size), ptr: b.ptr as usize });
-    if (i == 0 || i == 1 && e.post) && scaled_globals(e) {
-        e.vsrc[stage][i] = buf;
-        if let Some(c) = patched_copy(e, buf, offset, i) {
+    if i < 2 {
+        let scaled = (i == 0 || e.post) && scaled_globals(e);
+        let bloom = i == 1 && stage == 1 && e.bloom;
+        e.vsrc[stage][i] = if scaled || bloom { buf } else { 0 };
+        if (scaled || bloom) && let Some(c) = patched_copy(e, buf, offset, i, scaled, bloom) {
             new = c;
         }
     }
@@ -655,14 +661,15 @@ fn scaled_globals(e: &Encoder) -> bool {
     e.vscale.is_some() && e.kind == b'r' || e.kind == b'c' && super::vres::scale() < 1.0
 }
 /// A scaled pass binds Roblox's `Globals` (slot 0, `CB0`) and post-effect constants (slot 1, `CB1`) as copies with
-/// the sizes of the smaller targets (`vres`), from a ring of ours.
-fn patched_copy(e: &mut Encoder, buf: Id, offset: u64, slot: usize) -> Option<BufBind> {
+/// the sizes of the smaller targets (`vres`), from a ring of ours. So does a post effect when the player changes the bloom.
+fn patched_copy(e: &mut Encoder, buf: Id, offset: u64, slot: usize, scaled: bool, bloom: bool) -> Option<BufBind> {
     let c = cb(e.cmdbuf);
-    if let Some(hit) = c.vcache.get(&(buf, offset, slot)) {
+    let key = (buf, offset, slot, scaled, bloom);
+    if let Some(hit) = c.vcache.get(&key) {
         return *hit;
     }
-    let made = patch_new(c, buf, offset, slot);
-    c.vcache.insert((buf, offset, slot), made);
+    let made = patch_new(c, buf, offset, slot, scaled, bloom);
+    c.vcache.insert(key, made);
     made
 }
 /// Copies out of host-visible VRAM (write-combined: plain loads are uncached) with streaming loads.
@@ -682,7 +689,7 @@ unsafe fn stream_copy(src: *const u8, dst: *mut u8, len: usize) {
         unsafe { _mm_storeu_si128(dst.add(i).cast::<__m128i>(), _mm_stream_load_si128(src.add(i).cast::<__m128i>().cast_mut())) };
     }
 }
-fn patch_new(c: &mut CmdBuf, buf: Id, offset: u64, slot: usize) -> Option<BufBind> {
+fn patch_new(c: &mut CmdBuf, buf: Id, offset: u64, slot: usize, scaled: bool, bloom: bool) -> Option<BufBind> {
     let b = buffer(buf)?;
     let len = if slot == 0 { 992 } else { 288 };
     if b.ptr.is_null() || offset + len > b.size {
@@ -695,11 +702,19 @@ fn patch_new(c: &mut CmdBuf, buf: Id, offset: u64, slot: usize) -> Option<BufBin
         unsafe { read_uncached(src, block.as_mut_ptr().cast(), 992) };
         (block[200], block[201]) = (inv[0], inv[1]);
     } else {
-        if !super::vres::is_post(unsafe { std::ptr::read_unaligned(src.cast::<[f32; 4]>()) }) {
+        let first = unsafe { std::ptr::read_unaligned(src.cast::<[f32; 4]>()) };
+        let scaled = scaled && super::vres::is_post(first);
+        let bloom = super::effects::bloom().filter(|_| bloom && super::vres::is_texture_size(first));
+        if !scaled && bloom.is_none() {
             return None;
         }
         unsafe { read_uncached(src, block.as_mut_ptr().cast(), 288) };
-        super::vres::patch_post(&mut block[..72]);
+        if scaled {
+            super::vres::patch_post(&mut block[..72]);
+        }
+        if let Some(by) = bloom {
+            super::effects::patch_bloom(&mut block[..72], by);
+        }
     }
     if c.ring.is_none_or(|r| r.2 + len > RING) {
         let ring = RINGS.lock().unwrap().pop().unwrap_or_else(|| objects::make_buffer(gpu(), RING, 0x10 | 0x20, true));
@@ -713,7 +728,7 @@ fn patch_new(c: &mut CmdBuf, buf: Id, offset: u64, slot: usize) -> Option<BufBin
 }
 fn set_offset(this: Id, stage: usize, offset: u64, index: u64) {
     let e = enc(this);
-    if index < 2 && scaled_globals(e) && e.vsrc[stage][index as usize] != 0 {
+    if index < 2 && e.vsrc[stage][index as usize] != 0 {
         let buf = e.vsrc[stage][index as usize];
         return set_buffer(this, stage, buf, offset, index);
     }
@@ -872,6 +887,7 @@ extern "C" fn re_visibility(this: Id, _: Sel, mode: u64, offset: u64) {
 
 /// Pushes descriptors and binds vertex buffers for the current pipeline when anything changed.
 fn flush(g: &Gpu, e: &mut Encoder) {
+    e.bloom &= !e.drawable;
     let (layout, bindings, bind_point, push, set_layout) = if e.kind == b'r' {
         let Some(p) = state::<RenderPipeline>(e.render_pipeline) else { return };
         if e.vertex_dirty {

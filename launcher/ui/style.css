@@ -138,6 +138,7 @@ input[type=text]:focus, input[type=search]:focus, input[type=password]:focus { b
 .setting { display: flex; align-items: center; gap: 16px; padding: 12px 0; }
 .setting:not([hidden]) ~ .setting { border-top: 1px solid var(--border); }
 .setting .label { flex: 1; }
+.setting .icon-now { width: 36px; height: 36px; flex: none; }
 .setting .label small { display: block; color: var(--text-dim); }
 .switch { position: relative; width: 42px; height: 24px; border-radius: 12px; background: rgba(255,255,255,.15); border: 0; cursor: pointer; transition: background .2s; flex: none; }
 .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .2s; }

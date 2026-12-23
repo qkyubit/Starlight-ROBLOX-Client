@@ -203,6 +203,21 @@
               <button class="btn" data-cmd="reload">Reload</button>
             </div>
           </div>
+          <h2>Icons</h2>
+          <div class="card">
+            <div class="setting">
+              <img class="icon-now" data-icon="launcher" alt="">
+              <div class="label">Launcher icon<small>This window, the loading popup, the tray, the app menu and the taskbar.</small></div>
+              <div class="segmented" data-setting="launcher.icon"><button data-value="starlight">Starlight</button><button data-value="roblox">Roblox</button><button data-value="own">Own</button></div>
+              <button class="btn" data-pick="icon_launcher" data-accept="image/*">Choose…</button>
+            </div>
+            <div class="setting">
+              <img class="icon-now" data-icon="window" alt="">
+              <div class="label">Game icon<small>The game window, from the next launch.</small></div>
+              <div class="segmented" data-setting="window.icon"><button data-value="starlight">Starlight</button><button data-value="roblox">Roblox</button><button data-value="own">Own</button></div>
+              <button class="btn" data-pick="icon_game" data-accept="image/*">Choose…</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -434,6 +449,8 @@ function render() {
     if (el.classList.contains('switch')) el.classList.toggle('on', !!v);
     else $$('button', el).forEach(b => b.classList.toggle('on', b.dataset.value === v));
   });
+  for (const w in state.icons || {}) $(`[data-icon="${w}"]`).src = state.icons[w];
+  if (state.icons) $('.logo').src = state.icons.launcher;
   $('#version').textContent = state.version || '';
   $('#css-path').textContent = state.customCss || '';
   $('#mod-files').innerHTML = '';
@@ -565,6 +582,13 @@ async function robloxImage(url, pointer) {
   const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(i, 0, 0, c.width, c.height);
   return c.toDataURL('image/png');
 }
+// An icon: 256×256, the whole picture in its middle.
+async function iconImage(url) {
+  const i = new Image(); i.src = showable(url); await i.decode();
+  const w = i.naturalWidth || 256, h = i.naturalHeight || 256, k = 256 / Math.max(w, h), c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(i, 128 - w * k / 2, 128 - h * k / 2, w * k, h * k);
+  return c.toDataURL('image/png');
+}
 // What an <img> can show of it: DDS pictures (BC1 and BC3, as Roblox ships them) are unpacked here.
 function showable(url) {
   if (!/;base64,RERTI/.test(url)) return url;
@@ -677,7 +701,7 @@ function readFile(accept, then) {
 }
 function pick(slot, accept) {
   readFile(accept, async url => {
-    if (accept.startsWith('image')) try { url = await robloxImage(url, state.custom.files.some(f => f.slot === slot && f.group === 'Pointers')); } catch { return toast('That file is not a picture this page can read', true); }
+    if (accept.startsWith('image')) try { url = slot.startsWith('icon_') ? await iconImage(url) : await robloxImage(url, state.custom.files.some(f => f.slot === slot && f.group === 'Pointers')); } catch { return toast('That file is not a picture this page can read', true); }
     picked[slot] = url;
     if (slot === 'font') new FontFace('starlight-custom', `url(${url})`).load().then(face => { document.fonts.add(face); $('#font-sample').style.fontFamily = 'starlight-custom'; }).catch(() => toast('Not a font this page can read (Roblox may still)', true));
     send('save-custom', { slot, data: url });
@@ -920,6 +944,11 @@ $('#join').onclick = () => { const t = $('#target').value.trim(); if (t) send('l
 $('#target').onkeydown = e => { if (e.key === 'Enter') $('#join').click(); };
 $$('.switch[data-setting]').forEach(el => el.onclick = () => send('set', { key: el.dataset.setting, value: !el.classList.contains('on') }));
 $$('.segmented[data-setting] button').forEach(b => b.onclick = () => send('set', { key: b.parentElement.dataset.setting, value: b.dataset.value }));
+// An own icon that is not there yet is asked for first.
+$$('[data-setting$=".icon"] [data-value="own"]').forEach(b => {
+  const key = b.parentNode.dataset.setting, slot = key === 'launcher.icon' ? 'icon_launcher' : 'icon_game';
+  b.onclick = () => { state.custom.set[slot] ? send('set', { key, value: 'own' }) : pick(slot, 'image/*'); };
+});
 
 // The title bar's empty area moves the window; native code starts the drag on its own button-press event.
 const drag = $('[data-drag]');

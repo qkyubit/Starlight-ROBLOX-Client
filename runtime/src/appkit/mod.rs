@@ -504,10 +504,15 @@ fn shown_title(roblox: &str) -> CString {
     let own = std::env::var("STARLIGHT_WINDOW_TITLE").unwrap_or_default();
     CString::new(if own.is_empty() { roblox } else { &own }.replace('\0', "")).unwrap()
 }
+/// The picture the launcher names in `STARLIGHT_WINDOW_ICON`, else Starlight's.
 fn set_icon(win: *mut sdl::Window) {
     static PNG: &[u8] = include_bytes!("../../../launcher/ui/icon.png"); // icon.svg: rsvg-convert -w 256 -h 256
     unsafe {
-        let icon = sdl::SDL_LoadPNG_IO(sdl::SDL_IOFromConstMem(PNG.as_ptr().cast(), PNG.len()), true);
+        let own = std::env::var("STARLIGHT_WINDOW_ICON").ok().and_then(|p| CString::new(p).ok());
+        let mut icon = own.map_or(std::ptr::null_mut(), |p| sdl::SDL_LoadPNG(p.as_ptr()));
+        if icon.is_null() {
+            icon = sdl::SDL_LoadPNG_IO(sdl::SDL_IOFromConstMem(PNG.as_ptr().cast(), PNG.len()), true);
+        }
         if icon.is_null() || !sdl::SDL_SetWindowIcon(win, icon) {
             eprintln!("starlight-rt: window icon: {}", sdl::error());
         }
