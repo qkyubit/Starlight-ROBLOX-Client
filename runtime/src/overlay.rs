@@ -129,10 +129,10 @@ pub fn key(scancode: u32, sdl_mods: u16, down: bool) -> bool {
         }
         return true;
     }
-    // F10, likewise: frame generation on or off.
-    if cfg!(feature = "dev") && scancode == 67 && held == 0 && crate::metal::debug() && let Some(on) = (if down { crate::metal::toggle_frame_generation() } else { None }) {
-        eprintln!("starlight-rt: frame generation {}", if on { "on" } else { "off" });
-        toast(if on { "Frame generation on" } else { "Frame generation off" }, 3.0);
+    // F10, likewise: who makes frame generation's pictures.
+    if cfg!(feature = "dev") && scancode == 67 && held == 0 && crate::metal::debug() && let Some(maker) = (if down { crate::metal::cycle_frame_generation() } else { None }) {
+        eprintln!("starlight-rt: frame generation: {maker}");
+        toast(&format!("Frame generation: {maker}"), 3.0);
         return true;
     }
     if !is(keys[0]) {

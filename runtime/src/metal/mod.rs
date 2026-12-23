@@ -7,6 +7,7 @@ mod encode;
 mod format;
 pub mod framegen;
 pub mod fsr3;
+mod fsr3gen;
 pub mod motion;
 mod gpu;
 mod layer;
@@ -92,9 +93,9 @@ pub fn layer_attached(layer: Id, view: Id) {
 pub fn cycle_upscaler() -> &'static str {
     upscale::cycle()
 }
-/// Debug key: frame generation on or off, to compare. None when it is not in use.
-pub fn toggle_frame_generation() -> Option<bool> {
-    framegen::enabled().then(framegen::toggle)
+/// Debug key: who makes frame generation's pictures (NVIDIA, FSR 3, nobody), to compare. None when it is not in use.
+pub fn cycle_frame_generation() -> Option<&'static str> {
+    framegen::enabled().then(framegen::cycle)
 }
 pub fn overlay_forget(slot: usize) {
     overlay::forget(slot);

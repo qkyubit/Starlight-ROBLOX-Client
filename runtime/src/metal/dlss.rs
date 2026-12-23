@@ -100,7 +100,7 @@ fn dir() -> std::path::PathBuf {
 fn ngx() -> Option<&'static Ngx> {
     static N: OnceLock<Option<Ngx>> = OnceLock::new();
     N.get_or_init(|| {
-        if !enabled() && !super::framegen::enabled() {
+        if !enabled() && !super::framegen::nvidia() {
             return None;
         }
         let path = CString::new(dir().join("libstarlight-ngx.so").into_os_string().into_encoded_bytes()).ok()?;
@@ -184,7 +184,7 @@ fn with_info<R>(f: impl FnOnce(*const i32, &CommonInfo) -> R) -> R {
 
 /// Device extensions frame generation needs on this GPU (empty when it is off).
 pub fn frame_generation_extensions(instance: usize, phys: usize) -> Vec<*const c_char> {
-    let Some(n) = ngx().filter(|_| super::framegen::enabled()) else { return Vec::new() };
+    let Some(n) = ngx().filter(|_| super::framegen::nvidia()) else { return Vec::new() };
     let (mut count, mut list) = (0u32, std::ptr::null());
     let r = with_info(|data_path, info| {
         let d = Discovery { version: VERSION_API, feature: FEATURE_FRAME_GENERATION, id_type: 1, project: PROJECT.as_ptr(), engine_type: 0,
@@ -341,7 +341,7 @@ static GENERATOR: Mutex<Generator> = Mutex::new(None);
 
 /// This GPU, its driver and the installed files can generate frames.
 pub fn can_generate(g: &Gpu) -> bool {
-    let Some(n) = ngx().filter(|_| super::framegen::enabled()) else { return false };
+    let Some(n) = ngx().filter(|_| super::framegen::nvidia()) else { return false };
     let _one = NGX.lock().unwrap();
     GENERATOR.lock().unwrap().get_or_insert_with(|| capability(g, n, "FrameGeneration").map(|p| (p as usize, None))).is_some()
 }
@@ -349,7 +349,7 @@ pub fn can_generate(g: &Gpu) -> bool {
 /// Writes the picture halfway between the last call's frame and this one into `out` (`shown`'s size and format) on
 /// `cmd`. False if frame generation does not work here.
 pub fn generate(g: &Gpu, cmd: usize, t: &Frames, out: &Texture) -> bool {
-    let Some(n) = ngx().filter(|_| super::framegen::enabled()) else { return false };
+    let Some(n) = ngx().filter(|_| super::framegen::nvidia()) else { return false };
     let _one = NGX.lock().unwrap();
     let mut st = GENERATOR.lock().unwrap();
     let Some((params, feature)) = st.get_or_insert_with(|| capability(g, n, "FrameGeneration").map(|p| (p as usize, None))) else { return false };

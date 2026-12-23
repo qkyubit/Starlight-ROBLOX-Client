@@ -30,6 +30,16 @@ const HEADERS: &[(&str, &str)] = files![
     "ffx_fsr3upscaler_reproject.h", "ffx_fsr3upscaler_accumulate.h", "ffx_fsr3upscaler_prepare_inputs.h",
     "ffx_fsr3upscaler_luma_pyramid.h", "ffx_fsr3upscaler_shading_change_pyramid.h", "ffx_fsr3upscaler_shading_change.h",
     "ffx_fsr3upscaler_prepare_reactivity.h", "ffx_fsr3upscaler_luma_instability.h",
+    // Frame generation (`fsr3gen`):
+    "ffx_opticalflow_callbacks_glsl.h", "ffx_opticalflow_common.h", "ffx_opticalflow_resources.h", "ffx_opticalflow_prepare_luma.h",
+    "ffx_opticalflow_compute_luminance_pyramid.h", "ffx_opticalflow_generate_scd_histogram.h", "ffx_opticalflow_compute_scd_divergence.h",
+    "ffx_opticalflow_compute_optical_flow_v5.h", "ffx_opticalflow_filter_optical_flow_v5.h", "ffx_opticalflow_scale_optical_flow_advanced_v5.h",
+    "ffx_frameinterpolation_callbacks_glsl.h", "ffx_frameinterpolation_common.h", "ffx_frameinterpolation_resources.h",
+    "ffx_frameinterpolation_reconstruct_dilated_velocity_and_previous_depth.h", "ffx_frameinterpolation_setup.h",
+    "ffx_frameinterpolation_reconstruct_previous_depth.h", "ffx_frameinterpolation_game_motion_vector_field.h",
+    "ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid.h", "ffx_frameinterpolation_optical_flow_vector_field.h",
+    "ffx_frameinterpolation_disocclusion_mask.h", "ffx_frameinterpolation.h", "ffx_frameinterpolation_compute_inpainting_pyramid.h",
+    "ffx_frameinterpolation_inpainting.h",
 ];
 
 /// AMD's build options (its CMake file and `getPipelinePermutationFlags`) for our inputs: LDR colour, unjittered
@@ -50,12 +60,13 @@ const OPTIONS: &str = "
 #define FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING 0
 ";
 
-const POINT: u32 = 14;
-const LINEAR: u32 = 15;
+/// Above every binding AMD's passes use.
+const POINT: u32 = 30;
+const LINEAR: u32 = 31;
 
-/// One pass as a single GLSL file: includes inlined, options added (`half`: 16-bit maths where AMD uses it), and AMD's
+/// One pass as a single GLSL file: includes inlined, `options` added (`half`: 16-bit maths where AMD uses it), and AMD's
 /// text fitted to our bindings.
-fn source(pass: &str, half: bool) -> String {
+pub fn source(pass: &str, options: &str, half: bool) -> String {
     fn inline(text: &str, seen: &mut Vec<&'static str>, out: &mut String) {
         for line in text.lines() {
             let Some(path) = line.trim_start().strip_prefix("#include \"").and_then(|l| l.split('"').next()) else {
@@ -74,7 +85,7 @@ fn source(pass: &str, half: bool) -> String {
     let mut out = String::new();
     inline(pass, &mut Vec::new(), &mut out);
     // `ffx_fsr3upscaler.cpp` makes the luma history 16-bit float; the GLSL header still says rgba8.
-    out.replacen("#version 450", &format!("#version 450{OPTIONS}#define FFX_HALF {}\n", half as u32), 1)
+    out.replacen("#version 450", &format!("#version 450{options}#define FFX_HALF {}\n", half as u32), 1)
         .replace("binding = 1000)", &format!("binding = {POINT})"))
         .replace("binding = 1001)", &format!("binding = {LINEAR})"))
         .replace("LUMA_HISTORY, rgba8)", "LUMA_HISTORY, rgba16f)")
@@ -191,8 +202,7 @@ const PASSES: [Pass; 7] = [
 struct Pipes {
     /// (pipeline, layout) per pass.
     passes: Vec<(u64, u64)>,
-    point: u64,
-    linear: u64,
+    samplers: [u64; 2],
     /// `Params`, then the downsampler's six numbers at 256.
     constants: u64,
 }
@@ -207,34 +217,48 @@ pub fn start() {
 
 fn build(g: &Gpu) -> Option<Pipes> {
     let start = Instant::now();
-    let sampler = |filter: u32| {
+    let constants = std::mem::ManuallyDrop::new(objects::make_buffer(g, 512, 0x10 | 0x2, false)).buf;
+    let passes = PASSES.iter().map(|p| {
+        let bindings = p.binds.iter().enumerate().filter(|b| !matches!(b.1, Unused)).map(|(i, b)| (i as u32, b.descriptor()));
+        pipeline(g, &format!("fsr3-{}", p.name), &source(p.source, OPTIONS, g.half_float), bindings)
+    }).collect::<Option<Vec<_>>>()?;
+    eprintln!("starlight-rt: FSR 3.1: ready ({} ms)", start.elapsed().as_millis());
+    Some(Pipes { passes, samplers: samplers(g), constants })
+}
+
+/// Clamping samplers: nearest and linear.
+pub fn samplers(g: &Gpu) -> [u64; 2] {
+    [0, 1].map(|filter| {
         let sci = SamplerCreateInfo { mag_filter: filter, min_filter: filter, mipmap_mode: filter, address_mode_u: 2, address_mode_v: 2, address_mode_w: 2, max_lod: 1000.0, ..Default::default() };
         let mut s = 0;
         call!(g.f, create_sampler(g.device, &sci, gpu::null(), &mut s));
         s
-    };
-    let constants = std::mem::ManuallyDrop::new(objects::make_buffer(g, 512, 0x10 | 0x2, false)).buf;
-    let passes = PASSES.iter().map(|p| pipeline(g, p)).collect::<Option<Vec<_>>>()?;
-    eprintln!("starlight-rt: FSR 3.1: ready ({} ms)", start.elapsed().as_millis());
-    Some(Pipes { passes, point: sampler(0), linear: sampler(1), constants })
+    })
 }
 
-fn pipeline(g: &Gpu, pass: &Pass) -> Option<(u64, u64)> {
+/// A compute pipeline and its layout from GLSL. `bindings`: (binding, VkDescriptorType); the two samplers are added.
+/// Shaders with wave operations get subgroups of 32: AMD's count on 32 or 64, and Intel's compiler may pick fewer.
+pub fn pipeline(g: &Gpu, name: &str, source: &str, bindings: impl Iterator<Item = (u32, u32)>) -> Option<(u64, u64)> {
     let binding = |binding: u32, descriptor_type: u32| DescriptorSetLayoutBinding { binding, descriptor_type, descriptor_count: 1, stage_flags: 0x20, ..Default::default() };
-    let mut bindings: Vec<_> = pass.binds.iter().enumerate().filter(|b| !matches!(b.1, Unused)).map(|(i, b)| binding(i as u32, b.descriptor())).collect();
-    bindings.extend([binding(POINT, 0), binding(LINEAR, 0)]);
+    let bindings: Vec<_> = bindings.chain([(POINT, 0), (LINEAR, 0)]).map(|(i, ty)| binding(i, ty)).collect();
     let ci = DescriptorSetLayoutCreateInfo { flags: 1, binding_count: bindings.len() as u32, p_bindings: bindings.as_ptr(), ..Default::default() };
     let mut set_layout = 0;
     gpu::check("vkCreateDescriptorSetLayout", call!(g.f, create_descriptor_set_layout(g.device, &ci, gpu::null(), &mut set_layout))).ok()?;
     let pci = PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: &set_layout, ..Default::default() };
     let mut layout = 0;
     gpu::check("vkCreatePipelineLayout", call!(g.f, create_pipeline_layout(g.device, &pci, gpu::null(), &mut layout))).ok()?;
-    let words = super::shaders::glsl(&format!("fsr3-{}", pass.name), "comp", &source(pass.source, g.half_float))?;
+    let words = super::shaders::glsl(name, "comp", source)?;
     let mci = ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: words.as_ptr(), ..Default::default() };
     let mut m = 0;
     call!(g.f, create_shader_module(g.device, &mci, gpu::null(), &mut m));
+    let waves = source.contains("#define FFX_WAVE 1");
+    if waves && !g.subgroups_of_32 {
+        eprintln!("starlight-rt: {name}: this GPU has no subgroups of 32");
+        return None;
+    }
+    let (flags, p_next) = if waves { (gpu::FULL_SUBGROUPS, (&raw const gpu::SUBGROUPS_OF_32).cast()) } else { (0, gpu::null()) };
     let ci = ComputePipelineCreateInfo {
-        stage: PipelineShaderStageCreateInfo { stage: 0x20, module: m, p_name: c"main".as_ptr(), ..Default::default() },
+        stage: PipelineShaderStageCreateInfo { flags, p_next, stage: 0x20, module: m, p_name: c"main".as_ptr(), ..Default::default() },
         layout,
         ..Default::default()
     };
@@ -243,6 +267,33 @@ fn pipeline(g: &Gpu, pass: &Pass) -> Option<(u64, u64)> {
     call!(g.f, destroy_shader_module(g.device, m, gpu::null()));
     gpu::check("vkCreateComputePipelines (fsr3)", r).ok()?;
     Some((p, layout))
+}
+
+/// What a pass has at one binding: (binding, VkDescriptorType, image view or buffer, offset in the buffer).
+pub type Slot = (u32, u32, u64, u64);
+
+/// Runs one pass and waits for it.
+pub fn dispatch(g: &Gpu, cmd: usize, (pipeline, layout): (u64, u64), samplers: [u64; 2], slots: impl Iterator<Item = Slot>, groups: [u32; 3]) {
+    const MAX: usize = 32; // the most push descriptors Vulkan promises
+    let (mut images, mut buffers) = ([DescriptorImageInfo::default(); MAX], [DescriptorBufferInfo::default(); MAX]);
+    let mut writes = [WriteDescriptorSet::default(); MAX];
+    let mut n = 0;
+    for (dst_binding, descriptor_type, handle, offset) in slots.chain([(POINT, 0, samplers[0], 0), (LINEAR, 0, samplers[1], 0)]) {
+        match descriptor_type {
+            0 => images[n].sampler = handle,
+            2 | 3 => images[n] = DescriptorImageInfo { sampler: 0, image_view: handle, image_layout: 1 },
+            _ => buffers[n] = DescriptorBufferInfo { buffer: handle, offset, range: if descriptor_type == 6 { 256 } else { !0 } },
+        }
+        writes[n] = WriteDescriptorSet { dst_binding, descriptor_count: 1, descriptor_type, ..Default::default() };
+        n += 1;
+    }
+    for i in 0..n {
+        (writes[i].p_image_info, writes[i].p_buffer_info) = (&images[i], &buffers[i]);
+    }
+    call!(g.f, cmd_bind_pipeline(cmd, 1, pipeline));
+    call!(g.f, cmd_push_descriptor_set_khr(cmd, 1, layout, 0, n as u32, writes.as_ptr()));
+    call!(g.f, cmd_dispatch(cmd, groups[0], groups[1], groups[2]));
+    super::encode::global_barrier(g, cmd);
 }
 
 /// `cbFSR3UPSCALER_t` (std140; every member is 4 or 8 bytes wide and falls into place).
@@ -287,7 +338,7 @@ struct State {
 }
 static STATE: Mutex<State> = Mutex::new(State { size: (0, 0, 0, 0), textures: Vec::new(), mips: [0; 6], now: 0, frame: 0, jitter: (0.0, 0.0), last: None });
 
-fn clear(g: &Gpu, cmd: usize, t: &Texture, color: [f32; 4]) {
+pub fn clear(g: &Gpu, cmd: usize, t: &Texture, color: [f32; 4]) {
     let range = ImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: !0, base_array_layer: 0, layer_count: !0 };
     let value = ClearColorValue { float32: color };
     call!(g.f, cmd_clear_color_image(cmd, t.image, 1, &value, 1, &range));
@@ -322,7 +373,7 @@ fn resize(g: &Gpu, cmd: usize, st: &mut State, size: (u32, u32, u32, u32)) -> bo
 
 /// AMD's `deviceToViewDepth` from Roblox's row-major view-projection matrix: view distance = `[1]` / (depth - `[0]`),
 /// then the tangents of half the horizontal and vertical field of view.
-fn device_to_view(m: &[f32; 16]) -> [f32; 4] {
+pub fn device_to_view(m: &[f32; 16]) -> [f32; 4] {
     let dot = |a: usize, b: usize| (0..3).map(|i| m[a * 4 + i] * m[b * 4 + i]).sum::<f32>();
     let forward = dot(3, 3);
     let c = dot(2, 3) / forward;
@@ -389,46 +440,29 @@ pub fn evaluate(g: &Gpu, cmd: usize, color: &Texture, t: &Inputs, out: &Texture,
     }
     super::encode::global_barrier(g, cmd);
 
-    for (pass, (pipeline, layout)) in PASSES.iter().zip(&pipes.passes) {
-        let mut images = [DescriptorImageInfo::default(); 16];
-        let mut buffers = [DescriptorBufferInfo::default(); 16];
-        images[POINT as usize].sampler = pipes.point;
-        images[LINEAR as usize].sampler = pipes.linear;
-        for (i, b) in pass.binds.iter().enumerate() {
-            let view = match *b {
-                Color => color.view,
-                Motion => t.motion.view,
-                Depth => t.depth.view,
-                Target => out.view,
-                Read(i) | Write(i) => own(i).view,
-                Now(i) | WriteNow(i) => own(i + st.now).view,
-                Prev(i) => own(i + (st.now ^ 1)).view,
-                Mip(i) => st.mips[i],
-                Constants | Spd | Unused => 0,
+    for (pass, &pipe) in PASSES.iter().zip(&pipes.passes) {
+        let slots = pass.binds.iter().enumerate().filter(|b| !matches!(b.1, Unused)).map(|(i, b)| {
+            let (handle, offset) = match *b {
+                Color => (color.view, 0),
+                Motion => (t.motion.view, 0),
+                Depth => (t.depth.view, 0),
+                Target => (out.view, 0),
+                Read(i) | Write(i) => (own(i).view, 0),
+                Now(i) | WriteNow(i) => (own(i + st.now).view, 0),
+                Prev(i) => (own(i + (st.now ^ 1)).view, 0),
+                Mip(i) => (st.mips[i], 0),
+                Constants | Unused => (pipes.constants, 0),
+                Spd => (pipes.constants, 256),
             };
-            images[i] = DescriptorImageInfo { sampler: 0, image_view: view, image_layout: 1 };
-            buffers[i] = DescriptorBufferInfo { buffer: pipes.constants, offset: if matches!(b, Spd) { 256 } else { 0 }, range: 256 };
-        }
-        let write = |i: usize, descriptor_type: u32| WriteDescriptorSet {
-            dst_binding: i as u32, descriptor_count: 1, descriptor_type, p_image_info: &images[i], p_buffer_info: &buffers[i], ..Default::default()
-        };
-        let mut writes = [WriteDescriptorSet::default(); 16];
-        let mut n = 0;
-        let bound = pass.binds.iter().enumerate().filter(|b| !matches!(b.1, Unused)).map(|(i, b)| (i, b.descriptor()));
-        for (i, ty) in bound.chain([(POINT as usize, 0), (LINEAR as usize, 0)]) {
-            writes[n] = write(i, ty);
-            n += 1;
-        }
+            (i as u32, b.descriptor(), handle, offset)
+        });
         let (x, y) = match pass.size {
             Size::Render | Size::One => (size.0.div_ceil(8), size.1.div_ceil(8)),
             Size::Half => ((size.0 / 2).div_ceil(8), (size.1 / 2).div_ceil(8)),
             Size::Pyramid => (gx, gy),
             Size::Output => (size.2.div_ceil(8), size.3.div_ceil(8)),
         };
-        call!(g.f, cmd_bind_pipeline(cmd, 1, *pipeline));
-        call!(g.f, cmd_push_descriptor_set_khr(cmd, 1, *layout, 0, n as u32, writes.as_ptr()));
-        call!(g.f, cmd_dispatch(cmd, x, y, 1));
-        super::encode::global_barrier(g, cmd);
+        dispatch(g, cmd, pipe, pipes.samplers, slots, [x, y, 1]);
     }
     true
 }
@@ -461,7 +495,7 @@ mod tests {
     fn sources_are_whole() {
         assert_eq!(size_of::<Params>(), 148);
         for p in &PASSES {
-            let s = source(p.source, true);
+            let s = source(p.source, OPTIONS, true);
             // Every binding the shader declares is one we list, and nothing we rewrite was missed.
             let declared = s.lines().filter(|l| l.starts_with("#define FSR3UPSCALER_BIND_")).filter_map(|l| l.split_whitespace().nth(2)?.parse::<usize>().ok()).max();
             assert_eq!(declared, Some(p.binds.len() - 1), "{}", p.name);

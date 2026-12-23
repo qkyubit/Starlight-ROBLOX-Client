@@ -24,6 +24,10 @@ pub struct Gpu {
     pub half_float: bool,
     /// Shaders can drop whole triangles (`motion`).
     pub cull_distance: bool,
+    /// Compute shaders can ask for full subgroups of 32 (`SubgroupSize`).
+    pub subgroups_of_32: bool,
+    /// Shaders can read and write storage images whose format they do not name.
+    pub formatless_storage: bool,
     queue_lock: Mutex<()>,
     /// A second queue for `pacer`, and its lock (only with frame generation, and where the GPU has one).
     paced: Option<(usize, Mutex<()>)>,
@@ -34,6 +38,39 @@ pub struct Gpu {
     wake: Condvar,
     /// Command buffers being recorded (not yet committed): objects released meanwhile wait for them too.
     open: Mutex<std::collections::HashMap<usize, Vec<std::sync::Arc<Deferred>>>>,
+}
+
+/// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`, for a compute stage with `flags: FULL_SUBGROUPS`.
+#[repr(C)]
+pub struct SubgroupSize {
+    pub s_type: u32,
+    pub p_next: usize,
+    pub size: u32,
+}
+pub static SUBGROUPS_OF_32: SubgroupSize = SubgroupSize { s_type: 1000225001, p_next: 0, size: 32 };
+/// VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+pub const FULL_SUBGROUPS: u32 = 2;
+
+fn subgroups_of_32(get: usize, phys: usize) -> bool {
+    /// `VkPhysicalDeviceSubgroupSizeControlProperties`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Sizes {
+        s_type: u32,
+        p_next: usize,
+        min: u32,
+        max: u32,
+        max_per_group: u32,
+        stages: u32,
+    }
+    let mut sizes = Sizes { s_type: 1000225000, ..Default::default() };
+    let mut p = PhysicalDeviceProperties2 { p_next: (&raw mut sizes).cast(), ..Default::default() };
+    if get == 0 {
+        return false;
+    }
+    let get: unsafe extern "C" fn(usize, *mut PhysicalDeviceProperties2) = unsafe { std::mem::transmute(get) };
+    unsafe { get(phys, &mut p) };
+    (sizes.min..=sizes.max).contains(&32) && sizes.stages & 0x20 != 0
 }
 
 /// A free that runs when the last holder (the timeline, or an open command buffer) lets go.
@@ -219,7 +256,10 @@ impl Gpu {
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
         eprintln!("starlight-rt: Metal on Vulkan: {name} (host image copy {host_image_copy}, dynamic state 3 {eds3}{})",
                   if validate { ", validation on" } else { "" });
-        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, half_float: v12.shader_float16 != 0 && want.shader_int16 != 0, cull_distance: want.shader_cull_distance != 0, queue_lock: Mutex::new(()), paced,
+        Ok(Gpu { f, instance, phys, device, queue, family, props, mem, host_image_copy, eds3, half_float: v12.shader_float16 != 0 && want.shader_int16 != 0, cull_distance: want.shader_cull_distance != 0,
+                 formatless_storage: want.shader_storage_image_read_without_format != 0 && want.shader_storage_image_write_without_format != 0,
+                 subgroups_of_32: v13.subgroup_size_control != 0 && v13.compute_full_subgroups != 0
+                     && subgroups_of_32(unsafe { gipa(instance, c"vkGetPhysicalDeviceProperties2".as_ptr()) }, phys), queue_lock: Mutex::new(()), paced,
                  timeline, submitted: AtomicU64::new(0), waiting: Mutex::new(BTreeMap::new()), wake: Condvar::new(),
                  open: Mutex::new(std::collections::HashMap::new()) })
     }

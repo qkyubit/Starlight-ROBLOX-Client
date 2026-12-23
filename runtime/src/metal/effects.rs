@@ -228,6 +228,15 @@ pub fn screen(g: &Gpu, cmd: usize, frame: &Texture) {
     super::encode::global_barrier(g, cmd);
 }
 
+/// A frame dump (binary PPM), for the self-tests: width, height, pixels.
+pub fn read_picture(path: &str) -> Result<(u32, u32, Vec<[u8; 3]>), String> {
+    let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut head = file.splitn(4, |&b| b == b'\n').take(3).map(|l| String::from_utf8_lossy(l).into_owned());
+    let (magic, size) = (head.next().unwrap_or_default(), head.next().unwrap_or_default());
+    let (w, h) = size.split_once(' ').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).filter(|_| magic == "P6").ok_or("not a frame dump (PPM)")?;
+    Ok((w, h, file[file.len() - (w * h * 3) as usize..].as_chunks::<3>().0.to_vec()))
+}
+
 /// `--effects <out.ppm> [picture.ppm [{"values": …}]]`: checks each slider's effect on known colours and prints the GPU
 /// cost at 2560x1440; with a picture (a frame dump), writes it regraded by the given values to `out.ppm`.
 pub fn selftest(out_path: &str, picture: Option<&str>, values: Option<&str>) -> Result<(), String> {
@@ -257,13 +266,9 @@ pub fn selftest(out_path: &str, picture: Option<&str>, values: Option<&str>) -> 
     let look = |json: &str| -> Option<Look> { parse(&serde_json::from_str(json).ok()?).map(|l| Look { menus: true, ..l }) };
 
     if let Some(path) = picture {
-        let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        let mut head = file.splitn(4, |&b| b == b'\n').take(3).map(|l| String::from_utf8_lossy(l).into_owned());
-        let (magic, size) = (head.next().unwrap_or_default(), head.next().unwrap_or_default());
-        let (w, h) = size.split_once(' ').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).filter(|_| magic == "P6").ok_or("not a frame dump (PPM)")?;
-        let pixels = &file[file.len() - (w * h * 3) as usize..];
+        let (w, h, pixels) = read_picture(path)?;
         let t = make(w, h)?;
-        upload(t, &pixels.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect::<Vec<_>>());
+        upload(t, &pixels.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect::<Vec<_>>());
         let got = run(t, look(values.unwrap_or("{}")));
         let rgb: Vec<u8> = got.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         return std::fs::write(out_path, [format!("P6\n{w} {h}\n255\n").into_bytes(), rgb].concat()).map_err(|e| e.to_string());

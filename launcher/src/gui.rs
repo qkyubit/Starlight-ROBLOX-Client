@@ -502,8 +502,8 @@ fn editor(config: &Config) -> Value {
                 number("upscaling.fsr_sharpness", "FSR 1 sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
                 choice("upscaling.dlss_preset", "DLSS model", "K: best quality. M: NVIDIA's pick for performance mode. Default: NVIDIA chooses.", &[("K", "K"), ("M", "M"), ("L", "L"), ("J", "J"), ("default", "Default")]),
                 number("upscaling.dlss_sharpness", "FSR 3.1, DLSS and XeSS sharpening", "Stops: 0 = sharpest, 2 = mild.", (0.0, 2.0, 0.05), false),
-                set("upscaling.frame_generation", "Frame generation", &format!("Shows a made-up picture between every two frames: smoother, but controls react a little later. Needs a GeForce RTX 40 or newer and FSR 3.1, DLSS or XeSS upscaling.{}",
-                    if crate::dlss::generates() { "" } else { " Not downloaded yet: press Download DLSS above." }), "bool"),
+                choice("upscaling.frame_generation", "Frame generation", &format!("Shows a made-up picture between every two frames: smoother, but controls react a little later. Needs FSR 3.1, DLSS or XeSS upscaling. DLSS needs a GeForce RTX 40 or newer; FSR 3 works on any GPU.{}",
+                    if crate::dlss::generates() { "" } else { " DLSS is not downloaded yet: press Download DLSS above." }), &[("off", "Off"), ("dlss", "DLSS"), ("fsr3", "FSR 3")]),
             ]
         }),
         group("Overlay", vec![
