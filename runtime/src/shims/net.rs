@@ -7,7 +7,7 @@
 //! the path MTU fail at once with EMSGSIZE, so RakNet's MTU discovery settles immediately).
 
 use super::posix::{family, sockopt};
-use super::{fix_errno, to_mac};
+use super::{fix_errno, relay, to_mac};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
@@ -218,7 +218,7 @@ fn too_big(fd: c_int, len: usize) -> bool {
     let mut l = 4u32;
     unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut kind).cast(), &mut l) };
     if kind == libc::SOCK_DGRAM && len + 28 > m {
-        unsafe { *libc::__errno_location() = 40 }; // Darwin EMSGSIZE
+        unsafe { *libc::__errno_location() = libc::EMSGSIZE };
         return true;
     }
     false
@@ -226,6 +226,9 @@ fn too_big(fd: c_int, len: usize) -> bool {
 
 extern "C" fn connect(fd: c_int, addr: *const u8, len: u32) -> c_int {
     let (a, l) = to_linux_addr(addr, len);
+    if relay::on() && !relay::connect(fd, &a) {
+        return check(-1);
+    }
     check(unsafe { libc::connect(fd, (&raw const a).cast(), l) })
 }
 extern "C" fn bind(fd: c_int, addr: *const u8, len: u32) -> c_int {
@@ -236,6 +239,10 @@ extern "C" fn bind(fd: c_int, addr: *const u8, len: u32) -> c_int {
         unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, (&raw const v).cast(), 4) };
     }
     check(unsafe { libc::bind(fd, (&raw const a).cast(), l) })
+}
+extern "C" fn close(fd: c_int) -> c_int {
+    relay::close(fd);
+    check(unsafe { libc::close(fd) })
 }
 extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     check(unsafe { libc::listen(fd, backlog) })
@@ -249,18 +256,44 @@ extern "C" fn accept(fd: c_int, addr: *mut u8, len: *mut u32) -> c_int {
     }
     r
 }
+/// sendto and recvfrom as sendmsg and recvmsg, for a client whose datagrams go through a proxy.
+fn message(iov: &mut libc::iovec, addr: Option<(&mut libc::sockaddr_storage, u32)>) -> libc::msghdr {
+    let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+    (h.msg_iov, h.msg_iovlen) = (iov, 1);
+    if let Some((a, l)) = addr {
+        (h.msg_name, h.msg_namelen) = ((&raw mut *a).cast(), l);
+    }
+    h
+}
 extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize {
+    if let Some(r) = relay::login(fd, unsafe { std::slice::from_raw_parts(buf.cast(), if buf.is_null() { 0 } else { len }) }, msg_flags(flags)) {
+        return check_size(r);
+    }
+    if relay::on() {
+        return sendto(fd, buf, len, flags, std::ptr::null(), 0);
+    }
     if too_big(fd, len) {
-        return -1;
+        return check_size(-1);
     }
     check_size(unsafe { libc::send(fd, buf, len, msg_flags(flags)) })
 }
 extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
+    if relay::on() {
+        return recvfrom(fd, buf, len, flags, std::ptr::null_mut(), std::ptr::null_mut());
+    }
     check_size(unsafe { libc::recv(fd, buf, len, msg_flags(flags) & !libc::MSG_NOSIGNAL) })
 }
 extern "C" fn sendto(fd: c_int, buf: *const c_void, len: usize, flags: c_int, addr: *const u8, alen: u32) -> isize {
+    if relay::on() {
+        let (mut a, l) = to_linux_addr(addr, alen);
+        let mut iov = libc::iovec { iov_base: buf.cast_mut(), iov_len: len };
+        let h = message(&mut iov, (l > 0).then_some((&mut a, l)));
+        if let Some(r) = relay::send(fd, &h, msg_flags(flags), |n| !too_big(fd, n)) {
+            return check_size(r);
+        }
+    }
     if too_big(fd, len) {
-        return -1;
+        return check_size(-1);
     }
     if addr.is_null() {
         return check_size(unsafe { libc::sendto(fd, buf, len, msg_flags(flags), std::ptr::null(), 0) });
@@ -271,7 +304,15 @@ extern "C" fn sendto(fd: c_int, buf: *const c_void, len: usize, flags: c_int, ad
 extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: usize, flags: c_int, addr: *mut u8, alen: *mut u32) -> isize {
     let mut a: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut l = std::mem::size_of::<libc::sockaddr_storage>() as u32;
-    let r = check_size(unsafe { libc::recvfrom(fd, buf, len, msg_flags(flags) & !libc::MSG_NOSIGNAL, (&raw mut a).cast(), &mut l) });
+    let r = check_size(if relay::on() {
+        let mut iov = libc::iovec { iov_base: buf, iov_len: len };
+        let mut h = message(&mut iov, Some((&mut a, l)));
+        let r = relay::receive(fd, &mut h, msg_flags(flags) & !libc::MSG_NOSIGNAL);
+        l = h.msg_namelen;
+        r
+    } else {
+        unsafe { libc::recvfrom(fd, buf, len, msg_flags(flags) & !libc::MSG_NOSIGNAL, (&raw mut a).cast(), &mut l) }
+    });
     if r >= 0 && !addr.is_null() {
         to_mac_addr(&a, l, addr, alen);
     }
@@ -293,10 +334,6 @@ struct MacMsgHdr {
 extern "C" fn sendmsg(fd: c_int, m: *const MacMsgHdr, flags: c_int) -> isize {
     let m = unsafe { &*m };
     let (mut addr, alen) = if m.name.is_null() { (unsafe { std::mem::zeroed() }, 0) } else { to_linux_addr(m.name, m.namelen) };
-    let len: usize = (0..m.iovlen.max(0) as usize).map(|i| unsafe { (*m.iov.add(i)).iov_len }).sum();
-    if too_big(fd, len) {
-        return -1;
-    }
     let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
     if !m.name.is_null() {
         h.msg_name = (&raw mut addr).cast();
@@ -304,6 +341,13 @@ extern "C" fn sendmsg(fd: c_int, m: *const MacMsgHdr, flags: c_int) -> isize {
     }
     h.msg_iov = m.iov;
     h.msg_iovlen = m.iovlen.max(0) as _;
+    if let Some(r) = relay::send(fd, &h, msg_flags(flags), |n| !too_big(fd, n)) {
+        return check_size(r);
+    }
+    let len: usize = (0..m.iovlen.max(0) as usize).map(|i| unsafe { (*m.iov.add(i)).iov_len }).sum();
+    if too_big(fd, len) {
+        return check_size(-1);
+    }
     check_size(unsafe { libc::sendmsg(fd, &h, msg_flags(flags)) })
 }
 /// Linux control messages (SCM_TIMESTAMP, IP_TOS, IP_PKTINFO, ...) rewritten as Darwin ones:
@@ -395,7 +439,7 @@ extern "C" fn recvmsg(fd: c_int, m: *mut MacMsgHdr, flags: c_int) -> isize {
         h.msg_control = control.as_mut_ptr().cast();
         h.msg_controllen = size_of_val(&control);
     }
-    let r = check_size(unsafe { libc::recvmsg(fd, &mut h, msg_flags(flags) & !libc::MSG_NOSIGNAL) });
+    let r = check_size(relay::receive(fd, &mut h, msg_flags(flags) & !libc::MSG_NOSIGNAL));
     if r >= 0 {
         if !m.name.is_null() {
             to_mac_addr(&addr, h.msg_namelen, m.name, &mut m.namelen);
@@ -538,7 +582,7 @@ macro_rules! table {
 pub fn symbols() -> Vec<(&'static str, usize)> {
     table! {
         "_getaddrinfo" => getaddrinfo, "_freeaddrinfo" => freeaddrinfo, "_getnameinfo" => getnameinfo,
-        "_inet_ntop" => inet_ntop, "_inet_pton" => inet_pton, "_connect" => connect, "_bind" => bind,
+        "_inet_ntop" => inet_ntop, "_inet_pton" => inet_pton, "_connect" => connect, "_bind" => bind, "_close" => close,
         "_listen" => listen, "_accept" => accept, "_send" => send, "_recv" => recv, "_sendto" => sendto,
         "_sendmsg" => sendmsg, "_recvmsg" => recvmsg,
         "_recvfrom" => recvfrom, "_getsockname" => getsockname, "_getpeername" => getpeername,

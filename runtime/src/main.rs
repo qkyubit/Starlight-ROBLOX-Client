@@ -45,6 +45,8 @@ mod loader;
 mod objc;
 mod overlay;
 mod shims;
+#[path = "../../launcher/src/socks.rs"]
+mod socks;
 #[path = "../../launcher/src/vault.rs"]
 #[allow(dead_code)] // passwords are the launcher's business; the runtime gets the key
 mod vault;

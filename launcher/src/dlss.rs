@@ -43,7 +43,7 @@ pub fn fetch(dir: &std::path::Path, vendor: &str, base: &str, files: &[(&str, &s
         }
         progress(&format!("Downloading {name} from {vendor}"));
         let part = dir.join(format!("{name}.part"));
-        run(Command::new("curl").args(["-fL", "--retry", "3", "--max-time", "600", "-o"]).arg(&part).arg(format!("{base}/{path}")))?;
+        run(crate::proxy::curl()?.args(["-fL", "--retry", "3", "--max-time", "600", "-o"]).arg(&part).arg(format!("{base}/{path}")))?;
         if sha256(&part).as_deref() != Some(hash) {
             let _ = fs::remove_file(&part);
             return Err(format!("{name}: checksum mismatch (download corrupted or changed upstream)"));

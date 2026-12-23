@@ -16,7 +16,7 @@ pub fn roblox_installed() -> Option<String> {
 /// The newest Starlight release ("0.1.1"), read from where /releases/latest redirects (no GitHub API limits).
 pub fn starlight_latest() -> Result<String> {
     let url = format!("https://github.com/{REPO}/releases/latest");
-    let to = run(Command::new("curl").args(["-fsSIL", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", &url]))?;
+    let to = run(crate::proxy::curl()?.args(["-fsSIL", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", &url]))?;
     let tag = to.trim().rsplit('/').next().unwrap_or_default();
     let version = tag.strip_prefix('v').unwrap_or(tag);
     parse(version).map(|_| version.to_owned()).ok_or_else(|| format!("no release found at {url}"))
@@ -45,7 +45,7 @@ pub fn release_dir() -> Option<PathBuf> {
 pub fn update_starlight(version: &str) -> Result<Vec<String>> {
     let dir = release_dir().ok_or("this is a development build: update it with git")?;
     let mut cmd = Command::new("sh");
-    cmd.arg(dir.join("install.sh")).env("STARLIGHT_VERSION", version).stdin(Stdio::null());
+    cmd.arg(dir.join("install.sh")).env("STARLIGHT_VERSION", version).envs(crate::proxy::own_env()?).stdin(Stdio::null());
     // A session of its own has no controlling terminal, so the installer cannot stop to ask on one.
     unsafe { cmd.pre_exec(|| (libc::setsid() != -1).then_some(()).ok_or_else(std::io::Error::last_os_error)) };
     let out = cmd.output().map_err(|e| format!("cannot run the installer: {e}"))?;

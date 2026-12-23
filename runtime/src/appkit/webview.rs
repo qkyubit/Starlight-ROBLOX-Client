@@ -84,6 +84,9 @@ api! {
     webkit_web_view_evaluate_javascript: fn(G, *const c_char, isize, *const c_char, *const c_char, G, G, G);
     webkit_web_context_get_default: fn() -> G;
     webkit_web_context_new_ephemeral: fn() -> G;
+    webkit_web_context_set_network_proxy_settings: fn(G, c_int, G);
+    webkit_network_proxy_settings_new: fn(*const c_char, *const *const c_char) -> G;
+    webkit_network_proxy_settings_free: fn(G);
     webkit_web_context_get_cookie_manager: fn(G) -> G;
     webkit_web_view_new_with_context: fn(G) -> G;
     webkit_web_view_get_user_content_manager: fn(G) -> G;
@@ -287,19 +290,31 @@ struct Store {
     context: G,
     persistent: bool,
 }
+/// `STARLIGHT_PROXY`: the pages of this context load through it.
+unsafe fn proxied(api: &Api, context: G) -> G {
+    if let Ok(proxy) = std::env::var("STARLIGHT_PROXY") {
+        const CUSTOM: c_int = 2;
+        unsafe {
+            let settings = (api.webkit_network_proxy_settings_new)(c(&proxy).as_ptr(), std::ptr::null());
+            (api.webkit_web_context_set_network_proxy_settings)(context, CUSTOM, settings);
+            (api.webkit_network_proxy_settings_free)(settings);
+        }
+    }
+    context
+}
 extern "C" fn store_default(_cls: Id, _: Sel) -> Id {
     static DEFAULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *DEFAULT.get_or_init(|| {
         let o = new_of("WKWebsiteDataStore");
         unsafe { (*header(o)).refs.store(isize::MAX / 2, Relaxed) };
-        set_state(o, Store { context: api().map_or(std::ptr::null_mut(), |a| unsafe { (a.webkit_web_context_get_default)() }), persistent: true });
+        set_state(o, Store { context: api().map_or(std::ptr::null_mut(), |a| unsafe { proxied(a, (a.webkit_web_context_get_default)()) }), persistent: true });
         o
     })
 }
 /// ponytail: the context is never freed (Roblox makes one per rewarded-video page); free it with the store if that grows.
 extern "C" fn store_non_persistent(_cls: Id, _: Sel) -> Id {
     let o = new_of("WKWebsiteDataStore");
-    set_state(o, Store { context: api().map_or(std::ptr::null_mut(), |a| unsafe { (a.webkit_web_context_new_ephemeral)() }), persistent: false });
+    set_state(o, Store { context: api().map_or(std::ptr::null_mut(), |a| unsafe { proxied(a, (a.webkit_web_context_new_ephemeral)()) }), persistent: false });
     autorelease(o)
 }
 extern "C" fn store_is_persistent(this: Id, _: Sel) -> bool {

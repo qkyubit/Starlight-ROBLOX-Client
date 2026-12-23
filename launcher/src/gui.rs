@@ -566,11 +566,25 @@ fn editor(config: &Config) -> Value {
             set("region.rejoin_key", "Rejoin key", "Takes the rejoin offer while its toast shows.", "key"),
         ]),
     ];
+    let mut proxy = vec![choice(
+        "proxy.mode",
+        "Proxy",
+        "For Roblox's login, menus and downloads, and for Starlight's own downloads. From the next launch.",
+        &[("off", "Off"), ("desktop", "Follow desktop"), ("custom", "Own")],
+    )];
+    if config.proxy.mode == "custom" {
+        proxy.push(set("proxy.address", "Address", "Like socks5://127.0.0.1:1080 or http://user:password@host:8080. A password is saved as plain text.", "text"));
+    }
+    if config.proxy.mode != "off" {
+        proxy.push(set("proxy.game_traffic", "Game traffic too", "Off: games and voice connect directly, which is fastest. On needs a SOCKS5 proxy that carries UDP; with any other, games don't connect.", "bool"));
+        proxy.push(item("action:proxy".into(), "Try it", "Asks Roblox through the proxy.", "action", json!("Test")));
+    }
     let network = vec![
         group("Connection", vec![
             set("auto_mtu", "Use measured MTU", "Cap Roblox's packets to your connection's MTU (fewer lost packets on VPNs).", "bool"),
             measure,
         ]),
+        group("Proxy", proxy),
         group("Privacy", vec![
             set("block_telemetry", "Block telemetry", "Refuse Roblox's telemetry and analytics hosts.", "bool"),
         ]),
@@ -876,10 +890,10 @@ fn main_window(config: &Config) -> &'static Page {
                     },
                 });
             }
-            Some("action") if v["id"] == "action:mtu" => {
-                page.send(&json!({ "busy": "action:mtu" }));
+            Some("action") if v["id"] == "action:mtu" || v["id"] == "action:proxy" => {
+                page.send(&json!({ "busy": v["id"] }));
                 std::thread::spawn(move || {
-                    let result = mtu(&config, None).map(|m| format!("MTU {m}"));
+                    let result = if v["id"] == "action:mtu" { mtu(&config, None).map(|m| format!("MTU {m}")) } else { proxy::test(&config.proxy) };
                     on_main(move || APP.with(|a| if let Some(p) = a.borrow().main {
                         let c = load_config().unwrap_or_default();
                         match result {
@@ -904,6 +918,7 @@ fn main_window(config: &Config) -> &'static Page {
                 Ok(()) => page.send(&json!({ "state": state(&config), "notice": "Saved. Applies the next time Roblox starts." })),
                 Err(e) => page.send(&json!({ "error": e })),
             },
+            Some("preview-custom") => page.send(&json!({ "preview": customise::preview(&current_app(), v["slot"].as_str().unwrap_or_default()) })),
             Some("clear-custom") => match customise::clear(v["slot"].as_str().unwrap_or_default()) {
                 Ok(()) => page.send(&json!({ "state": state(&config) })),
                 Err(e) => page.send(&json!({ "error": e })),

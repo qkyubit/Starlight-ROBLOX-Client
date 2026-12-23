@@ -98,6 +98,8 @@ fn sdl_init() {
         // The launcher's starlight-roblox.desktop: desktops without window icons (GNOME) take name and icon from there.
         sdl::SDL_SetHint(c"SDL_APP_ID".as_ptr(), c"starlight-roblox".as_ptr());
         sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"wayland,x11".as_ptr());
+        // macOS keeps showing a locked pointer: the shift lock crosshair is one.
+        sdl::SDL_SetHint(c"SDL_MOUSE_RELATIVE_CURSOR_VISIBLE".as_ptr(), c"1".as_ptr());
         if !sdl::SDL_Init(sdl::INIT_VIDEO | sdl::INIT_GAMEPAD) {
             eprintln!("starlight-rt: SDL_Init: {}", sdl::error());
         }
@@ -775,6 +777,14 @@ extern "C" fn win_nil1(_this: Id, _: Sel, _a: usize) -> Id {
     0
 }
 extern "C" fn win_ignore1(_this: Id, _: Sel, _a: usize) {}
+/// How a view changes its pointer: it asks for this, and then adds its cursors again.
+extern "C" fn win_reset_cursor_rects(_this: Id, _: Sel, view: Id) {
+    msg0(view, sel("resetCursorRects"));
+}
+/// ponytail: the rect is ignored, because Roblox's view asks for the whole window; keep rects if a smaller view ever adds one.
+extern "C" fn view_add_cursor_rect(_this: Id, _: Sel, _rect: Rect, cursor: Id) {
+    msg0(cursor, sel("set"));
+}
 
 /// The window was resized to `f` (points): update frames, resize autoresizing views, notify.
 fn resized(this: Id, f: Rect) {
@@ -1657,6 +1667,13 @@ extern "C" fn cg_warp(p: Point) -> i32 {
         let from = std::mem::replace(&mut *MOUSE.lock().unwrap(), at);
         match LOCKED_AT.lock().unwrap().as_mut() {
             Some(l) => {
+                if (l.x - at.x).abs() >= 1.0 || (l.y - at.y).abs() >= 1.0 {
+                    // The pointer is visible there, and SDL does not move a locked one: let go, move, lock again.
+                    let window = w(key).sdl;
+                    unsafe { sdl::SDL_SetWindowRelativeMouseMode(window, false) };
+                    warp(key, at);
+                    unsafe { sdl::SDL_SetWindowRelativeMouseMode(window, true) };
+                }
                 *l = at;
                 let mut d = WARPED.lock().unwrap();
                 *d = Point { x: d.x + at.x - from.x, y: d.y + from.y - at.y };
@@ -1780,7 +1797,7 @@ pub fn install() {
             "setReleasedWhenClosed:" => win_ignore1, "setRestorable:" => win_ignore1, "setFrameAutosaveName:" => win_ignore1,
             "setCollectionBehavior:" => win_ignore1, "setLevel:" => win_ignore1, "setOpaque:" => win_ignore1,
             "setBackgroundColor:" => win_ignore1, "setHasShadow:" => win_ignore1, "setTitleVisibility:" => win_ignore1,
-            "setTitlebarAppearsTransparent:" => win_ignore1, "invalidateCursorRectsForView:" => win_ignore1,
+            "setTitlebarAppearsTransparent:" => win_ignore1, "invalidateCursorRectsForView:" => win_reset_cursor_rects,
             "setAnimationBehavior:" => win_ignore1, "setTabbingMode:" => win_ignore1, "setIgnoresMouseEvents:" => win_ignore1,
             "effectiveAppearance" => effective_appearance, "makeFirstResponder" => win_ignore, "disableCursorRects" => win_ignore, "enableCursorRects" => win_ignore,
         },
@@ -1806,7 +1823,8 @@ pub fn install() {
             "addTrackingArea:" => view_add_tracking, "addSubview:positioned:relativeTo:" => view_add_subview_positioned, "removeTrackingArea:" => view_remove_tracking,
             "trackingAreas" => view_tracking_areas, "hitTest:" => view_hit_test, "mouse:inRect:" => view_mouse_in_rect,
             "isFlipped" => resp_no, "isOpaque" => resp_yes, "setAllowedTouchTypes:" => win_ignore1, "setNeedsDisplay:" => win_ignore1, "display" => win_ignore,
-            "updateTrackingAreas" => win_ignore, "setAutoresizesSubviews:" => win_ignore1,
+            "updateTrackingAreas" => win_ignore, "resetCursorRects" => win_ignore, "discardCursorRects" => win_ignore,
+            "addCursorRect:cursor:" => view_add_cursor_rect, "setAutoresizesSubviews:" => win_ignore1,
             "setPostsFrameChangedNotifications:" => win_ignore1, "setLayer:" => view_set_layer, "layer" => view_layer,
             "lockFocus" => win_ignore, "unlockFocus" => win_ignore, "viewDidMoveToWindow" => win_ignore,
             "setTranslatesAutoresizingMaskIntoConstraints:" => win_ignore1, "effectiveAppearance" => effective_appearance,

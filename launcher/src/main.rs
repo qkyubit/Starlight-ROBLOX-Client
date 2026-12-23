@@ -9,8 +9,10 @@ mod dlss;
 mod effects;
 mod gui;
 mod profiles;
+mod proxy;
 mod servers;
 mod session;
+mod socks;
 mod update;
 mod vault;
 mod xess;
@@ -108,7 +110,7 @@ font = "default"
 font_scope = "ui"
 # The default sky (games with their own sky keep it): "default", "classic" or "custom".
 sky = "default"
-# "default" or "custom" (your edited cursor images); system_cursor shows the desktop's pointer instead.
+# "default" or "custom" (your edited cursor images); system_cursor shows the desktop's pointer instead of Roblox's own.
 cursors = "default"
 system_cursor = false
 
@@ -167,6 +169,15 @@ country = ""
 rejoin_key = "F8"
 geoip_url = "https://ipinfo.io/{ip}/json"
 
+# A proxy for Roblox's web traffic (login, menus, downloads) and Starlight's own downloads.
+[proxy]
+# "off", "desktop" (follow the desktop's proxy settings) or "custom" (the address below)
+mode = "off"
+# "socks5://127.0.0.1:1080", "http://user:password@host:8080" (a password is kept here as plain text)
+address = ""
+# Game and voice traffic too. Only a SOCKS5 proxy that carries UDP can do that; with any other, games cannot connect.
+game_traffic = false
+
 # Discord Rich Presence: the game you play on your Discord profile (needs Discord running).
 [discord]
 enabled = true
@@ -221,6 +232,7 @@ struct Config {
     effects: effects::EffectsConfig,
     overlay: OverlayConfig,
     region: RegionConfig,
+    proxy: proxy::ProxyConfig,
     discord: DiscordConfig,
     window: WindowConfig,
     launcher: LauncherConfig,
@@ -388,6 +400,7 @@ impl Default for Config {
             effects: effects::EffectsConfig::default(),
             overlay: OverlayConfig::default(),
             region: RegionConfig::default(),
+            proxy: Default::default(),
             discord: DiscordConfig::default(),
             window: WindowConfig::default(),
             launcher: LauncherConfig::default(),
@@ -403,6 +416,8 @@ enum Kind {
     Number(f64, f64),
     Whole(u64),
     Text,
+    /// A proxy's address, or nothing.
+    Proxy,
 }
 /// Settings the GUI may change.
 const SETTINGS: &[(&str, Kind)] = &[
@@ -439,6 +454,9 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("region.toast", Kind::Bool),
     ("region.country", Kind::Text),
     ("region.rejoin_key", Kind::Text),
+    ("proxy.mode", Kind::Choice(&["off", "desktop", "custom"])),
+    ("proxy.address", Kind::Proxy),
+    ("proxy.game_traffic", Kind::Bool),
     ("discord.enabled", Kind::Bool),
     ("discord.application_id", Kind::Text),
     ("discord.buttons", Kind::Choice(&["game", "game_and_server", "none"])),
@@ -491,6 +509,9 @@ fn settings_json(config: &Config) -> serde_json::Map<String, Value> {
         ("region.toast", Value::from(r.toast)),
         ("region.country", Value::from(r.country.as_str())),
         ("region.rejoin_key", Value::from(r.rejoin_key.as_str())),
+        ("proxy.mode", Value::from(config.proxy.mode.as_str())),
+        ("proxy.address", Value::from(config.proxy.address.as_str())),
+        ("proxy.game_traffic", Value::from(config.proxy.game_traffic)),
         ("discord.enabled", Value::from(d.enabled)),
         ("discord.application_id", Value::from(d.application_id.as_str())),
         ("discord.buttons", Value::from(d.buttons.as_str())),
@@ -519,6 +540,8 @@ fn set_setting(key: &str, value: &Value) -> Result<Config> {
         (Kind::Number(lo, hi), Value::Number(n)) if n.as_f64().is_some_and(|f| (*lo..=*hi).contains(&f)) => toml_edit::value(n.as_f64().unwrap_or(0.0)),
         (Kind::Whole(hi), Value::Number(n)) if n.as_f64().is_some_and(|f| f.fract() == 0.0 && (0.0..=*hi as f64).contains(&f)) => toml_edit::value(n.as_f64().unwrap_or(0.0) as i64),
         (Kind::Text, Value::String(s)) => toml_edit::value(s.as_str()),
+        (Kind::Proxy, Value::String(s)) if s.is_empty() => toml_edit::value(""),
+        (Kind::Proxy, Value::String(s)) => toml_edit::value(proxy::normal(s)?),
         _ => return Err(format!("{key}: bad value {value}")),
     };
     edit_config(key, Some(item))
@@ -615,7 +638,8 @@ fn load_config() -> Result<Config> {
     }
     keep(DEFAULTS, DEFAULT_CONFIG);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config: Config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    proxy::remember(&config.proxy);
     keep(LAST_WORKING, &text);
     Ok(config)
 }
@@ -629,7 +653,7 @@ fn run(cmd: &mut Command) -> Result<String> {
 }
 
 fn fetch(url: &str) -> Result<String> {
-    run(Command::new("curl").args(["-fsSL", "--max-time", "20", url]))
+    run(proxy::curl()?.args(["-fsSL", "--max-time", "20", url]))
 }
 
 /// Latest MacPlayer version. Falls back to the CDN's own file when roblox.com is unreachable.
@@ -659,7 +683,7 @@ fn install(config: &Config) -> Result<()> {
         fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
         println!("downloading Roblox {version}");
         let url = format!("{CDN}/{version}-RobloxPlayer.zip");
-        let status = Command::new("curl").args(["-fL#", "--retry", "3", "-o"]).arg(&zip).arg(&url).status();
+        let status = proxy::curl()?.args(["-fL#", "--retry", "3", "-o"]).arg(&zip).arg(&url).status();
         if !status.is_ok_and(|s| s.success()) {
             return Err(format!("download of {url} failed"));
         }
@@ -691,8 +715,13 @@ fn install(config: &Config) -> Result<()> {
     write_flags(config, &BTreeMap::new())
 }
 
-/// Roblox's FastFlag allowlist (cached for when roblox.com is unreachable).
+/// Roblox's FastFlag allowlist (cached for when roblox.com is unreachable). Downloaded once per process: the window
+/// asks at every change of a setting, and it is a large file.
 fn allowlist() -> Option<Vec<String>> {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if let Some(list) = LIST.get() {
+        return Some(list.clone());
+    }
     let cache = cache_dir().join("allowlist.json");
     let fresh = fetch(SETTINGS_URL).ok().and_then(|settings| {
         let settings: Value = serde_json::from_str(&settings).ok()?;
@@ -706,7 +735,8 @@ fn allowlist() -> Option<Vec<String>> {
         let _ = fs::write(&cache, serde_json::to_string(&names).ok()?);
         Some(names)
     });
-    fresh.or_else(|| serde_json::from_str(&fs::read_to_string(&cache).ok()?).ok())
+    let list = fresh.or_else(|| serde_json::from_str(&fs::read_to_string(&cache).ok()?).ok())?;
+    Some(LIST.get_or_init(|| list).clone())
 }
 
 fn flag_string(v: &Value) -> String {
@@ -836,9 +866,6 @@ fn runtime_env(config: &Config) -> BTreeMap<String, String> {
     }
     if !a.microphone {
         env.insert("STARLIGHT_NO_MIC".into(), "1".into());
-    }
-    if config.customise.system_cursor {
-        env.insert("STARLIGHT_SYSTEM_CURSOR".into(), "1".into());
     }
     let u = &config.upscaling;
     let scale = match u.render_scale.as_str() {
@@ -1336,7 +1363,8 @@ fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, logi
     customise::build(&config.customise, &current_app(), progress)?;
     progress("Launching the client", &format!("{} with {}", runtime_binary().display(), current_app().display()));
     let mut cmd = Command::new(runtime_binary());
-    cmd.arg(current_app().join(BINARY_IN_APP)).envs(runtime_env(config));
+    let env = runtime_env(config);
+    cmd.arg(current_app().join(BINARY_IN_APP)).envs(proxy::game_env(&config.proxy, &env["STARLIGHT_BLOCK_HOSTS"])?).envs(env);
     let home = guest_home(config);
     cmd.env("STARLIGHT_WEB_DATA", profiles::web_data(&home, login.key.is_some())?);
     cmd.env("STARLIGHT_HOME", home).env("STARLIGHT_LOGIN", &login.home);

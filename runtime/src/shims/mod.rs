@@ -11,6 +11,7 @@ pub mod iokit;
 pub mod kqueue;
 pub mod locale;
 pub mod net;
+pub mod relay;
 pub mod signal;
 pub mod posix;
 pub mod mach;
@@ -88,7 +89,7 @@ const PASSTHROUGH: &[&str] = &[
     "setvbuf", "getenv", "setenv", "time", "difftime", "clock", "gmtime", "gmtime_r",
     "localtime", "localtime_r", "mktime", "timegm", "strftime", "localeconv",
     // files and time whose errors are all <= 34
-    "close", "lseek", "access", "getcwd", "chdir", "mkdir", "unlink", "mprotect", "munmap",
+    "lseek", "access", "getcwd", "chdir", "mkdir", "unlink", "mprotect", "munmap",
     "setsid", "utime", "gettimeofday", "nanosleep", "usleep", "gethostname", "isatty", "remove",
     "symlink", "link", "truncate", "ftruncate", "fchmod", "realpath", "select", "poll", "aligned_alloc", "if_nametoindex", "if_indextoname",
     // wide characters (wchar_t is 32-bit on both) and the rest of stdio
