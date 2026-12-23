@@ -218,7 +218,7 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>)
     let textures: Vec<Id> = if paced { (0..drawables).map(|_| pacer::picture(pf, extent.width, extent.height)).collect() } else { images.iter().map(|&image| {
         let mut t = Texture { image, view: 0, mem: 0, format: pf, vk_format: vkf, ty: 2,
                               width: extent.width, height: extent.height, depth: 1, mips: 1, layers: 1, samples: 1, usage: 4,
-                              aspect: 1, borrowed: true, storage: 2, virt: None };
+                              aspect: 1, borrowed: true, host_copy: false, storage: 2, virt: None };
         t.view = make_view(g, &t, t.format, 2, (0, 1), (0, 1));
         let obj = new_of("StarlightMTLTexture");
         set_state(obj, t);

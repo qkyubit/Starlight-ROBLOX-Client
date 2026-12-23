@@ -346,6 +346,12 @@ impl Gpu {
     pub fn vram(&self) -> u64 {
         self.mem.memory_heaps[..self.mem.memory_heap_count as usize].iter().filter(|h| h.flags & 1 != 0).map(|h| h.size).max().unwrap_or(4 << 30)
     }
+    /// Whether an image with these memory types can lie in the GPU's main memory. The CPU can write into it directly (host
+    /// image copy) only where it can reach that memory, which the driver says per image: no type at all, it seems, on a GTX 1050 Ti
+    /// (crash report, 2026-12-23), only a window of about 256 MB on NVIDIA cards without Resizable BAR.
+    pub fn in_main_memory(&self, bits: u32) -> bool {
+        in_main_memory(&self.mem, bits)
+    }
     pub fn is_host_visible(&self, bits: u32, want: u32, fallback: u32) -> bool {
         self.mem.memory_types[self.memory_type(bits, want, fallback) as usize].property_flags & MEMORY_HOST_VISIBLE != 0
     }
@@ -541,6 +547,12 @@ fn completion_thread() {
     }
 }
 
+fn in_main_memory(mem: &PhysicalDeviceMemoryProperties, bits: u32) -> bool {
+    let main = mem.memory_heaps[..mem.memory_heap_count as usize].iter().filter(|h| h.flags & 1 != 0).map(|h| h.size).max();
+    mem.memory_types[..mem.memory_type_count as usize].iter().enumerate()
+        .any(|(i, t)| bits & (1 << i) != 0 && Some(mem.memory_heaps[t.heap_index as usize].size) == main)
+}
+
 pub const MEMORY_DEVICE_LOCAL: u32 = 1;
 pub const MEMORY_HOST_VISIBLE: u32 = 2;
 pub const MEMORY_HOST_COHERENT: u32 = 4;
@@ -563,5 +575,25 @@ mod tests {
         let list = [("iGPU".to_owned(), false, 1), ("Card".to_owned(), true, 2), ("Card (2)".to_owned(), true, 3)];
         assert_eq!(["", "iGPU", "Card (2)", "gone"].map(|c| super::pick(&list, c)), [Some(2), Some(1), Some(3), Some(2)]);
         assert_eq!((super::pick(&list[..1], ""), super::pick(&[], "Card")), (Some(1), None));
+    }
+
+    #[test]
+    fn host_copy_only_in_main_memory() {
+        // Types as NVIDIA lists them: neither, video memory, RAM, cached RAM, video memory the CPU reaches (in heap `window`).
+        let layout = |heaps: &[(u64, u32)], window: u32| {
+            let mut m = super::PhysicalDeviceMemoryProperties { memory_type_count: 5, memory_heap_count: heaps.len() as u32, ..unsafe { std::mem::zeroed() } };
+            for (i, &(size, flags)) in heaps.iter().enumerate() {
+                m.memory_heaps[i] = super::MemoryHeap { size, flags };
+            }
+            for (i, (property_flags, heap_index)) in [(0, 1), (1, 0), (6, 1), (14, 1), (7, window)].into_iter().enumerate() {
+                m.memory_types[i] = super::MemoryType { property_flags, heap_index };
+            }
+            m
+        };
+        let small = layout(&[(4 << 30, 1), (16 << 30, 0), (246 << 20, 1)], 2);
+        let resizable = layout(&[(16 << 30, 1), (12 << 30, 0)], 0);
+        let ok = super::in_main_memory;
+        assert_eq!([ok(&small, 0), ok(&small, 1 << 4), ok(&small, 1 << 2), ok(&small, 1 << 1)], [false, false, false, true]);
+        assert_eq!([ok(&resizable, 0), ok(&resizable, 1 << 4)], [false, true]);
     }
 }

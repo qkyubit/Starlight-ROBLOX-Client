@@ -440,6 +440,8 @@ pub struct Texture {
     pub aspect: u32,
     /// Swapchain image: owned by the swapchain.
     pub borrowed: bool,
+    /// The CPU writes into it directly (host image copy), without a staging buffer.
+    pub host_copy: bool,
     pub storage: u64,
     /// Size Roblox asked for when `vres` made it smaller (Roblox keeps seeing this one).
     pub virt: Option<(u32, u32)>,
@@ -528,33 +530,44 @@ pub extern "C" fn dev_new_texture(device: Id, _: Sel, desc: Id) -> Id {
     if usage_mtl & 2 != 0 && samples == 1 && !depth {
         usage |= 0x8; // storage
     }
-    let host_copy = g.host_image_copy && samples == 1;
-    if host_copy {
-        usage |= 0x400000; // VK_IMAGE_USAGE_HOST_TRANSFER_BIT
-    }
-    let ici = ImageCreateInfo {
-        flags: if cube { 0x10 } else { 0 } | 0x8, // cube compatible | mutable format (views with other formats)
-        image_type,
-        format: vkf,
-        extent: Extent3D { width: w, height: h, depth: dep },
-        mip_levels: mips,
-        array_layers: layers,
-        samples,
-        usage,
-        ..Default::default()
+    let create = |usage: u32| {
+        let ici = ImageCreateInfo {
+            flags: if cube { 0x10 } else { 0 } | 0x8, // cube compatible | mutable format (views with other formats)
+            image_type,
+            format: vkf,
+            extent: Extent3D { width: w, height: h, depth: dep },
+            mip_levels: mips,
+            array_layers: layers,
+            samples,
+            usage,
+            ..Default::default()
+        };
+        let mut image = 0;
+        let r = call!(g.f, create_image(g.device, &ici, gpu::null(), &mut image));
+        let mut req: MemoryRequirements = unsafe { std::mem::zeroed() };
+        if r == 0 {
+            call!(g.f, get_image_memory_requirements(g.device, image, &mut req));
+        }
+        (r, image, req)
     };
-    let mut image = 0;
-    let r = call!(g.f, create_image(g.device, &ici, gpu::null(), &mut image));
+    // With VK_IMAGE_USAGE_HOST_TRANSFER_BIT first, if the image can still lie in the GPU's main memory then.
+    let direct = (g.host_image_copy && samples == 1).then(|| create(usage | 0x400000)).filter(|&(r, image, ref req)| {
+        let fits = r == 0 && g.in_main_memory(req.memory_type_bits);
+        if r == 0 && !fits {
+            call!(g.f, destroy_image(g.device, image, gpu::null()));
+        }
+        fits
+    });
+    let host_copy = direct.is_some();
+    let (r, image, req) = direct.unwrap_or_else(|| create(usage));
     if r != 0 {
         eprintln!("starlight-rt: Metal: vkCreateImage {w}x{h}x{dep} format {format} usage {usage:#x} failed ({})", r as i32);
         return 0;
     }
-    let mut req: MemoryRequirements = unsafe { std::mem::zeroed() };
-    call!(g.f, get_image_memory_requirements(g.device, image, &mut req));
     let mem = g.allocate(&req, gpu::MEMORY_DEVICE_LOCAL, 0);
     call!(g.f, bind_image_memory(g.device, image, mem, 0));
     let mut t = Texture { image, view: 0, mem, format, vk_format: vkf, ty, width: w, height: h, depth: dep, mips, layers,
-                          samples, usage: usage_mtl, aspect: format::aspect(format), borrowed: false,
+                          samples, usage: usage_mtl, aspect: format::aspect(format), borrowed: false, host_copy,
                           storage: d.u("storageMode"), virt: virt.map(|v| v.1) };
     t.view = make_view(g, &t, format, ty, (0, mips), (0, layers));
     super::encode::initial_layout(g, &t, host_copy);

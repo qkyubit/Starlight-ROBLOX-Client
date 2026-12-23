@@ -37,7 +37,7 @@ pub fn begin(g: &Gpu, cmd: usize) {
     call!(g.f, begin_command_buffer(cmd, &bi));
 }
 
-/// Records `f`, submits it and waits (texture creation/upload when host image copy is unavailable).
+/// Records `f`, submits it and waits.
 pub fn immediate(g: &Gpu, f: impl FnOnce(usize)) {
     let p = take_pool(g);
     begin(g, p.1);
@@ -46,6 +46,15 @@ pub fn immediate(g: &Gpu, f: impl FnOnce(usize)) {
     let v = g.submit(&[p.1], &[], &[]);
     g.wait(v);
     give_pool(g, p);
+}
+/// `immediate` without the wait (textures without host image copy): what is submitted later runs after it.
+fn queued(g: &Gpu, f: impl FnOnce(usize)) {
+    let p = take_pool(g);
+    begin(g, p.1);
+    f(p.1);
+    call!(g.f, end_command_buffer(p.1));
+    let v = g.submit(&[p.1], &[], &[]);
+    g.after(v, Box::new(move || give_pool(gpu(), p)));
 }
 
 pub fn global_barrier(g: &Gpu, cmd: usize) {
@@ -93,7 +102,7 @@ pub fn initial_layout(g: &Gpu, t: &Texture, host: bool) {
         };
         gpu::check("vkTransitionImageLayoutEXT", call!(g.f, transition_image_layout_ext(g.device, 1, &ti))).unwrap();
     } else {
-        immediate(g, |cmd| image_barrier(g, cmd, t.image, aspect, 0, GENERAL));
+        queued(g, |cmd| image_barrier(g, cmd, t.image, aspect, 0, GENERAL));
     }
 }
 
@@ -121,7 +130,7 @@ fn copy_region(t: &Texture, r: Region, level: u32, slice: u32, bpr: u64, bpi: u6
 /// replaceRegion: synchronous CPU write into the texture.
 pub fn upload(g: &Gpu, t: &Texture, r: Region, level: u32, slice: u32, bytes: *const u8, bpr: u64, bpi: u64) {
     let (row, rows, sub, off, ext) = copy_region(t, r, level, slice, bpr, bpi);
-    if g.host_image_copy && t.samples == 1 {
+    if t.host_copy {
         let region = MemoryToImageCopy { p_host_pointer: bytes.cast(), memory_row_length: row, memory_image_height: rows,
                                          image_subresource: sub, image_offset: off, image_extent: ext, ..Default::default() };
         let ci = CopyMemoryToImageInfo { dst_image: t.image, dst_image_layout: GENERAL, region_count: 1, p_regions: &region, ..Default::default() };
@@ -136,7 +145,11 @@ pub fn upload(g: &Gpu, t: &Texture, r: Region, level: u32, slice: u32, bytes: *c
     let staging = objects::make_buffer(g, rows_total as u64, 0x1, true);
     unsafe { std::ptr::copy_nonoverlapping(bytes, staging.ptr, rows_total) };
     let region = BufferImageCopy { buffer_offset: 0, buffer_row_length: row, buffer_image_height: rows, image_subresource: sub, image_offset: off, image_extent: ext };
-    immediate(g, |cmd| call!(g.f, cmd_copy_buffer_to_image(cmd, staging.buf, t.image, GENERAL, 1, &region)));
+    queued(g, |cmd| {
+        image_barrier(g, cmd, t.image, t.aspect, GENERAL, GENERAL);
+        call!(g.f, cmd_copy_buffer_to_image(cmd, staging.buf, t.image, GENERAL, 1, &region));
+        image_barrier(g, cmd, t.image, t.aspect, GENERAL, GENERAL);
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
