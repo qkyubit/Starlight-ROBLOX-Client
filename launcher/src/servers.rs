@@ -2,7 +2,7 @@
 //! service (`[region] geoip_url`, ipinfo.io by default; it receives each server's IP, accepted by the user), and a
 //! history of joined servers for the Servers page. Lookups are cached in the data folder.
 
-use crate::{data_dir, fetch};
+use crate::{data_dir, fetch, profiles};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +12,8 @@ use std::io::Write;
 pub struct Place {
     pub name: String,
     pub icon: String,
+    /// The game this place belongs to (0: unknown).
+    pub universe: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,19 +47,24 @@ fn store(name: &str, key: &str, value: Value) {
 /// The place's game name and icon URL (cached; fetched once per place).
 pub fn place(place: u64) -> Option<Place> {
     let key = place.to_string();
-    let from = |v: &Value| Place { name: v["name"].as_str().unwrap_or_default().into(), icon: v["icon"].as_str().unwrap_or_default().into() };
-    if let Some(v) = cache("places.json").get(&key) {
-        return Some(from(v));
+    let from = |v: &Value| Place { name: v["name"].as_str().unwrap_or_default().into(), icon: v["icon"].as_str().unwrap_or_default().into(), universe: v["universe"].as_u64().unwrap_or(0) };
+    let known = cache("places.json").get(&key).map(from);
+    if known.as_ref().is_some_and(|p| p.universe != 0) {
+        return known;
     }
+    lookup(place).map(|v| {
+        store("places.json", &key, v.clone());
+        from(&v)
+    }).or(known) // up to 0.2.0 the game's number was not kept
+}
+fn lookup(place: u64) -> Option<Value> {
     let json = |url: &str| fetch(url).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let universe = json(&format!("https://apis.roblox.com/universes/v1/places/{place}/universe"))?["universeId"].as_u64()?;
     let name = json(&format!("https://games.roblox.com/v1/games?universeIds={universe}"))?["data"][0]["name"].as_str()?.to_owned();
     let icon = json(&format!("https://thumbnails.roblox.com/v1/games/icons?universeIds={universe}&returnPolicy=PlaceHolder&size=512x512&format=Png&isCircular=false"))
         .and_then(|v| v["data"][0]["imageUrl"].as_str().map(str::to_owned))
         .unwrap_or_default();
-    let v = json!({ "name": name, "icon": icon });
-    store("places.json", &key, v.clone());
-    Some(from(&v))
+    Some(json!({ "name": name, "icon": icon, "universe": universe }))
 }
 
 /// The location of `ip` from the geo-IP service (`url` with `{ip}`), cached per IP.
@@ -84,15 +91,15 @@ pub fn record(place: u64, name: &str, job: &str, ip: &str, geo: Option<&Geo>) {
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let line = json!({ "time": time, "place": place, "name": name, "job": job, "ip": ip,
                        "location": geo.map(Geo::short).unwrap_or_default(), "country": geo.map(|g| g.country.clone()).unwrap_or_default() });
-    let _ = fs::create_dir_all(data_dir());
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(data_dir().join("servers.jsonl")) {
+    let _ = fs::create_dir_all(profiles::dir());
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(profiles::dir().join("servers.jsonl")) {
         let _ = writeln!(f, "{line}");
     }
 }
 
 /// The last `n` joined servers, newest first.
 pub fn recent(n: usize) -> Vec<Value> {
-    let text = fs::read_to_string(data_dir().join("servers.jsonl")).unwrap_or_default();
+    let text = fs::read_to_string(profiles::dir().join("servers.jsonl")).unwrap_or_default();
     text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(n).collect()
 }
 

@@ -373,8 +373,12 @@ fn cpu_brand() -> String {
         .unwrap_or_else(|| "Intel(R) Core(TM) CPU".into())
 }
 
-fn ncpu() -> i32 {
-    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as i32 }
+/// The processors Roblox is told about: the machine's, or as many as the launcher lets it use (`STARLIGHT_CPUS`; it also sets the
+/// affinity). Not read from the affinity itself: GameMode changes that while we start.
+pub fn ncpu() -> i32 {
+    static N: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let limit = || std::env::var("STARLIGHT_CPUS").ok().and_then(|v| v.parse().ok()).filter(|&n: &i32| n > 0);
+    *N.get_or_init(|| limit().unwrap_or(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as i32 }))
 }
 
 fn memsize() -> i64 {
@@ -661,8 +665,7 @@ extern "C" fn sysconf(name: c_int) -> libc::c_long {
         4 => libc::_SC_NGROUPS_MAX,
         5 => libc::_SC_OPEN_MAX,
         29 => libc::_SC_PAGESIZE,
-        57 => libc::_SC_NPROCESSORS_CONF,
-        58 => libc::_SC_NPROCESSORS_ONLN,
+        57 | 58 => return ncpu() as libc::c_long, // _SC_NPROCESSORS_CONF, _ONLN
         200 => libc::_SC_PHYS_PAGES,
         _ => {
             unsafe { *libc::__errno_location() = 22 };

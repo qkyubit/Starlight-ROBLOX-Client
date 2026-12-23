@@ -69,7 +69,7 @@ extern "C" fn notification_port_create(_port: u32) -> usize {
 /// 64 MB, which cut its texture budget and graphics features on a 16 GB GPU.
 pub const DISPLAY_SERVICE: u32 = 0x5354_4c44;
 
-/// Video memory in bytes: STARLIGHT_VRAM_MB, else what the driver reports (NVIDIA's
+/// Video memory in bytes: STARLIGHT_VRAM_MB, else with Metal that of the GPU in use, else what the driver reports (NVIDIA's
 /// GL_NVX_gpu_memory_info on the current context; amdgpu's sysfs total), else 4 GiB.
 pub fn vram_bytes() -> i64 {
     static FOUND: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -78,6 +78,9 @@ pub fn vram_bytes() -> i64 {
     }
     if let Some(mb) = std::env::var("STARLIGHT_VRAM_MB").ok().and_then(|v| v.parse::<i64>().ok()).filter(|&v| v > 0) {
         return *FOUND.get_or_init(|| mb << 20);
+    }
+    if crate::metal::enabled() {
+        return *FOUND.get_or_init(|| crate::metal::gpu::gpu().vram() as i64);
     }
     // GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, in KiB; needs a current context (Roblox asks
     // right after creating its own). glGetError clears the error if the extension is absent.

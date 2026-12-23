@@ -9,7 +9,7 @@ pub mod framegen;
 pub mod fsr3;
 mod fsr3gen;
 pub mod motion;
-mod gpu;
+pub mod gpu;
 mod layer;
 mod objects;
 mod overlay;

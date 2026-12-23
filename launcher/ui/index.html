@@ -11,7 +11,7 @@
 
   <div class="titlebar">
     <img class="logo" src="data:image/svg+xml;base64,/*ICON*/" alt="">
-    <span class="title">Starlight</span>
+    <span class="title">Starlight<span id="who"></span></span>
     <div class="spacer" data-drag></div>
     <button class="winbtn" data-cmd="minimize" title="Minimise"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
     <button class="winbtn" data-cmd="maximize" title="Maximise"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg></button>
@@ -45,6 +45,7 @@
           </div>
           <div class="error" id="error"></div>
         </div>
+        <div id="profiles"></div>
       </section>
 
       <section id="mods">
@@ -127,7 +128,7 @@
         <h1>Effects</h1>
         <p class="lead">Change how games look. While Roblox runs, it follows the sliders as you move them. Move a slider on a
           preset, or with effects off, and Starlight makes a profile of your own that you can name.</p>
-        <div class="banner" id="fx-gl">Effects need the Metal renderer. Choose it in Settings → Game.</div>
+        <div class="banner" id="fx-gl">Effects need the Metal renderer. Choose it in Settings → Graphics.</div>
         <h2>Profile</h2>
         <div class="card" id="fx-profile">
           <div class="chips" id="fx-chips"></div>
@@ -144,20 +145,31 @@
       </section>
 
       <section id="settings">
-        <h1>Settings</h1>
+        <div class="page-head">
+          <h1>Settings</h1>
+          <input type="search" id="search" placeholder="Search settings" title="Ctrl+F" spellcheck="false">
+        </div>
         <div class="tabs">
-          <button data-tab="starlight" class="on">Starlight</button>
+          <button data-tab="general" class="on">General</button>
+          <button data-tab="graphics">Graphics</button>
+          <button data-tab="overlay">Overlay</button>
+          <button data-tab="network">Network</button>
+          <button data-tab="sound">Sound</button>
           <button data-tab="roblox">Roblox</button>
           <button data-tab="flags">FastFlags</button>
           <button data-tab="appearance">Appearance</button>
         </div>
-        <div class="tab on" id="tab-starlight"></div>
+        <div class="card empty" id="no-match" hidden>No setting matches.</div>
+        <div class="tab on" id="tab-general"></div>
+        <div class="tab" id="tab-graphics"></div>
+        <div class="tab" id="tab-overlay"></div>
+        <div class="tab" id="tab-network"></div>
+        <div class="tab" id="tab-sound"></div>
         <div class="tab" id="tab-roblox">
           <p class="lead">Roblox's own settings, including ones its menu hides. Pin a setting to re-apply it at every
             launch, so in-game changes don't stick.</p>
           <div class="banner" id="roblox-running">Roblox is running. It rewrites these settings when it exits, so
             editing waits until it has closed.</div>
-          <input type="text" class="filter" id="roblox-filter" placeholder="Filter settings" spellcheck="false">
           <div id="roblox-groups"></div>
         </div>
         <div class="tab" id="tab-flags">
@@ -166,6 +178,7 @@
           <div id="flag-groups"></div>
         </div>
         <div class="tab" id="tab-appearance">
+          <h2>Launcher</h2>
           <div class="card">
             <div class="setting">
               <div class="label">Eye candy<small>Animations, star field, blur and glow. Off makes the launcher lighter.</small></div>
@@ -201,6 +214,15 @@
   </div>
 
   <div class="toast" id="toast"></div>
+
+  <div class="modal" id="dialog">
+    <form class="dialog small">
+      <div class="dialog-head" id="dialog-head"></div>
+      <p id="dialog-text"></p>
+      <div id="dialog-fields"></div>
+      <div class="row end"><button type="button" class="btn" id="dialog-cancel">Cancel</button><button class="btn primary" id="dialog-ok"></button></div>
+    </form>
+  </div>
 
   <div class="modal" id="cursor-editor">
     <div class="dialog">
@@ -241,6 +263,8 @@
       <div class="status" id="load-status">Loading…</div>
       <div class="bar"></div>
       <div class="log" id="load-log"></div>
+      <form class="ask" id="load-ask"></form>
+      <div class="buttons" id="load-buttons"></div>
     </div>
   </div>
 </div>
@@ -258,6 +282,7 @@ window.starlight = {
     if (m.maximized !== undefined) document.body.classList.toggle('maximized', m.maximized);
     if (m.progress) progress(m.progress);
     if (m.css !== undefined) $('#custom').textContent = m.css;
+    for (const c in m.look || {}) document.body.classList.toggle(c, m.look[c]);
     if (m.error) { $('#error').textContent = m.error; setTimeout(() => $('#error').textContent = '', 6000); toast(m.error, true); }
     if (m.notice) toast(m.notice);
     if (m.saved) toast('Saved');
@@ -291,7 +316,7 @@ function control(it, locked) {
   if (it.raw && it.desc) small.textContent += ` (${it.raw})`;
   label.append(small); row.append(label);
   const typed = it.id.startsWith('set:');            // Starlight settings take JSON values; Roblox's take text
-  const edit = value => send('edit', { id: it.id, value });
+  const edit = it.edit || (value => send('edit', { id: it.id, value }));
   let input;
   if (it.kind === 'bool') {
     input = document.createElement('button'); input.className = 'switch';
@@ -318,6 +343,9 @@ function control(it, locked) {
       };
       document.addEventListener('keydown', grab, true);
     };
+  } else if (it.kind === 'buttons') {
+    input = document.createElement('div'); input.className = 'presets';
+    for (const [l, f] of it.buttons) { const b = document.createElement('button'); b.className = 'btn small'; b.textContent = l; b.onclick = f; input.append(b); }
   } else if (it.kind === 'action') {
     input = document.createElement('button'); input.className = 'btn'; input.textContent = it.value; input.onclick = () => send('action', { id: it.id });
   } else if (it.kind === 'number' && it.percent) {
@@ -333,6 +361,11 @@ function control(it, locked) {
       if (it.id.startsWith('flag:') && v === '') return edit(null);
       edit(typed ? (it.kind === 'number' ? Number(v) : v) : v);
     };
+    if (it.presets) {
+      const field = input, box = document.createElement('div'); box.className = 'segmented';
+      for (const v of it.presets) { const b = document.createElement('button'); b.textContent = v; b.classList.toggle('on', v === it.value); b.onclick = () => edit(v); box.append(b); }
+      input = document.createElement('div'); input.className = 'presets'; input.append(box, field);
+    }
   }
   if (locked && input.tagName !== 'DIV') input.disabled = true;
   if (locked) row.classList.add('locked');
@@ -347,23 +380,41 @@ function control(it, locked) {
   }
   return row;
 }
-function groups(target, list, locked, filter) {
+function groups(target, list, locked) {
   const box = $(target); box.innerHTML = '';
   for (const g of list) {
-    const items = g.items.filter(it => !filter || (it.label + ' ' + (it.raw || '')).toLowerCase().includes(filter));
-    if (!items.length) continue;
     const h = document.createElement('h2'); h.textContent = g.name;
     const card = document.createElement('div'); card.className = 'card';
-    items.forEach(it => card.append(control(it, locked)));
+    g.items.forEach(it => card.append(control(it, locked)));
     box.append(h, card);
   }
 }
 function renderEditor() {
   const e = state.editor; if (!e) return;
-  groups('#tab-starlight', e.starlight, false);
+  for (const tab in e.starlight) groups('#tab-' + tab, e.starlight[tab], false);
   $('#roblox-running').style.display = e.robloxRunning ? 'block' : 'none';
-  groups('#roblox-groups', e.roblox, e.robloxRunning, $('#roblox-filter').value.trim().toLowerCase());
+  groups('#roblox-groups', e.roblox, e.robloxRunning);
   groups('#flag-groups', e.flags, false);
+  search();
+}
+// The search box: all tabs at once, only the rows that contain every word (in their text, choices, group or tab name).
+function search() {
+  const words = $('#search').value.toLowerCase().split(/\s+/).filter(Boolean), all = !words.length;
+  $('#settings').classList.toggle('searching', !all);
+  let found = all;
+  $$('.tabs button').forEach(b => {
+    const tab = $('#tab-' + b.dataset.tab); let inTab = all;
+    $$('h2', tab).forEach(h => {
+      const card = h.nextElementSibling; let inGroup = all; h.dataset.tab = b.textContent;
+      $$('.setting', card).forEach(row => {
+        const text = [b.textContent, h.textContent, row.textContent].join(' ').toLowerCase();
+        row.hidden = !words.every(w => text.includes(w)); inGroup ||= !row.hidden;
+      });
+      h.hidden = card.hidden = !inGroup; inTab ||= inGroup;
+    });
+    tab.hidden = !inTab; found ||= inTab;
+  });
+  $('#no-match').hidden = found;
 }
 
 function render() {
@@ -380,12 +431,90 @@ function render() {
   $('#mod-files').innerHTML = '';
   for (const f of state.mods || []) { const li = document.createElement('li'); li.textContent = f; $('#mod-files').append(li); }
   if (!(state.mods || []).length) $('#mod-files').innerHTML = '<li>No mods yet.</li>';
+  renderProfiles();
   renderMods();
   renderEffects();
   subnav();
   const kv = $('#about-kv'); kv.innerHTML = '';
   renderServers();
   for (const [k, v] of state.about || []) { const a = document.createElement('span'); a.textContent = k; const b = document.createElement('span'); b.textContent = v; kv.append(a, b); }
+}
+
+// ---- Play page: profiles ----------------------------------------------------------------------
+// A question in a dialog. fields: [key, label, type (text, password or check)]; done gets their values.
+function dialog({ head, text = '', fields = [], ok, danger }, done) {
+  const box = $('#dialog'), list = $('#dialog-fields'), close = () => { box.classList.remove('open'); list.innerHTML = ''; };
+  $('#dialog-head').textContent = head; $('#dialog-text').textContent = text; list.innerHTML = '';
+  for (const [key, label, type] of fields) {
+    const l = document.createElement('label'), i = document.createElement('input');
+    i.type = type === 'check' ? 'checkbox' : type; i.name = key; i.autocomplete = 'off'; i.spellcheck = false;
+    l.className = type === 'check' ? 'check' : ''; l.append(...(type === 'check' ? [i, ' ' + label] : [label, i])); list.append(l);
+  }
+  $('#dialog-ok').textContent = ok; $('#dialog-ok').classList.toggle('danger', !!danger);
+  $('#dialog-cancel').onclick = close;
+  box.onkeydown = e => { if (e.key === 'Escape') close(); };
+  $('form', box).onsubmit = e => {
+    e.preventDefault();
+    const v = Object.fromEntries($$('input', list).map(i => [i.name, i.type === 'checkbox' ? i.checked : i.value]));
+    if (v.again !== undefined && v.again !== v.new) { $('#dialog-text').textContent = 'The two passwords differ.'; return; }
+    close(); done(v);
+  };
+  box.classList.add('open'); ($('input', list) || $('#dialog-ok')).focus({ preventScroll: true });
+}
+function renderProfiles() {
+  const p = state.profiles, box = $('#profiles'); if (!p) return;
+  const profile = (op, args = {}) => send('profile', { op, ...args }), me = p.list.find(x => x.id === p.current), many = p.list.length > 1;
+  const name = id => (p.list.find(x => x.id === id) || {}).name, owner = me.login ? name(me.login) : null;
+  $('#who').textContent = many ? ' · ' + me.name : '';
+  box.innerHTML = '';
+  const group = (title, items) => {
+    const h = document.createElement('h2'), card = document.createElement('div'); h.textContent = title; card.className = 'card';
+    items.forEach(it => { const row = control(it, false); if (it.on) row.classList.add('current'); card.append(row); }); box.append(h, card);
+    return card;
+  };
+
+  const rows = p.list.map(x => ({
+    id: 'profile:' + x.id, label: x.name, on: x.id === me.id && many, kind: 'buttons', buttons: x.id === me.id ? [] : [['Use', () => profile('use', { id: x.id })]],
+    desc: [many && x.id === me.id && 'In use here', many && x.id === p.default && 'Default for the browser', x.login && 'Login of ' + name(x.login), x.locked && 'Password', x.running && 'Playing now'].filter(Boolean).join(' · ')
+      || (many ? '' : 'Your settings, mods and Roblox login.'),
+  }));
+  rows.push({ id: 'profile:new', label: 'New profile', desc: 'With its own Roblox login, settings, mods and server history.', kind: 'buttons', buttons: [['New…', () => dialog({
+    head: 'New profile', ok: 'Create', fields: [['name', 'Name', 'text'], ['copy', `Start with the settings and mods of ${me.name}`, 'check']],
+  }, v => profile('new', v))]] });
+  group('Profiles', rows);
+
+  const pass = (action, head, ok, fields, text) => [ok + '…', () => dialog({ head, ok, fields, text }, v => profile('password', { action, ...v }))];
+  const old = ['password', 'Current password', 'password'], fresh = [['new', 'New password', 'password'], ['again', 'The same again', 'password']];
+  const shared = owner || me.linked ? ' The profiles that share this login share its password.' : '';
+  const mine = [
+    { id: 'profile:name', label: 'Name', kind: 'text', value: me.name, edit: v => profile('rename', { name: v }) },
+    { id: 'profile:password', label: 'Password', desc: (me.locked ? 'Set: the saved Roblox login is encrypted, and Starlight asks for the password before each start.' : 'Encrypts the saved Roblox login, for a computer you share. Starlight then asks for it before each start.') + shared, kind: 'buttons',
+      buttons: me.locked ? [
+        pass('change', 'Change the password', 'Change', [old, ...fresh]), pass('remove', 'Remove the password', 'Remove', [old], 'The Roblox login is then saved without encryption again.'),
+        ['Forgot…', () => dialog({ head: 'Forgot the password', ok: 'Remove login', danger: true, text: 'Nobody can read this login without its password. This removes both: you log in to Roblox again the next time you play. Settings and mods stay.' }, () => profile('password', { action: 'forget' }))],
+      ] : [pass('set', 'Set a password', 'Set', fresh, 'It protects the login only: settings, mods and server history stay readable. If you forget it, you log in to Roblox again.')] },
+  ];
+  if (many) mine.splice(1, 0, { id: 'profile:login', label: 'Roblox login', kind: 'choice', select: true, value: me.login || '', edit: v => profile('login', { id: v }),
+    desc: me.linked ? 'Another profile uses this login.' : 'Profiles can share one login. Logging out in one logs out all of them.',
+    options: [['', 'Its own'], ...p.list.filter(x => x.id !== me.id && !x.login).map(x => [x.id, 'The one of ' + x.name])] });
+  if (me.id !== p.first) mine.push({ id: 'profile:delete', label: 'Delete this profile', desc: 'With its login, settings, mods and server history.', kind: 'buttons', buttons: [['Delete…', () => dialog({
+    head: `Delete ${me.name}?`, ok: 'Delete', danger: true, text: 'Its Roblox login on this computer, settings, mods and server history are gone for good. The Roblox account stays.' }, () => profile('delete'))]] });
+  group(many ? `This profile: ${me.name}` : 'This profile', mine);
+  if (!many) return;
+
+  const bound = p.bindings.map(b => ({ id: 'profile:game' + b.universe, label: b.game || 'Game ' + b.universe, kind: 'choice', value: b.mode,
+    options: [['ask', 'Ask'], ['force', 'Always'], ['off', 'Off'], ['remove', 'Remove']], edit: v => profile('bound', { universe: b.universe, mode: v }) }));
+  const free = p.recent.filter(([, n]) => !p.bindings.some(b => b.game === n));
+  if (free.length) bound.push({ id: 'profile:recent', label: 'Add a game you played', kind: 'choice', select: true, value: '', options: [['', 'Choose…'], ...free], edit: v => v && profile('bind', { target: v }) });
+  bound.push({ id: 'profile:bind', label: 'Add a game', desc: 'Its page on roblox.com, or its place ID.', kind: 'text', value: '', edit: v => v && profile('bind', { target: v }) });
+  group(`Games of ${me.name}, from the browser`, bound);
+  const hint = document.createElement('p'); hint.className = 'hint';
+  hint.textContent = 'Ask: this profile comes first in the question. Always: no question. A game of two profiles always asks. Play here uses the profile above.'; box.append(hint);
+
+  group('Other games, from the browser', [
+    { id: 'profile:unbound', label: 'Start with', kind: 'choice', value: p.unbound, options: [['ask', 'Ask'], ['default', 'Default profile']], edit: v => profile('unbound', { mode: v }) },
+    { id: 'profile:default', label: 'Default profile', kind: 'choice', select: true, value: p.default, options: p.list.map(x => [x.id, x.name]), edit: v => profile('default', { id: v }) },
+  ]);
 }
 
 // ---- Mods page --------------------------------------------------------------------------------
@@ -610,17 +739,44 @@ function progress(p) {
   if (p.heading) $('#load-heading').textContent = p.heading;
   if (p.line) $('#load-status').textContent = p.line;
   if (p.detail) { const d = document.createElement('div'); d.textContent = p.detail; const log = $('#load-log'); log.append(d); log.scrollTop = log.scrollHeight; }
-  if (p.failed) { $('#loader').classList.add('failed'); $('#load-status').textContent += ' (click to close)'; document.onclick = () => send('close'); }
+  const ask = $('#load-ask'); $('#loader').classList.toggle('asking', !!p.ask); ask.innerHTML = '';
+  if (p.ask) question(p.ask, ask);
+  else if (progress.asked) send('fit', { height: document.body.classList.contains('verbose') ? 300 : 150 });
+  progress.asked = !!p.ask;
+  if (p.failed) $('#loader').classList.add('failed');
+  if (p.failed && !p.buttons) { $('#load-status').textContent += ' (click to close)'; document.onclick = () => send('close'); }
+  if (p.buttons) $('#load-buttons').replaceChildren(...p.buttons.map(([cmd, label]) => { const b = document.createElement('button'); b.className = 'btn'; b.textContent = label; b.onclick = () => send(cmd); return b; }));
+}
+
+// A question before the game starts: a profile to choose, a password, or a warning.
+function question(q, form) {
+  const answer = value => { form.innerHTML = ''; send('answer', { value }); };
+  const button = (text, f, cls = '') => { const b = document.createElement('button'); b.type = f ? 'button' : 'submit'; b.className = 'btn ' + cls; b.textContent = text; if (f) b.onclick = f; return b; };
+  $('#load-heading').textContent = q.heading; $('#load-status').textContent = q.line;
+  const list = document.createElement('div'); list.className = 'choices';
+  for (const [id, name, note] of q.choices || []) {
+    const b = button(name, () => answer(id)), s = document.createElement('small'); s.textContent = note; b.append(s); list.append(b);
+  }
+  if (q.choices) form.append(list);
+  const pass = document.createElement('input'), error = document.createElement('div'); pass.type = 'password'; error.className = 'error'; error.textContent = q.error || '';
+  if (q.password) form.append(pass, error);
+  const row = document.createElement('div'); row.className = 'row end'; row.append(button('Cancel', () => send('close')));
+  if (!q.choices) row.append(button(q.yes || 'Unlock', null, 'primary'));
+  form.append(row);
+  form.onsubmit = e => { e.preventDefault(); if (!q.choices && !(q.password && !pass.value)) { $('#load-status').textContent = q.password ? 'Checking…' : ''; answer(q.password ? pass.value : true); } };
+  (q.password ? pass : $('button', form)).focus({ preventScroll: true });
+  send('fit', { height: Math.ceil($('#loader .text').getBoundingClientRect().height) + 48 });
 }
 
 $$('.tabs button').forEach(b => b.onclick = () => {
+  $('#search').value = ''; search();
   $$('.tabs button').forEach(x => x.classList.toggle('on', x === b));
   $$('.tab').forEach(x => x.classList.toggle('on', x.id === 'tab-' + b.dataset.tab));
   $('main').scrollTop = 0; subnav();
 });
 
-// Sidebar dropdown: the open page's sections (Settings: the open tab's groups); clicking one scrolls to it.
-const heads = page => $$(page.id === 'settings' ? '.tab.on h2' : ':scope > h2', page);
+// Sidebar dropdown: the open page's sections (Settings: the open tab's groups, none while searching); clicking one scrolls to it.
+const heads = page => $$(page.id === 'settings' ? '#settings:not(.searching) .tab.on h2' : ':scope > h2', page);
 function subnav() {
   const page = $('section.active');
   $$('.subnav').forEach(box => {
@@ -650,7 +806,11 @@ function spy() {
   $$('button', box).forEach((b, i) => b.classList.toggle('on', i === at));
 }
 $('main').addEventListener('scroll', spy, { passive: true });
-$('#roblox-filter').oninput = () => { renderEditor(); subnav(); };
+$('#search').oninput = () => { search(); $('main').scrollTop = 0; subnav(); };
+document.addEventListener('keydown', e => {
+  if (!e.ctrlKey || e.key.toLowerCase() !== 'f' || document.body.classList.contains('popup')) return;
+  e.preventDefault(); $('nav [data-page=settings]').click(); $('#search').focus({ preventScroll: true }); $('#search').select();
+});
 $$('nav button[data-page]').forEach(b => b.onclick = () => {
   $$('nav button[data-page]').forEach(x => x.classList.toggle('active', x === b));
   $$('section').forEach(x => x.classList.toggle('active', x.id === b.dataset.page));

@@ -226,14 +226,17 @@ fn call_profile(p: Id, element: Id) {
 }
 /// Radial stick dead zone, rescaled so values still start at 0 past it. GameController reports
 /// a resting stick as exactly 0; raw SDL values drift a few percent, which made Roblox think the
-/// pad was in use (gamepad UI) with nobody touching it.
-const DEAD_ZONE: f32 = 0.1;
-fn dead_zone(x: f32, y: f32) -> (f32, f32) {
+/// pad was in use (gamepad UI) with nobody touching it. Its size is the user's (`STARLIGHT_DEAD_ZONE`, 0 to 0.9), else a tenth.
+fn zone() -> f32 {
+    static ZONE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *ZONE.get_or_init(|| std::env::var("STARLIGHT_DEAD_ZONE").ok().and_then(|v| v.parse().ok()).filter(|z| (0.0..=0.9).contains(z)).unwrap_or(0.1))
+}
+fn dead_zone(x: f32, y: f32, zone: f32) -> (f32, f32) {
     let r = (x * x + y * y).sqrt();
-    if r <= DEAD_ZONE {
+    if r <= zone {
         return (0.0, 0.0);
     }
-    let scale = ((r - DEAD_ZONE) / (1.0 - DEAD_ZONE)).min(1.0) / r;
+    let scale = ((r - zone) / (1.0 - zone)).min(1.0) / r;
     (x * scale, y * scale)
 }
 fn pressed(e: &Elem) -> bool {
@@ -293,7 +296,7 @@ pub fn handle(e: &sdl::Event) {
                     0..=3 => {
                         let i = axis as usize / 2;
                         p.raw[i][axis as usize % 2] = if axis % 2 == 0 { v } else { -v }; // SDL y grows downwards
-                        let (x, y) = dead_zone(p.raw[i][0], p.raw[i][1]);
+                        let (x, y) = dead_zone(p.raw[i][0], p.raw[i][1], zone());
                         let stick = p.sticks[i];
                         let before = (el(el(stick).parts[0]).value, el(el(stick).parts[1]).value);
                         if before != (x, y) {
@@ -574,10 +577,11 @@ pub fn install() {
 mod tests {
     #[test]
     fn stick_dead_zone() {
-        assert_eq!(super::dead_zone(0.03, -0.05), (0.0, 0.0));
-        let (x, y) = super::dead_zone(1.0, 0.0);
+        assert_eq!(super::dead_zone(0.03, -0.05, 0.1), (0.0, 0.0));
+        let (x, y) = super::dead_zone(1.0, 0.0, 0.1);
         assert!((x - 1.0).abs() < 1e-6 && y == 0.0);
-        let (x, _) = super::dead_zone(0.55, 0.0);
+        let (x, _) = super::dead_zone(0.55, 0.0, 0.1);
         assert!((x - 0.5).abs() < 1e-6, "rescaled past the dead zone");
+        assert_eq!((super::dead_zone(0.0, 0.0, 0.0), super::dead_zone(0.25, 0.0, 0.0), super::dead_zone(0.0, 0.3, 0.4)), ((0.0, 0.0), (0.25, 0.0), (0.0, 0.0)), "the user's size, none included");
     }
 }

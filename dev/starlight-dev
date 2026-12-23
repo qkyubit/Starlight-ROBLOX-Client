@@ -2,7 +2,11 @@
 # starlight-dev: the development build of the `starlight` launcher (release builds install as
 # plain `starlight`). Rebuilds when sources changed, then runs this tree's launcher, which uses
 # this tree's runtime: `starlight-dev`, `starlight-dev 113968295116897`, `starlight-dev ff=... --no-fps-cap`.
+# Settings are its own (config-dev.toml, at first a copy of the release's): a release refuses a config with newer settings.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 cargo build -q --offline --release --manifest-path "$ROOT/Cargo.toml"
+CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/starlight
+export STARLIGHT_CONFIG=${STARLIGHT_CONFIG:-$CONFIG/config-dev.toml}
+[ -e "$STARLIGHT_CONFIG" ] || [ ! -e "$CONFIG/config.toml" ] || cp "$CONFIG/config.toml" "$STARLIGHT_CONFIG"
 exec "$ROOT/target/release/starlight" "$@"

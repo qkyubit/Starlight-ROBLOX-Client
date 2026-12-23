@@ -106,14 +106,62 @@ unsafe extern "C" {
     fn SDL_Vulkan_GetInstanceExtensions(count: *mut u32) -> *const *const c_char;
 }
 
+type GetProc = unsafe extern "C" fn(usize, *const c_char) -> usize;
+fn vulkan() -> Result<GetProc, String> {
+    let lib = unsafe { libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    if lib.is_null() {
+        return Err("libvulkan.so.1 not found".into());
+    }
+    Ok(unsafe { std::mem::transmute::<*mut c_void, GetProc>(libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr())) })
+}
+
+/// The machine's GPUs: name, "is a separate card", handle. A second one of the same name gets a number.
+fn devices(inst: &Fns, instance: usize) -> Vec<(String, bool, usize)> {
+    let mut count = 0;
+    call!(inst, enumerate_physical_devices(instance, &mut count, std::ptr::null_mut()));
+    let mut handles = vec![0usize; count as usize];
+    call!(inst, enumerate_physical_devices(instance, &mut count, handles.as_mut_ptr()));
+    let mut list: Vec<(String, bool, usize)> = Vec::new();
+    for d in handles {
+        let mut p = PhysicalDeviceProperties::default();
+        call!(inst, get_physical_device_properties(d, &mut p));
+        let name = unsafe { CStr::from_ptr(p.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        let mut unique = name.clone();
+        let mut n = 2;
+        while list.iter().any(|g| g.0 == unique) {
+            unique = format!("{name} ({n})");
+            n += 1;
+        }
+        list.push((unique, p.device_type == 2, d));
+    }
+    list
+}
+
+/// The GPU the user chose by name (`STARLIGHT_GPU`), else the first separate card, else the first one.
+fn pick(list: &[(String, bool, usize)], choice: &str) -> Option<usize> {
+    let chosen = list.iter().find(|g| g.0 == choice);
+    if chosen.is_none() && !choice.is_empty() {
+        eprintln!("starlight-rt: no GPU called {choice}: choosing one");
+    }
+    chosen.or(list.iter().find(|g| g.1)).or(list.first()).map(|g| g.2)
+}
+
+/// `starlight-rt --gpus`: their names as JSON, for the launcher.
+pub fn list() -> Result<(), String> {
+    let gipa = vulkan()?;
+    let pre = Fns::load(|n| unsafe { gipa(0, n.as_ptr().cast()) });
+    let app = ApplicationInfo { api_version: (1 << 22) | (3 << 12), ..Default::default() };
+    let ici = InstanceCreateInfo { p_application_info: &app, ..Default::default() };
+    let mut instance = 0;
+    check("vkCreateInstance", call!(pre, create_instance(&ici, std::ptr::null(), &mut instance)))?;
+    let inst = Fns::load(|n| unsafe { gipa(instance, n.as_ptr().cast()) });
+    println!("{}", serde_json::json!(devices(&inst, instance).iter().map(|g| &g.0).collect::<Vec<_>>()));
+    Ok(())
+}
+
 impl Gpu {
     unsafe fn new() -> Result<Gpu, String> {
-        let lib = unsafe { libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-        if lib.is_null() {
-            return Err("libvulkan.so.1 not found".into());
-        }
-        let gipa: unsafe extern "C" fn(usize, *const c_char) -> usize =
-            unsafe { std::mem::transmute(libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr())) };
+        let gipa = vulkan()?;
         let pre = Fns::load(|n| unsafe { gipa(0, n.as_ptr().cast()) });
 
         // Instance: SDL's surface extensions (+ the validation layer when asked).
@@ -146,18 +194,9 @@ impl Gpu {
         check("vkCreateInstance", call!(pre, create_instance(&ici, std::ptr::null(), &mut instance)))?;
         let inst = Fns::load(|n| unsafe { gipa(instance, n.as_ptr().cast()) });
 
-        // Physical device: the first discrete GPU, else the first one.
-        let mut count = 0;
-        call!(inst, enumerate_physical_devices(instance, &mut count, std::ptr::null_mut()));
-        let mut devs = vec![0usize; count as usize];
-        call!(inst, enumerate_physical_devices(instance, &mut count, devs.as_mut_ptr()));
-        let props_of = |d: usize| {
-            let mut p: PhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-            call!(inst, get_physical_device_properties(d, &mut p));
-            p
-        };
-        let phys = *devs.iter().find(|&&d| props_of(d).device_type == 2).or(devs.first()).ok_or("no Vulkan device")?;
-        let props = props_of(phys);
+        let phys = pick(&devices(&inst, instance), &std::env::var("STARLIGHT_GPU").unwrap_or_default()).ok_or("no Vulkan device")?;
+        let mut props = PhysicalDeviceProperties::default();
+        call!(inst, get_physical_device_properties(phys, &mut props));
         let mut mem: PhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         call!(inst, get_physical_device_memory_properties(phys, &mut mem));
 
@@ -303,6 +342,10 @@ impl Gpu {
         panic!("starlight-rt: vkAllocateMemory({size} bytes) failed: video memory and system RAM are both full");
     }
 
+    /// The GPU's own memory in bytes (an integrated one's share of the RAM).
+    pub fn vram(&self) -> u64 {
+        self.mem.memory_heaps[..self.mem.memory_heap_count as usize].iter().filter(|h| h.flags & 1 != 0).map(|h| h.size).max().unwrap_or(4 << 30)
+    }
     pub fn is_host_visible(&self, bits: u32, want: u32, fallback: u32) -> bool {
         self.mem.memory_types[self.memory_type(bits, want, fallback) as usize].property_flags & MEMORY_HOST_VISIBLE != 0
     }
@@ -512,3 +555,13 @@ pub fn void<T>(p: &T) -> *const c_void {
     (p as *const T).cast()
 }
 pub use vk::Fns as _Fns;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gpu_choice() {
+        let list = [("iGPU".to_owned(), false, 1), ("Card".to_owned(), true, 2), ("Card (2)".to_owned(), true, 3)];
+        assert_eq!(["", "iGPU", "Card (2)", "gone"].map(|c| super::pick(&list, c)), [Some(2), Some(1), Some(3), Some(2)]);
+        assert_eq!((super::pick(&list[..1], ""), super::pick(&[], "Card")), (Some(1), None));
+    }
+}

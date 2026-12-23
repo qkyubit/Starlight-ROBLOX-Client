@@ -165,7 +165,7 @@ pub fn command(v: &Value) -> Result<Option<Config>> {
     }
     match v["op"].as_str() {
         Some("live") => {
-            send(&profile()?.message());
+            session::tell_games(&json!({ "profile": crate::profiles::active(), "effects": profile()?.message() }));
             return Ok(None);
         }
         Some("use") => {}

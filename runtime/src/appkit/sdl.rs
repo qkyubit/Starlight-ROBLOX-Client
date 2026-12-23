@@ -131,6 +131,9 @@ unsafe extern "C" {
     pub fn SDL_CreateWindow(title: *const c_char, w: c_int, h: c_int, flags: u64) -> *mut Window;
     pub fn SDL_GetWindowID(w: *mut Window) -> u32;
     pub fn SDL_SetWindowTitle(w: *mut Window, title: *const c_char) -> bool;
+    pub fn SDL_SetWindowIcon(w: *mut Window, icon: *mut Surface) -> bool;
+    pub fn SDL_IOFromConstMem(mem: *const c_void, size: usize) -> *mut c_void;
+    pub fn SDL_LoadPNG_IO(src: *mut c_void, close: bool) -> *mut Surface;
     pub fn SDL_SetWindowSize(w: *mut Window, width: c_int, height: c_int) -> bool;
     pub fn SDL_SetWindowMinimumSize(w: *mut Window, width: c_int, height: c_int) -> bool;
     pub fn SDL_GetWindowSize(w: *mut Window, width: *mut c_int, height: *mut c_int) -> bool;

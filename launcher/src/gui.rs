@@ -38,6 +38,7 @@ api! {
     gtk_window_new: fn(c_int) -> G;
     gtk_window_set_title: fn(G, *const c_char);
     gtk_window_set_default_size: fn(G, c_int, c_int);
+    gtk_window_resize: fn(G, c_int, c_int);
     gtk_window_set_decorated: fn(G, c_int);
     gtk_window_set_position: fn(G, c_int);
     gtk_window_set_keep_above: fn(G, c_int);
@@ -158,6 +159,12 @@ impl Page {
         let n = std::ptr::null_mut();
         unsafe { (api().webkit_web_view_evaluate_javascript)(self.view, script.as_ptr(), -1, std::ptr::null(), std::ptr::null(), n, n, n) };
     }
+    /// Development: runs `STARLIGHT_DEBUG_GUI_JS` in the page.
+    fn debug_script(&self) {
+        if cfg!(feature = "dev") && let Some(js) = std::env::var_os("STARLIGHT_DEBUG_GUI_JS") {
+            self.eval(&js.to_string_lossy());
+        }
+    }
     pub fn show(&self) {
         unsafe {
             (api().gtk_widget_show_all)(self.window);
@@ -236,10 +243,12 @@ extern "C" fn on_script(_manager: G, result: G, data: *mut c_void) {
         (a.g_free)(p.cast());
         s
     };
-    if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
-        eprintln!("starlight: GUI message {text}");
-    }
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return };
+    if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
+        // Never a password: a profile's in the window, or the answer to a game's question.
+        let secret = v["op"] == "password" || v["cmd"] == "answer";
+        eprintln!("starlight: GUI message {}", if secret { v["cmd"].to_string() } else { text });
+    }
     match v["cmd"].as_str() {
         Some("drag-region") => page.drag.store(v["on"].as_bool().unwrap_or(false), Relaxed),
         Some("minimize") => unsafe { (a.gtk_window_iconify)(page.window) },
@@ -349,11 +358,14 @@ fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
 
 // ---- the application --------------------------------------------------------------------------
 
+/// The launcher window's process has `main` and counts the games it started; a game's process has `popup` (while loading).
 #[derive(Default)]
 struct App {
     main: Option<&'static Page>,
     popup: Option<&'static Page>,
-    game_running: bool,
+    games: usize,
+    /// A game was asked for and its popup is not up yet: the window waits for it before it hides.
+    starting: bool,
 }
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App::default());
@@ -366,12 +378,14 @@ fn state(config: &Config) -> Value {
         ("Starlight", env!("CARGO_PKG_VERSION").to_owned()),
         ("Roblox", roblox),
         ("Renderer", if config.env.get("STARLIGHT_METAL").is_some_and(|v| v == "0") { "OpenGL".into() } else { "Metal on Vulkan".into() }),
+        ("Profile", crate::profiles::load().unwrap_or_default().name(&crate::profiles::active())),
         ("Config", config_path().display().to_string()),
         ("Mods", mods_dir().display().to_string()),
         ("Data", data_dir().display().to_string()),
     ];
     json!({
         "settings": settings_json(config),
+        "profiles": crate::profiles::gui_state(),
         "editor": editor(config),
         "version": format!("v{}", env!("CARGO_PKG_VERSION")),
         "customCss": custom_css_path().display().to_string(),
@@ -465,9 +479,13 @@ fn editor(config: &Config) -> Value {
         v
     };
     let (outputs, inputs) = audio_devices();
-    let device = |key: &str, label: &str, list: Vec<String>| {
-        let mut v = set(key, label, "", "choice");
-        let mut options = vec![(String::new(), "System default".to_owned())];
+    let device = |key: &str, label: &str, desc: &str, default: &str, list: Vec<String>| {
+        let mut v = set(key, label, desc, "choice");
+        let mut options = vec![(String::new(), default.to_owned())];
+        let chosen = v["value"].as_str().unwrap_or_default().to_owned();
+        if !chosen.is_empty() && !list.contains(&chosen) {
+            options.push((chosen.clone(), format!("{chosen} (not found)")));
+        }
         options.extend(list.into_iter().map(|d| (d.clone(), d)));
         v["options"] = json!(options);
         v["select"] = json!(true);
@@ -476,12 +494,38 @@ fn editor(config: &Config) -> Value {
     let mtu = fs::read_to_string(data_dir().join("mtu")).map(|m| m.trim().to_owned()).unwrap_or_else(|_| "not measured".into());
     let mut measure = item("action:mtu".into(), "Measure MTU now", &format!("Current: {mtu}. Probes towards {}.", config.mtu_target), "action", json!("Measure"));
     measure["busy"] = json!(false);
-    let starlight = vec![
+    // Starlight's own settings: one list of groups per tab (`tab-<name>` in index.html).
+    let general = vec![
         group("Updates", update_rows()),
-        group("Game", vec![
-            choice("renderer", "Renderer", "Metal shows Roblox's full effects tier; OpenGL is its reduced tier.", &[("metal", "Metal"), ("gl", "OpenGL")]),
+        group("Performance", vec![
             set("gamemode", "GameMode", "Ask Feral GameMode to optimise the system while Roblox runs.", "bool"),
-            number("memory_cap_gb", "Memory cap", "GiB of RAM Roblox is told it has, so it keeps its caches smaller. 0 = off.", (0.0, 256.0, 1.0), false),
+            set("cores", "CPU cores", &format!("How many of your {} cores Roblox may use, the fastest first. 0 = all, which is fastest; fewer leave room for other programs.", cores().len()), "number"),
+            number("memory_cap_gb", "Soft memory cap", "GiB of RAM Roblox is told it has, so it keeps its caches smaller. 0 = off.", (0.0, 256.0, 1.0), false),
+            number("hard_memory_cap_gb", "Hard memory cap", "GiB of RAM and swap. Roblox is closed at once when it uses more, whatever you are doing in a game; a message warns you at 90 %. 0 = off.", (0.0, 256.0, 1.0), false),
+        ]),
+        group("Starting and closing", vec![
+            set("launcher.skip", "Skip the launcher", "Starting Starlight starts Roblox right away. Back to this window: right-click Starlight in the app menu and choose Settings, run \"starlight settings\", start Starlight again while Roblox runs, or use the tray icon.", "bool"),
+            set("close_on_leave", "Close Roblox when you leave a game", "Instead of going back to Roblox's menus. Teleports within a game don't count.", "bool"),
+        ]),
+        group("Controller", vec![
+            number("stick_dead_zone", "Stick dead zone", "How far a stick must move before it counts. Raise it if your character or camera drifts by itself. From the next launch.", (0.0, 0.5, 0.01), true),
+        ]),
+        group("Game window", vec![{
+            let mut title = set("window.title", "Title", "What the game window is called: any text, or one of these. From the next launch.", "text");
+            title["presets"] = json!(["Roblox", "Roblox Player", "Starlight"]);
+            title
+        }]),
+        group("Discord", vec![
+            set("discord.enabled", "Rich Presence", "Shows the game you play on your Discord profile.", "bool"),
+            set("discord.application_id", "Application ID", "The Discord application named on your profile: Starlight's own by default, or your own app's ID (discord.com/developers). Empty: off.", "text"),
+            choice("discord.buttons", "Profile buttons", "Join server lets friends join your exact server.", &[("game", "View game"), ("game_and_server", "View game + Join server"), ("none", "None")]),
+        ]),
+    ];
+    let graphics = vec![
+        group("Rendering", vec![
+            choice("renderer", "Renderer", "Metal shows Roblox's full effects tier; OpenGL is its reduced tier.", &[("metal", "Metal"), ("gl", "OpenGL")]),
+            device("gpu", "GPU", "Which graphics card renders. Automatic takes the separate card if there is one. Metal only.", "Automatic", gpus()),
+            choice("vsync", "Vsync", "On waits for the screen: even, but a little later. Fast never waits and shows the newest frame, without tearing. Off never waits and may tear (often only in full screen). OpenGL has only on and off.", &[("fifo", "On (FIFO)"), ("mailbox", "Fast (Mailbox)"), ("immediate", "Off (Immediate)")]),
         ]),
         group("Upscaling", {
             let missing: Vec<&str> = [("DLSS", crate::dlss::installed()), ("XeSS", crate::xess::installed())].into_iter().filter(|f| !f.1).map(|f| f.0).collect();
@@ -506,6 +550,8 @@ fn editor(config: &Config) -> Value {
                     if crate::dlss::generates() { "" } else { " DLSS is not downloaded yet: press Download DLSS above." }), &[("off", "Off"), ("dlss", "DLSS"), ("fsr3", "FSR 3")]),
             ]
         }),
+    ];
+    let overlay = vec![
         group("Overlay", vec![
             set("overlay.hotkey", "Overlay key", "Shows or hides the in-game overlay. Click, then press the key (with Ctrl, Shift, Alt if you like).", "key"),
             choice("overlay.position", "Stats position", "Corner of the game window for the stats panel.", &[("top-left", "Top left"), ("top-right", "Top right"), ("bottom-left", "Bottom left"), ("bottom-right", "Bottom right")]),
@@ -519,21 +565,24 @@ fn editor(config: &Config) -> Value {
             set("region.country", "Your country", "Two-letter code (DE, US, GB). When a server is elsewhere, a toast offers one rejoin through Roblox's matchmaking. Empty: no offers.", "text"),
             set("region.rejoin_key", "Rejoin key", "Takes the rejoin offer while its toast shows.", "key"),
         ]),
-        group("Discord", vec![
-            set("discord.enabled", "Rich Presence", "Shows the game you play on your Discord profile.", "bool"),
-            set("discord.application_id", "Application ID", "The Discord application named on your profile: Starlight's own by default, or your own app's ID (discord.com/developers). Empty: off.", "text"),
-            choice("discord.buttons", "Profile buttons", "Join server lets friends join your exact server.", &[("game", "View game"), ("game_and_server", "View game + Join server"), ("none", "None")]),
-        ]),
-        group("Network", vec![
-            set("block_telemetry", "Block telemetry", "Refuse Roblox's telemetry and analytics hosts.", "bool"),
+    ];
+    let network = vec![
+        group("Connection", vec![
             set("auto_mtu", "Use measured MTU", "Cap Roblox's packets to your connection's MTU (fewer lost packets on VPNs).", "bool"),
             measure,
         ]),
-        group("Sound", vec![
-            device("audio.output", "Output device", outputs),
+        group("Privacy", vec![
+            set("block_telemetry", "Block telemetry", "Refuse Roblox's telemetry and analytics hosts.", "bool"),
+        ]),
+    ];
+    let sound = vec![
+        group("Output", vec![
+            device("audio.output", "Output device", "", "System default", outputs),
             number("audio.output_volume", "Output volume", "Before Roblox's own volume.", (0.0, 2.0, 0.05), true),
+        ]),
+        group("Microphone", vec![
             set("audio.microphone", "Microphone", "Off: Roblox gets no microphone at all.", "bool"),
-            device("audio.input", "Input device", inputs),
+            device("audio.input", "Input device", "", "System default", inputs),
             number("audio.input_volume", "Input volume", "Microphone gain.", (0.0, 2.0, 0.05), true),
         ]),
     ];
@@ -573,7 +622,17 @@ fn editor(config: &Config) -> Value {
     flag_groups.sort_by_key(|(g, _)| order(g));
     let flags: Vec<Value> = flag_groups.into_iter().map(|(g, items)| group(&g, items)).collect();
 
-    json!({ "starlight": starlight, "roblox": roblox, "robloxRunning": roblox_running(), "flags": flags })
+    let starlight = json!({ "general": general, "graphics": graphics, "overlay": overlay, "network": network, "sound": sound });
+    json!({ "starlight": starlight, "roblox": roblox, "robloxRunning": home_in_use(config), "flags": flags })
+}
+
+/// The GPUs as the runtime names them (STARLIGHT_GPU), cached per process.
+fn gpus() -> Vec<String> {
+    static GPUS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    GPUS.get_or_init(|| {
+        let out = Command::new(runtime_binary()).arg("--gpus").stderr(Stdio::null()).output();
+        out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
+    }).clone()
 }
 
 /// Sound devices as the runtime's SDL sees them (names match STARLIGHT_AUDIO_OUT/IN), cached per process.
@@ -593,7 +652,7 @@ fn apply_edit(config: &Config, id: &str, value: &Value) -> Result<Config> {
         return set_setting(key, value);
     }
     if let Some(name) = id.strip_prefix("client:") {
-        if roblox_running() {
+        if home_in_use(config) {
             return Err("Roblox is running: it rewrites its settings when it exits. Close it first.".into());
         }
         let path = client_settings_path(config);
@@ -646,11 +705,87 @@ fn open(path: &std::path::Path) {
 }
 
 /// The launcher window (plain `starlight`). Returns when the user closes it and no game is running.
-pub fn run(config: &Config) -> Result<()> {
+pub fn run(config: &Config, settings: bool) -> Result<()> {
+    AT_SETTINGS.store(settings, Relaxed);
+    if let Err(e) = session::serve(&window_socket(), |m| on_main(move || told(&m))) {
+        eprintln!("starlight: {}: {e}", window_socket().display());
+    }
     main_window(config).show();
     unsafe { (api().gtk_main)() };
     Ok(())
 }
+
+/// The launcher window listens here: other Starlight processes show or hide it, or tell it that something changed. A development
+/// build (with settings of its own) has a window of its own.
+fn window_socket() -> PathBuf {
+    runtime_dir().join(format!("starlight.window-{}.sock", first_config_path().file_stem().unwrap_or_default().display()))
+}
+/// Shows the launcher window that is open already, perhaps hidden behind a game; false if there is none.
+pub fn show_open_window(settings: bool, switch: bool) -> bool {
+    session::tell(&window_socket(), &json!({ "show": true, "settings": settings, "profile": switch.then(crate::profiles::active) }))
+}
+/// A message from another Starlight process.
+fn told(m: &Value) {
+    let Some(page) = APP.with(|a| a.borrow().main) else { return };
+    if m["hide"] == true {
+        APP.with(|a| a.borrow_mut().starting = false);
+        page.hide();
+    }
+    let switched = m["profile"].as_str().map_or(Ok(()), crate::profiles::switch);
+    if m["show"] == true {
+        page.show();
+        if m["settings"] == true {
+            page.eval(OPEN_SETTINGS);
+        }
+    }
+    if m["show"] == true || m["refresh"] == true {
+        show_result(switched.map(|()| String::new()));
+    }
+}
+const OPEN_SETTINGS: &str = "document.querySelector('nav [data-page=settings]').click()";
+
+/// The settings file cannot be read: says why in a window (the loading popup's), with buttons that open the file or put
+/// a copy in its place. Returns when it is closed: true if the settings were replaced.
+pub fn bad_settings(error: String) -> bool {
+    let quit = || unsafe { (api().gtk_main_quit)() };
+    let restored = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done = restored.clone();
+    let popup = page("Starlight", (640, 320), true, true, false, Box::new(move |page, v| {
+        let show = |line: &str, detail: &str| {
+            let mut buttons = vec![["open", "Open settings file"]];
+            if config_path().with_extension(LAST_WORKING).exists() {
+                buttons.push([LAST_WORKING, "Load last working settings"]);
+            }
+            buttons.extend([[DEFAULTS, "Load default settings"], ["close", "Close"]]);
+            page.send(&json!({ "progress": { "heading": "Can't read the settings", "line": line, "detail": detail, "failed": true, "buttons": buttons } }));
+        };
+        match v["cmd"].as_str() {
+            Some("ready") => {
+                show("Correct the line below, or delete it to get its default back. Or load a backup: your file is kept as a copy.", &error);
+                page.debug_script();
+            }
+            Some("open") => {
+                open(&config_path());
+                quit();
+            }
+            Some(name @ (LAST_WORKING | DEFAULTS)) => match restore_config(name) {
+                Ok(()) => {
+                    done.set(true);
+                    quit();
+                }
+                Err(e) => show("The backup could not be loaded.", &e),
+            },
+            _ => {}
+        }
+    }));
+    *popup.on_close.borrow_mut() = Box::new(move |_| quit());
+    popup.show();
+    unsafe { (api().gtk_main)() };
+    restored.get()
+}
+
+/// The launcher window opens at its Settings page (`starlight settings`).
+static AT_SETTINGS: AtomicBool = AtomicBool::new(false);
 
 /// The launcher window, made on first use.
 fn main_window(config: &Config) -> &'static Page {
@@ -669,9 +804,10 @@ fn main_window(config: &Config) -> &'static Page {
                 if !CHECKED.swap(true, Relaxed) {
                     std::thread::spawn(|| reply(Ok(check_updates().unwrap_or_default())));
                 }
-                if cfg!(feature = "dev") && let Some(js) = std::env::var_os("STARLIGHT_DEBUG_GUI_JS") {
-                    page.eval(&js.to_string_lossy());
+                if AT_SETTINGS.swap(false, Relaxed) {
+                    page.eval(OPEN_SETTINGS);
                 }
+                page.debug_script();
             }
             Some("set") => match set_setting(v["key"].as_str().unwrap_or_default(), &v["value"]) {
                 Ok(c) => page.send(&json!({ "state": state(&c) })),
@@ -706,7 +842,7 @@ fn main_window(config: &Config) -> &'static Page {
             }
             Some("action") if v["id"] == "action:roblox" => {
                 let pending = roblox_pending();
-                if pending && roblox_running() {
+                if pending && !crate::profiles::games().is_empty() {
                     return page.send(&json!({ "error": "Close Roblox first: the update replaces the files it is using." }));
                 }
                 page.send(&json!({ "busy": "action:roblox" }));
@@ -730,7 +866,8 @@ fn main_window(config: &Config) -> &'static Page {
                         // Installed: start the new launcher in this one's place, unless a game runs or the
                         // installer had something to say (packages the new release needs).
                         Ok(warnings) => on_main(move || {
-                            if warnings.is_empty() && !APP.with(|a| a.borrow().game_running) && Command::new(user_bin().join("starlight")).spawn().is_ok() {
+                            let _ = fs::remove_file(window_socket()); // the new one opens a window of its own
+                            if warnings.is_empty() && APP.with(|a| a.borrow().games) == 0 && Command::new(user_bin().join("starlight")).spawn().is_ok() {
                                 std::process::exit(0);
                             }
                             let note = warnings.iter().map(|w| format!(" {w}.")).collect::<String>();
@@ -757,9 +894,12 @@ fn main_window(config: &Config) -> &'static Page {
                 if let Err(e) = client_url(target.as_deref()) {
                     return page.send(&json!({ "error": e }));
                 }
-                page.hide();
-                start_game(target, RunOptions::default());
+                if let Err(e) = play(target) {
+                    page.send(&json!({ "error": e }));
+                }
             }
+            // Passwords take a moment of work, games a question to Roblox.
+            Some("profile") => drop(std::thread::spawn(move || reply(crate::profiles::command(&v)))),
             Some("save-custom") => match customise::save(v["slot"].as_str().unwrap_or_default(), v["data"].as_str().unwrap_or_default()) {
                 Ok(()) => page.send(&json!({ "state": state(&config), "notice": "Saved. Applies the next time Roblox starts." })),
                 Err(e) => page.send(&json!({ "error": e })),
@@ -785,12 +925,44 @@ fn main_window(config: &Config) -> &'static Page {
     }));
     *main.on_close.borrow_mut() = Box::new(|p| {
         p.hide();
-        if !APP.with(|a| a.borrow().game_running) {
+        if APP.with(|a| a.borrow().games) == 0 {
             unsafe { (api().gtk_main_quit)() };
         }
     });
     APP.with(|a| a.borrow_mut().main = Some(main));
     main
+}
+
+/// The window's Play: the game gets a process of its own, so that several can run, each with its own profile. The window
+/// hides when the loading popup is up, and comes back when the last of its games has closed.
+fn play(target: Option<String>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if APP.with(|a| std::mem::replace(&mut a.borrow_mut().starting, true)) {
+        return Ok(()); // a second click
+    }
+    // This very program, even when an update has replaced its file.
+    let child = Command::new("/proc/self/exe").arg0("starlight").args(["--from-window", "--profile", &crate::profiles::active(), "launch"]).args(target).spawn();
+    let mut child = child.map_err(|e| {
+        APP.with(|a| a.borrow_mut().starting = false);
+        format!("start starlight: {e}")
+    })?;
+    APP.with(|a| a.borrow_mut().games += 1);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        on_main(|| {
+            let (main, games) = APP.with(|a| {
+                let mut app = a.borrow_mut();
+                app.games -= 1;
+                app.starting = false;
+                (app.main, app.games)
+            });
+            if let Some(m) = main && games == 0 {
+                m.show();
+            }
+            show_result(Ok(String::new()));
+        });
+    });
+    Ok(())
 }
 
 /// Sends the fresh state and the outcome of background work (a notice, or an error) to the launcher window.
@@ -800,6 +972,7 @@ fn reply(result: Result<String>) {
 fn show_result(result: Result<String>) {
     APP.with(|a| if let Some(p) = a.borrow().main {
         let state = state(&load_config().unwrap_or_default());
+        p.send(&json!({ "css": custom_css() })); // another profile may have its own
         match result {
             Ok(n) if n.is_empty() => p.send(&json!({ "state": state })),
             Ok(n) => p.send(&json!({ "state": state, "notice": n })),
@@ -808,8 +981,8 @@ fn show_result(result: Result<String>) {
     });
 }
 
-/// A launch with the loading popup (`starlight <target>`, browser links). Returns when the game exits.
-pub fn launch(_config: &Config, target: Option<&str>, opts: &RunOptions) -> Result<()> {
+/// A launch with the loading popup. Returns when the game exits.
+pub fn launch(target: Option<&str>, opts: &RunOptions) -> Result<()> {
     start_game(target.map(str::to_owned), opts.clone());
     unsafe { (api().gtk_main)() };
     APP.with(|a| a.borrow_mut().popup.take()).map_or(Ok(()), |p| {
@@ -819,94 +992,130 @@ pub fn launch(_config: &Config, target: Option<&str>, opts: &RunOptions) -> Resu
     })
 }
 
-/// Shows the loading popup and starts the game on a worker thread.
+/// Shows the loading popup, settles what there is to ask in it, and starts the game on a worker thread.
 fn start_game(target: Option<String>, opts: RunOptions) {
     let config = load_config().unwrap_or_default();
-    let level = config.launcher.loading_detail.clone();
-    let verbose = level == "verbose";
-    let popup = page("Starting Roblox", (460, if verbose { 300 } else { 150 }), true, verbose, !config.launcher.eye_candy, Box::new(|_, _| {}));
+    let verbose = config.launcher.loading_detail == "verbose";
+    // What the popup says back: "ready" once it has loaded, "answer" to a question; null when it is closed.
+    let (say, said) = std::sync::mpsc::channel::<Value>();
+    let closed = say.clone();
+    let popup = page("Starting Roblox", (460, if verbose { 300 } else { 150 }), true, verbose, !config.launcher.eye_candy, Box::new(move |page, v| {
+        if v["cmd"] == "fit" {
+            return unsafe { (api().gtk_window_resize)(page.window, 460, v["height"].as_i64().unwrap_or(150).clamp(150, 600) as c_int) };
+        }
+        let ready = v["cmd"] == "ready";
+        let _ = say.send(v);
+        if ready {
+            page.debug_script();
+        }
+    }));
     unsafe { (api().gtk_window_set_keep_above)(popup.window, 1) };
-    *popup.on_close.borrow_mut() = Box::new(|p| {
-        p.hide();
-        APP.with(|a| {
-            let app = a.borrow();
-            if !app.game_running && !app.main.is_some_and(|m| m.visible()) {
-                unsafe { (api().gtk_main_quit)() };
-            }
-        });
+    *popup.on_close.borrow_mut() = Box::new(move |p| {
+        p.hide(); // the game goes on loading, unless there is a question
+        let _ = closed.send(Value::Null);
     });
-    APP.with(|a| {
-        let mut app = a.borrow_mut();
-        app.popup = Some(popup);
-        app.game_running = true;
-    });
+    APP.with(|a| a.borrow_mut().popup = Some(popup));
     popup.show();
-    tray(true);
+    if opts.from_window {
+        session::tell(&window_socket(), &json!({ "hide": true }));
+    }
     std::thread::spawn(move || {
-        let to_popup = |m: Value| on_main(move || APP.with(|a| if let Some(p) = a.borrow().popup { p.send(&json!({ "progress": m })) }));
-        let progress = |line: &str, detail: &str| {
-            let mut m = json!({});
-            if level != "low" {
-                m["line"] = json!(format!("{line}…"));
+        let to_popup = |m: Value| on_main(move || APP.with(|a| if let Some(p) = a.borrow().popup { p.send(&m) }));
+        let ready = std::cell::Cell::new(false);
+        let ask = |question: Value| {
+            loop {
+                if ready.get() {
+                    to_popup(json!({ "progress": { "ask": question } }));
+                }
+                loop {
+                    match said.recv().ok()? {
+                        Value::Null => return None,
+                        v if v["cmd"] == "answer" => return Some(v["value"].clone()),
+                        v if v["cmd"] == "ready" => break ready.set(true), // messages before this were lost
+                        _ => {}
+                    }
+                }
             }
-            if verbose && !detail.is_empty() {
-                m["detail"] = json!(detail);
-            }
-            to_popup(m);
         };
-        let config = load_config().unwrap_or_default();
-        let mut target = target;
-        let result = loop {
-            let run = prepare_launch(&config, target.as_deref(), &opts, &progress).and_then(|cmd| {
+        let result = settle(target.as_deref(), &opts, &ask).and_then(|login| {
+            let Some(login) = login else { return Ok(()) };
+            let config = load_config()?; // of the profile it is now
+            let level = config.launcher.loading_detail.clone();
+            to_popup(json!({ "css": custom_css(), "look": { "verbose": level == "verbose", "lite": !config.launcher.eye_candy }, "progress": { "heading": "Starting Roblox" } }));
+            on_main(|| tray(true));
+            let progress = |line: &str, detail: &str| {
+                let mut m = json!({});
+                if level != "low" {
+                    m["line"] = json!(format!("{line}…"));
+                }
+                if level == "verbose" && !detail.is_empty() {
+                    m["detail"] = json!(detail);
+                }
+                to_popup(json!({ "progress": m }));
+            };
+            let mut target = target;
+            loop {
+                let cmd = prepare_launch(&config, target.as_deref(), &opts, &login, &progress)?;
                 progress("Loading Roblox", "waiting for Roblox's first frame");
-                run_game(&config, cmd, std::sync::Arc::new(|m: Value| {
+                let next = run_game(&config, cmd, std::sync::Arc::new(|m: Value| {
                     if std::env::var_os("STARLIGHT_DEBUG_GUI").is_some() {
                         eprintln!("starlight: from runtime {m}");
                     }
                     if m["effects_key"].as_bool() == Some(true) {
-                        reply(Ok(String::new())); // the Effects page shows the profile now in use
+                        session::tell(&window_socket(), &json!({ "refresh": true })); // the Effects page shows the profile now in use
                     }
                     if m["first_frame"].as_bool() == Some(true) {
                         on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));
                     }
-                }))
-            });
-            match run {
-                Ok(Some(link)) => target = Some(link), // the player took a rejoin offer: launch again
-                Ok(None) => break Ok(()),
-                Err(e) => break Err(e),
+                }))?;
+                match next {
+                    Some(link) => target = Some(link), // the player took a rejoin offer: launch again
+                    None => return Ok(()),
+                }
             }
-        };
+        });
         on_main(move || game_exited(result));
     });
 }
 
-/// The game is over (or never started): report a failure in the popup, else quit unless the launcher is open.
+/// Says something in a small window of its own; closing it quits.
+fn notice(heading: &'static str, line: String) {
+    let window = page("Starlight", (460, 170), true, false, false, Box::new(move |page, v| {
+        if v["cmd"] == "ready" {
+            page.send(&json!({ "progress": { "heading": heading, "line": line, "failed": true } }));
+            page.debug_script();
+        }
+    }));
+    *window.on_close.borrow_mut() = Box::new(|p| {
+        p.hide();
+        unsafe { (api().gtk_main_quit)() };
+    });
+    window.show();
+}
+
+/// The game is over, or never started: a failure is shown first.
 fn game_exited(result: Result<()>) {
     tray(false);
-    APP.with(|a| {
-        let mut app = a.borrow_mut();
-        app.game_running = false;
-        match (&result, app.popup) {
-            (Err(e), Some(p)) => {
-                p.send(&json!({ "progress": { "heading": "Couldn't start Roblox", "line": e, "failed": true } }));
-                return; // the popup stays until closed
-            }
-            (_, Some(p)) => {
-                p.destroy();
-                app.popup = None;
-            }
-            _ => {}
+    let quit = || unsafe { (api().gtk_main_quit)() };
+    let popup = APP.with(|a| a.borrow().popup);
+    match (result, popup) {
+        (Err(e), Some(p)) if p.visible() => {
+            // The popup stays until closed.
+            *p.on_close.borrow_mut() = Box::new(move |_| quit());
+            let heading = if e.starts_with(OVER_CAP) { "Memory cap reached" } else { "Couldn't start Roblox" };
+            p.send(&json!({ "progress": { "heading": heading, "line": e, "failed": true } }));
+            return;
         }
-        if let Err(e) = &result {
+        (Err(e), _) if e.starts_with(OVER_CAP) => {
             eprintln!("starlight: {e}");
+            return notice("Memory cap reached", e);
         }
-        match app.main {
-            Some(m) if m.visible() => {}
-            Some(m) => m.show(), // came from the launcher window: back to it
-            None => unsafe { (api().gtk_main_quit)() },
-        }
-    });
+        (Err(e), _) => eprintln!("starlight: {e}"),
+        (Ok(()), Some(p)) => p.destroy(),
+        _ => {}
+    }
+    APP.with(|a| a.borrow_mut().popup = None);
+    quit();
 }
 
 // ---- tray ---------------------------------------------------------------------------------------
@@ -932,13 +1141,17 @@ fn tray(show: bool) {
             let set_menu: unsafe extern "C" fn(G, G) = std::mem::transmute(f(c"app_indicator_set_menu")?);
             let set_theme_path: unsafe extern "C" fn(G, *const c_char) = std::mem::transmute(f(c"app_indicator_set_icon_theme_path")?);
             let set_title: unsafe extern "C" fn(G, *const c_char) = std::mem::transmute(f(c"app_indicator_set_title")?);
+            let store = crate::profiles::load().unwrap_or_default();
+            let name = if store.profiles.len() > 1 { format!(" ({})", store.name(&crate::profiles::active())) } else { String::new() };
             let icons = CString::new(install_icon().display().to_string()).ok()?;
             let indicator = new(c"starlight".as_ptr(), c"starlight".as_ptr(), 0); // application status
             set_theme_path(indicator, icons.as_ptr());
-            set_title(indicator, c"Starlight".as_ptr());
+            let title = CString::new(format!("Starlight{name}")).ok()?;
+            set_title(indicator, title.as_ptr());
             let a = api();
             let menu = (a.gtk_menu_new)();
-            for (label, action) in [(c"Open Starlight", tray_open as *const c_void), (c"Quit Roblox", tray_quit as *const c_void)] {
+            let quit = CString::new(format!("Quit Roblox{name}")).ok()?;
+            for (label, action) in [(c"Open Starlight", tray_open as *const c_void), (quit.as_c_str(), tray_quit as *const c_void)] {
                 let item = (a.gtk_menu_item_new_with_label)(label.as_ptr());
                 (a.g_signal_connect_data)(item, c"activate".as_ptr(), action, std::ptr::null_mut(), std::ptr::null(), 0);
                 (a.gtk_menu_shell_append)(menu, item);
@@ -952,7 +1165,10 @@ fn tray(show: bool) {
 }
 
 extern "C" fn tray_open(_item: G, _data: *mut c_void) {
-    main_window(&load_config().unwrap_or_default()).show();
+    use std::os::unix::process::CommandExt;
+    if !show_open_window(false, false) {
+        let _ = Command::new("/proc/self/exe").arg0("starlight").args(["--profile", &crate::profiles::active()]).spawn();
+    }
 }
 extern "C" fn tray_quit(_item: G, _data: *mut c_void) {
     if let Some(c) = session::ACTIVE.lock().unwrap().as_ref() {

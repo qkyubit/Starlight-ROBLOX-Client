@@ -11,7 +11,7 @@
 #   dev/run.sh unresolved      every import still bound to the poison region
 #   dev/run.sh imports         the client's imports per library
 #
-# Extra environment passes through (STARLIGHT_SWAP_INTERVAL=0 for no vsync, STARLIGHT_MTU,
+# Extra environment passes through (STARLIGHT_VSYNC=mailbox for no vsync, STARLIGHT_MTU,
 # STARLIGHT_BLOCK_HOSTS, STARLIGHT_HOME, STARLIGHT_DEBUG_UNWIND=1, ...).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

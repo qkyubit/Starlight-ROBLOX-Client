@@ -45,6 +45,9 @@ mod loader;
 mod objc;
 mod overlay;
 mod shims;
+#[path = "../../launcher/src/vault.rs"]
+#[allow(dead_code)] // passwords are the launcher's business; the runtime gets the key
+mod vault;
 #[allow(dead_code)] // some parsed fields are not consumed yet
 mod macho;
 mod metal;
@@ -217,6 +220,7 @@ fn main() -> ExitCode {
             }
             unsafe { libc::_exit(r.is_err() as i32) } // as above
         }
+        ["--gpus"] => metal::gpu::list(),
         ["--audio-devices"] => {
             shims::audio::list_devices();
             Ok(())
@@ -232,6 +236,7 @@ fn main() -> ExitCode {
                     guest_args.push(a.clone());
                 }
             }
+            objc::web::take_login_key();
             overlay::start_control();
             load(path).map(|l| loader::run(&l, &guest_args))
         }

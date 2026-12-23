@@ -538,7 +538,7 @@ extern "C" fn pi_memory(_this: Id, _: Sel) -> u64 {
     crate::shims::mach::physical_memory()
 }
 extern "C" fn pi_cpus(_this: Id, _: Sel) -> usize {
-    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as usize }
+    crate::shims::posix::ncpu() as usize
 }
 extern "C" fn pi_zero(_this: Id, _: Sel) -> isize {
     0

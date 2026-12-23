@@ -10,14 +10,16 @@ PREFIX="${XDG_LIB_HOME:-$HOME/.local/lib}/starlight"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}/starlight"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/starlight"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/starlight"
+WEB_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/starlight-rt" # Roblox's web pages, up to 0.2.0
+WEB_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/starlight-rt"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BIN="$HOME/.local/bin/starlight"
 
 echo "This removes Starlight and everything it stored:"
-for p in "$PREFIX" "$BIN" "$DATA" "$CONFIG" "$CACHE" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop"; do
+for p in "$PREFIX" "$BIN" "$DATA" "$CONFIG" "$CACHE" "$WEB_CACHE" "$WEB_DATA" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop"; do
     if [ -e "$p" ] || [ -L "$p" ]; then echo "  $p"; fi
 done
-echo "including your mods, Starlight settings and the Roblox login stored by Starlight. Roblox itself is not affected."
+echo "including all profiles: mods, Starlight settings and the Roblox logins stored by Starlight. Roblox itself is not affected."
 if [ "${1:-}" != "--yes" ] && [ "${1:-}" != "-y" ]; then
     printf 'Remove all of it? [y/N] '
     if [ -r /dev/tty ]; then read -r reply </dev/tty || reply=""; else reply=""; fi
@@ -37,8 +39,9 @@ for exe in "$BIN" "$PREFIX/bin/starlight"; do
         break
     fi
 done
-rm -rf "$PREFIX" "$DATA" "$CONFIG" "$CACHE"
+rm -rf "$PREFIX" "$DATA" "$CONFIG" "$CACHE" "$WEB_CACHE" "$WEB_DATA"
 rm -f "$BIN" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop"
-rm -f "${XDG_RUNTIME_DIR:-/nonexistent}"/starlight-*.sock 2>/dev/null || true
+rm -f "${XDG_RUNTIME_DIR:-/nonexistent}"/starlight[-.]*.sock 2>/dev/null || true
+rm -rf "${XDG_RUNTIME_DIR:-/nonexistent}"/starlight-web-* 2>/dev/null || true
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
 echo "Starlight is removed."

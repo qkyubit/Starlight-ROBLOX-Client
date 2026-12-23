@@ -192,6 +192,25 @@ pub(super) fn take_list(api: &Api, list: *mut GList) -> Vec<G> {
     out
 }
 
+/// Web pages keep their data (cache, local storage) in the profile's own folder, $STARLIGHT_WEB_DATA; the pages' cache can hold
+/// Roblox's login cookie. WebKit asks GLib for the user's folders, and GLib remembers its first answer: so it is asked here, with
+/// the environment changed for just that long. Fonts and the shader caches keep the real folders.
+unsafe fn own_web_data() {
+    let Some(dir) = std::env::var_os("STARLIGHT_WEB_DATA") else { return };
+    for (var, sub, get) in [("XDG_DATA_HOME", "data", "g_get_user_data_dir\0"), ("XDG_CACHE_HOME", "cache", "g_get_user_cache_dir\0")] {
+        let before = std::env::var_os(var);
+        let Some(f) = sym(get) else { return };
+        unsafe {
+            std::env::set_var(var, std::path::Path::new(&dir).join(sub));
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *const c_char>(f)();
+            match before {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
+}
+
 static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
 
 /// Loads WebKitGTK and initialises GTK on first use (main thread only).
@@ -206,6 +225,7 @@ pub(super) fn api() -> Option<&'static Api> {
             return None;
         }
         let api = load_api()?;
+        own_web_data();
         if (api.gtk_init_check)(std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
             eprintln!("starlight-rt: webview: gtk_init failed");
             return None;

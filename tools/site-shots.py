@@ -28,11 +28,11 @@ html = ((ui / 'index.html').read_text().replace('/*STYLE*/', (ui / 'style.css').
 
 tab = lambda name: "document.querySelector('[data-tab=%s]').click();" % name
 # Scroll the page's main column to a section heading (smooth scrolling does not finish headless).
-go = lambda name: ("setTimeout(()=>{const m=document.querySelector('main');const h=[...document.querySelectorAll('section.active *')]"
-                   ".find(e=>!e.children.length&&e.textContent.trim().toLowerCase()=='%s');m.scrollTop+=h.getBoundingClientRect().top-m.getBoundingClientRect().top-12;},300);" % name)
-SHOTS = [('play', 'play', ''), ('settings', 'settings', ''), ('mods', 'mods', ''), ('upscaling', 'settings', go('upscaling')),
+go = lambda name: ("setTimeout(()=>{const m=document.querySelector('main');const h=[...document.querySelectorAll('section.active .tab.on h2')]"
+                   ".find(e=>e.textContent.trim().toLowerCase()=='%s');m.scrollTop+=h.getBoundingClientRect().top-m.getBoundingClientRect().top-12;},300);" % name)
+SHOTS = [('play', 'play', ''), ('settings', 'settings', ''), ('mods', 'mods', ''), ('upscaling', 'settings', tab('graphics') + go('upscaling')),
          ('effects', 'effects', ''),
-         ('overlay', 'settings', go('overlay')), ('region', 'settings', go('region')), ('flags', 'settings', tab('flags')),
+         ('overlay', 'settings', tab('overlay')), ('region', 'settings', tab('overlay') + go('region')), ('flags', 'settings', tab('flags')),
          ('appearance', 'settings', tab('appearance'))]
 
 work = pathlib.Path(prof)

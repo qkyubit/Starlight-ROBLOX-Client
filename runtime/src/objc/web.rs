@@ -201,11 +201,56 @@ pub fn make_cookie(p: &Parsed) -> Id {
     c
 }
 
-fn jar_path() -> String {
-    format!("{}/Library/Cookies/starlight-cookies.tsv", super::system::home())
+/// The home whose login this game uses: another profile's when the launcher says so ($STARLIGHT_LOGIN), else its own.
+fn login_file(rel: &str) -> std::path::PathBuf {
+    let home = std::env::var_os("STARLIGHT_LOGIN").unwrap_or_else(|| super::system::home().into());
+    std::path::Path::new(&home).join(rel)
+}
+static LOGIN_KEY: std::sync::OnceLock<crate::vault::Key> = std::sync::OnceLock::new();
+/// The key of a login with a password comes through a pipe from the launcher ($STARLIGHT_LOGIN_KEY_FD), read once at start.
+pub fn take_login_key() {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let Some(fd) = std::env::var("STARLIGHT_LOGIN_KEY_FD").ok().and_then(|v| v.parse().ok()) else { return };
+    let mut key = [0; 32];
+    match unsafe { std::fs::File::from_raw_fd(fd) }.read_exact(&mut key) {
+        Ok(()) => drop(LOGIN_KEY.set(key)),
+        Err(e) => eprintln!("starlight-rt: login key: {e}"),
+    }
+}
+/// A login file's content, decrypted if it has to be. Without its key, or when it is damaged: as if there were no login.
+fn read_login(path: &std::path::Path, what: &str) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    if !crate::vault::is_sealed(&data) {
+        return Some(data);
+    }
+    let clear = LOGIN_KEY.get().and_then(|k| crate::vault::open(k, what, &data).unwrap_or_else(|e| {
+        eprintln!("starlight-rt: login: {e}");
+        None
+    }));
+    if clear.is_none() {
+        eprintln!("starlight-rt: {}: locked, and no key fits", path.display());
+    }
+    clear
+}
+/// Writes a login file (mode 0600), encrypted when the login has a password. A locked file is never replaced without its key.
+fn write_login(path: &std::path::Path, what: &str, data: &[u8]) {
+    let sealed = match LOGIN_KEY.get() {
+        Some(k) => crate::vault::seal(k, what, data).map(Some),
+        None if std::fs::read(path).is_ok_and(|d| crate::vault::is_sealed(&d)) => Err("locked, and there is no key".to_owned()),
+        None => Ok(None),
+    };
+    let written = sealed.and_then(|s| crate::vault::write_private(path, s.as_deref().unwrap_or(data)).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        eprintln!("starlight-rt: {} not saved: {e}", path.display());
+    }
+}
+
+fn jar_path() -> std::path::PathBuf {
+    login_file("Library/Cookies/starlight-cookies.tsv")
 }
 fn load_jar() {
-    let Ok(text) = std::fs::read_to_string(jar_path()) else { return };
+    let Some(text) = read_login(&jar_path(), "cookies").and_then(|d| String::from_utf8(d).ok()) else { return };
     let mut jar = JAR.lock().unwrap();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -217,10 +262,18 @@ fn load_jar() {
         }
     }
 }
-/// Rewrites the file (mode 0600: it holds login tokens) with every unexpired persistent cookie.
-fn save_jar(jar: &[Id]) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+/// Cookies this game stored or deleted ("name\tdomain\tpath"). Another game may share the login: when saving, every other
+/// cookie stays as the file has it, so that a login renewed over there is not replaced by the old one.
+static TOUCHED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+/// The lines of a cookie file whose cookies are (`ours`) or are not among `touched`.
+fn cookie_lines(text: &str, touched: &std::collections::BTreeSet<String>, ours: bool) -> String {
+    let kept = |line: &&str| matches!(line.split('\t').collect::<Vec<_>>()[..], [name, _, domain, path, ..] if touched.contains(&[name, domain, path].join("\t")) == ours);
+    text.lines().filter(kept).flat_map(|l| [l, "\n"]).collect()
+}
+/// Rewrites the file (mode 0600: it holds login tokens) after `changed` was stored or deleted: every unexpired persistent cookie.
+fn save_jar(jar: &[Id], changed: Id) {
+    let mut touched = TOUCHED.lock().unwrap();
+    touched.insert(["Name", "Domain", "Path"].map(|k| string(prop(changed, k))).join("\t"));
     let mut text = String::new();
     for &c in jar {
         let Some(t) = expires(c).filter(|&t| t > now()) else { continue };
@@ -230,13 +283,9 @@ fn save_jar(jar: &[Id]) {
         }
         text += &format!("{}\t{}\t{}\t{}\t{t}\t{}\n", fields[0], fields[1], fields[2], fields[3], cookie_secure(c, sel("isSecure")) as u8);
     }
-    let path = jar_path();
-    let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap());
-    let tmp = format!("{path}.tmp");
-    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()));
-    if written.is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let theirs = read_login(&jar_path(), "cookies").and_then(|d| String::from_utf8(d).ok()).unwrap_or_default();
+    let text = cookie_lines(&theirs, &touched, false) + &cookie_lines(&text, &touched, true);
+    write_login(&jar_path(), "cookies", text.as_bytes());
 }
 
 extern "C" fn storage_shared(_cls: Id, _: Sel) -> Id {
@@ -278,14 +327,13 @@ extern "C" fn storage_set_cookie(_this: Id, _: Sel, cookie: Id) {
     if expires(cookie).is_none_or(|e| e > now()) {
         jar.push(retain(cookie));
     }
-    save_jar(&jar);
+    save_jar(&jar, cookie);
 }
 extern "C" fn storage_delete_cookie(_this: Id, _: Sel, cookie: Id) {
     let mut jar = JAR.lock().unwrap();
-    if let Some(i) = jar.iter().position(|&c| c == cookie || same_cookie(c, cookie)) {
-        release(jar.remove(i));
-    }
-    save_jar(&jar);
+    let gone = jar.iter().position(|&c| c == cookie || same_cookie(c, cookie)).map(|i| jar.remove(i));
+    save_jar(&jar, cookie); // before the release: `cookie` may be the very object
+    gone.into_iter().for_each(|c| release(c));
 }
 extern "C" fn storage_set_cookies(this: Id, sel: Sel, cookies: Id, _url: Id, _main: Id) {
     for &c in items(cookies).clone().iter() {
@@ -832,29 +880,35 @@ struct KeychainItem {
     account: String,
     data: Vec<u8>,
 }
-static KEYCHAIN: Mutex<Option<Vec<KeychainItem>>> = Mutex::new(None);
+/// The items, and when the file they came from was written: another game that shares the login may have changed it since.
+static KEYCHAIN: Mutex<Option<(Option<std::time::SystemTime>, Vec<KeychainItem>)>> = Mutex::new(None);
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
 
 fn s(text: &str) -> Id {
     autorelease(super::foundation::nsstring(text))
 }
-fn keychain_path() -> String {
-    format!("{}/Library/Keychains/starlight-keychain.json", super::system::home())
+fn keychain_path() -> std::path::PathBuf {
+    login_file("Library/Keychains/starlight-keychain.json")
 }
 fn with_keychain<T>(f: impl FnOnce(&mut Vec<KeychainItem>) -> T) -> T {
     let mut guard = KEYCHAIN.lock().unwrap();
-    let items = guard.get_or_insert_with(|| {
-        let text = std::fs::read_to_string(keychain_path()).unwrap_or_default();
-        let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
-        list.iter()
+    let written = if cfg!(test) { None } else { std::fs::metadata(keychain_path()).and_then(|m| m.modified()).ok() };
+    if guard.as_ref().is_some_and(|(at, _)| *at != written) {
+        *guard = None;
+    }
+    let (_, items) = guard.get_or_insert_with(|| {
+        let text = read_login(&keychain_path(), "keychain").unwrap_or_default();
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&text).unwrap_or_default();
+        let items = list.iter()
             .filter_map(|v| {
                 let field = |k: &str| v[k].as_str().map(str::to_owned);
                 let hex = field("data")?;
                 let data = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)).collect::<Result<_, _>>().ok()?;
                 Some(KeychainItem { service: field("service")?, account: field("account")?, data })
             })
-            .collect()
+            .collect();
+        (written, items)
     });
     f(items)
 }
@@ -862,20 +916,11 @@ fn save_keychain(items: &[KeychainItem]) {
     if cfg!(test) {
         return; // never touch the real guest home from tests
     }
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = keychain_path();
-    let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap());
-    let tmp = format!("{path}.tmp");
     let list: Vec<serde_json::Value> = items
         .iter()
         .map(|i| serde_json::json!({ "service": i.service, "account": i.account, "data": i.data.iter().map(|b| format!("{b:02x}")).collect::<String>() }))
         .collect();
-    let text = serde_json::to_string(&list).unwrap_or_default();
-    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()));
-    if written.is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    write_login(&keychain_path(), "keychain", serde_json::to_string(&list).unwrap_or_default().as_bytes());
 }
 /// A query or attribute dictionary's value for a Security key (our kSec... constants hold their own names).
 fn sec_value(attributes: Id, key: &str) -> Id {
@@ -1012,6 +1057,14 @@ mod tests {
     }
 
     #[test]
+    fn shared_cookie_file() {
+        let touched = ["a\t.x\t/", "gone\t.x\t/"].map(str::to_owned).into();
+        let theirs = "a\told\t.x\t/\t9\t1\nlogin\trenewed\t.x\t/\t9\t1\ngone\t1\t.x\t/\t9\t1\n";
+        let ours = "a\tnew\t.x\t/\t9\t1\nlogin\tstale\t.x\t/\t9\t1\n";
+        assert_eq!(cookie_lines(theirs, &touched, false) + &cookie_lines(ours, &touched, true), "login\trenewed\t.x\t/\t9\t1\na\tnew\t.x\t/\t9\t1\n");
+    }
+
+    #[test]
     fn percent_encoding() {
         let mut query = [false; 128];
         for (i, m) in query.iter_mut().enumerate() {
@@ -1023,7 +1076,7 @@ mod tests {
     #[test]
     fn keychain_round_trip() {
         super::super::foundation::init();
-        *KEYCHAIN.lock().unwrap() = Some(Vec::new());
+        *KEYCHAIN.lock().unwrap() = Some((None, Vec::new()));
         let item = |extra: &[(&str, Id)]| {
             let mut e = vec![(s("kSecAttrService"), s("https://www.roblox.com/")), (s("kSecAttrAccount"), s("SharedROBLOSECURITY"))];
             e.extend(extra.iter().map(|&(k, v)| (s(k), v)));

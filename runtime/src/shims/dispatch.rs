@@ -82,7 +82,7 @@ extern "C" fn worker(_: usize) -> usize {
 fn pool_submit(w: Work) {
     POOL.lock().unwrap().push_back(w);
     // Grow the pool when nobody is idle, up to twice the CPU count (blocking jobs exist).
-    let max = 2 * unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as usize;
+    let max = 2 * super::posix::ncpu() as usize;
     if IDLE.load(Acquire) == 0 && WORKERS.load(Acquire) < max.max(4) {
         WORKERS.fetch_add(1, AcqRel);
         super::pthread::spawn(worker, 0);

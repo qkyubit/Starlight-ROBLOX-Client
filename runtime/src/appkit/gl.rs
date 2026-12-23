@@ -167,10 +167,10 @@ fn ctx(this: Id) -> &'static mut Context {
     state::<Context>(this).expect("not an NSOpenGLContext we created")
 }
 
-/// The launcher's latency setting wins over the game's swap interval.
+/// The user's vsync setting wins over the game's swap interval. OpenGL knows only waiting (fifo) and not waiting.
 fn swap_interval(requested: i32) -> i32 {
     static OVERRIDE: OnceLock<Option<i32>> = OnceLock::new();
-    OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_SWAP_INTERVAL").ok().and_then(|v| v.parse().ok())).unwrap_or(requested)
+    OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_VSYNC").ok().map(|v| (v == "fifo") as i32)).unwrap_or(requested)
 }
 
 /// A hidden window for contexts made current before they have a view.

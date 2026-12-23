@@ -95,7 +95,8 @@ fn shared_application() -> Id {
 fn sdl_init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
-        sdl::SDL_SetHint(c"SDL_APP_ID".as_ptr(), c"com.roblox.RobloxPlayer".as_ptr());
+        // The launcher's starlight-roblox.desktop: desktops without window icons (GNOME) take name and icon from there.
+        sdl::SDL_SetHint(c"SDL_APP_ID".as_ptr(), c"starlight-roblox".as_ptr());
         sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"wayland,x11".as_ptr());
         if !sdl::SDL_Init(sdl::INIT_VIDEO | sdl::INIT_GAMEPAD) {
             eprintln!("starlight-rt: SDL_Init: {}", sdl::error());
@@ -496,13 +497,31 @@ fn window_for_sdl(id: u32) -> Id {
 /// Height of a title bar above the content (AppKit frames include it; SDL windows do not).
 const TITLE_BAR: f64 = 0.0;
 
+/// What the title bar shows: the user's own title (`STARLIGHT_WINDOW_TITLE`), else the one Roblox sets.
+fn shown_title(roblox: &str) -> CString {
+    let own = std::env::var("STARLIGHT_WINDOW_TITLE").unwrap_or_default();
+    CString::new(if own.is_empty() { roblox } else { &own }.replace('\0', "")).unwrap()
+}
+fn set_icon(win: *mut sdl::Window) {
+    static PNG: &[u8] = include_bytes!("../../../launcher/ui/icon.png"); // icon.svg: rsvg-convert -w 256 -h 256
+    unsafe {
+        let icon = sdl::SDL_LoadPNG_IO(sdl::SDL_IOFromConstMem(PNG.as_ptr().cast(), PNG.len()), true);
+        if icon.is_null() || !sdl::SDL_SetWindowIcon(win, icon) {
+            eprintln!("starlight-rt: window icon: {}", sdl::error());
+        }
+        sdl::SDL_DestroySurface(icon);
+    }
+}
+
 extern "C" fn win_init(this: Id, _: Sel, content: Rect, style: usize, _backing: usize, _defer: bool) -> Id {
-    let title = c"Roblox";
+    let title = shown_title("Roblox");
     let api = if crate::metal::enabled() { sdl::WINDOW_VULKAN } else { sdl::WINDOW_OPENGL };
     let flags = api | sdl::WINDOW_HIDDEN | sdl::WINDOW_HIGH_PIXEL_DENSITY | if style & 8 != 0 { sdl::WINDOW_RESIZABLE } else { 0 };
     let win = unsafe { sdl::SDL_CreateWindow(title.as_ptr(), (content.size.w * point_scale()) as i32, (content.size.h * point_scale()) as i32, flags) };
     if win.is_null() {
         eprintln!("starlight-rt: SDL_CreateWindow: {}", sdl::error());
+    } else {
+        set_icon(win);
     }
     let sdl_id = unsafe { sdl::SDL_GetWindowID(win) };
     WINDOWS_BY_SDL.lock().unwrap().push((sdl_id, this));
@@ -590,8 +609,7 @@ extern "C" fn win_title(this: Id, _: Sel) -> Id {
 }
 extern "C" fn win_set_title(this: Id, _: Sel, title: Id) {
     let t = string(title);
-    let c = CString::new(t.replace('\0', "")).unwrap();
-    unsafe { sdl::SDL_SetWindowTitle(w(this).sdl, c.as_ptr()) };
+    unsafe { sdl::SDL_SetWindowTitle(w(this).sdl, shown_title(&t).as_ptr()) };
     w(this).title = t;
 }
 extern "C" fn win_order_front(this: Id, _: Sel, _sender: Id) {
@@ -1297,6 +1315,9 @@ static MOUSE: Mutex<Point> = Mutex::new(Point { x: 0.0, y: 0.0 });
 /// edges, which would leave Roblox's view (and its mouseMoved: tracking) behind; so while locked,
 /// events report this frozen point (window coordinates, origin bottom left).
 static LOCKED_AT: Mutex<Option<Point>> = Mutex::new(None);
+/// How far the pointer was warped since the last mouse event, while locked (`y` down, as in deltaY). macOS adds that to the
+/// next event's delta, and Roblox subtracts it there (shift lock warps to the middle): without it, the camera jumped.
+static WARPED: Mutex<Point> = Mutex::new(Point { x: 0.0, y: 0.0 });
 static MOUSE_BUTTONS: AtomicUsize = AtomicUsize::new(0);
 
 /// SDL_Keymod -> NSEventModifierFlags (CapsLock 1<<16, Shift 1<<17, Control 1<<18,
@@ -1505,10 +1526,11 @@ pub fn handle_sdl_event(e: &sdl::Event) {
             let (x, y, dx, dy) = (e.f32(28) as f64 / k, e.f32(32) as f64 / k, e.f32(36) as f64 / k, e.f32(40) as f64 / k);
             let p = LOCKED_AT.lock().unwrap().unwrap_or(Point { x, y: height - y });
             *MOUSE.lock().unwrap() = p;
+            let warped = std::mem::take(&mut *WARPED.lock().unwrap());
             let buttons = e.u32(24);
             let kind = if buttons & 1 != 0 { 6 } else if buttons & 4 != 0 { 7 } else if buttons & 2 != 0 { 27 } else { 5 };
             let mut event = base(kind, p);
-            event.delta = Point { x: dx, y: dy };
+            event.delta = Point { x: dx + warped.x, y: dy + warped.y };
             let movers = update_tracking(window, Some(p), mods);
             let event = make_event(event);
             dispatch(event);
@@ -1605,27 +1627,41 @@ extern "C" fn cg_display_screen_size(display: u32) -> Size {
 /// CGAssociateMouseAndMouseCursorPosition(false) is how a Mac game locks the pointer:
 /// relative mouse mode, with raw deltas in the mouse events.
 extern "C" fn cg_associate_mouse(connected: bool) -> i32 {
+    let was = *LOCKED_AT.lock().unwrap();
+    if was.is_some() == connected {
+        *WARPED.lock().unwrap() = Point::default();
+    }
     let key = app().key_window;
     if key != 0 {
+        if let Some(p) = was.filter(|_| connected) {
+            // SDL's own idea of the position went along with the movement: the pointer comes back where it was locked.
+            warp(key, p);
+        }
         unsafe { sdl::SDL_SetWindowRelativeMouseMode(w(key).sdl, !connected) };
     }
     *LOCKED_AT.lock().unwrap() = (!connected).then(|| *MOUSE.lock().unwrap());
     0
 }
-/// Global display coordinates (origin top left) -> the key window's content.
+/// Moves the pointer to a point of the window's content (origin bottom left).
+fn warp(window: Id, p: Point) {
+    let (x, y) = (p.x * point_scale(), (content_size(window).h - p.y) * point_scale());
+    unsafe { sdl::SDL_WarpMouseInWindow(w(window).sdl, x as f32, y as f32) };
+}
+/// Global display coordinates (origin top left) -> the key window's content. Windows have no place on the screen here:
+/// `convertRectToScreen:` and `mouseLocation` give window coordinates, so this does too.
 extern "C" fn cg_warp(p: Point) -> i32 {
     let key = app().key_window;
     if key != 0 {
-        let f = w(key).frame;
-        let screen_h = display_bounds(false).size.h;
-        let top = screen_h - (f.origin.y + f.size.h);
-        let (x, y) = (p.x - f.origin.x, p.y - top - TITLE_BAR);
-        unsafe { sdl::SDL_WarpMouseInWindow(w(key).sdl, (x * point_scale()) as f32, (y * point_scale()) as f32) };
-        // The (hidden) cursor now sits at the warp target, also when the pointer is locked.
-        let at = Point { x: x.clamp(0.0, f.size.w - 1.0), y: (f.size.h - TITLE_BAR - y).clamp(1.0, f.size.h - TITLE_BAR) };
-        *MOUSE.lock().unwrap() = at;
-        if let Some(l) = LOCKED_AT.lock().unwrap().as_mut() {
-            *l = at;
+        let size = content_size(key);
+        let at = Point { x: p.x.clamp(0.0, size.w - 1.0), y: (display_bounds(false).size.h - p.y).clamp(1.0, size.h) };
+        let from = std::mem::replace(&mut *MOUSE.lock().unwrap(), at);
+        match LOCKED_AT.lock().unwrap().as_mut() {
+            Some(l) => {
+                *l = at;
+                let mut d = WARPED.lock().unwrap();
+                *d = Point { x: d.x + at.x - from.x, y: d.y + from.y - at.y };
+            }
+            None => warp(key, at),
         }
     }
     0
@@ -1996,4 +2032,42 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
     t.extend(gl::symbols());
     t.extend(runloop::symbols());
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shift lock: Roblox locks the pointer, warps it to the middle and takes the warp off the next event's delta.
+    #[test]
+    fn a_warp_counts_as_movement() {
+        // SAFETY: the only test that opens a window, and nothing else reads this variable.
+        unsafe { std::env::set_var("SDL_VIDEO_DRIVER", "dummy") };
+        crate::objc::foundation::init();
+        install();
+        app_shared(0, sel("sharedApplication"));
+        let window = win_init(msg0(class_named("NSWindow").unwrap() as Id, sel("alloc")), sel("init"), Rect::new(90.0, 50.0, 800.0, 600.0), 8, 0, false);
+        app().key_window = window;
+        let motion = |x: f32, y: f32, dx: f32, dy: f32| {
+            let mut e = sdl::Event([0; 128]);
+            e.0[..4].copy_from_slice(&sdl::EVENT_MOUSE_MOTION.to_le_bytes());
+            e.0[16..20].copy_from_slice(&w(window).sdl_id.to_le_bytes());
+            for (i, v) in [x, y, dx, dy].iter().enumerate() {
+                e.0[28 + i * 4..32 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            handle_sdl_event(&e);
+            let e = ev(app().current_event);
+            ([e.location.x, e.location.y], [e.delta.x, e.delta.y])
+        };
+        let global = |x: f64, y: f64| Point { x, y: display_bounds(false).size.h - y }; // window point -> what Roblox passes
+        assert_eq!(motion(100.0, 500.0, 5.0, 6.0), ([100.0, 100.0], [5.0, 6.0]));
+        cg_associate_mouse(false);
+        cg_warp(global(400.0, 300.0));
+        assert_eq!(motion(103.0, 504.0, 3.0, 4.0), ([400.0, 300.0], [303.0, -196.0]), "the warp is in the first delta, y down");
+        assert_eq!(motion(106.0, 508.0, 3.0, 4.0), ([400.0, 300.0], [3.0, 4.0]), "and only there");
+        cg_warp(global(400.0, 300.0));
+        assert_eq!(motion(109.0, 512.0, 3.0, 4.0).1, [3.0, 4.0], "a warp to the same place is no movement");
+        cg_associate_mouse(true);
+        assert_eq!(ev_class_mouse_location(0, sel("mouseLocation")), Point { x: 400.0, y: 300.0 });
+    }
 }

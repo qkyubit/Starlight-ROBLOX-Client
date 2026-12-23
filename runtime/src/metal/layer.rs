@@ -131,6 +131,18 @@ fn surface_format(pf: u64) -> u32 {
     }
 }
 
+/// The user's choice (`STARLIGHT_VSYNC`: fifo, mailbox, immediate), else Roblox's `displaySyncEnabled`. A driver without the
+/// chosen one of the two that never wait gets the other; FIFO (2) is the one every driver has.
+fn present_mode(choice: Option<&str>, sync: bool, modes: &[u32]) -> u32 {
+    let order: &[u32] = match choice {
+        Some("fifo") => &[],
+        Some("immediate") => &[0, 1],
+        None if sync => &[],
+        _ => &[1, 0],
+    };
+    order.iter().copied().find(|m| modes.contains(m)).unwrap_or(2)
+}
+
 fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>) -> Option<Swapchain> {
     if let Some(o) = &mut old && o.pacer.take().is_some() {
         pacer::free_drawn(&std::mem::take(&mut o.textures)); // its thread has let go of the swapchain
@@ -162,13 +174,11 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>)
     let mut caps: SurfaceCapabilitiesKHR = unsafe { std::mem::zeroed() };
     call!(g.f, get_physical_device_surface_capabilities_khr(g.phys, surface, &mut caps));
     let extent = if caps.current_extent.width != u32::MAX { caps.current_extent } else { Extent2D { width: size_w, height: size_h } };
-    // Present mode: displaySyncEnabled (default YES) → FIFO; off → MAILBOX, else IMMEDIATE.
     let mut n = 0;
     call!(g.f, get_physical_device_surface_present_modes_khr(g.phys, surface, &mut n, std::ptr::null_mut()));
     let mut modes = vec![0u32; n as usize];
     call!(g.f, get_physical_device_surface_present_modes_khr(g.phys, surface, &mut n, modes.as_mut_ptr()));
-    let sync = b.u("displaySyncEnabled") != 0 && std::env::var("STARLIGHT_SWAP_INTERVAL").map_or(true, |v| v != "0");
-    let mode = if sync { 2 } else if modes.contains(&1) { 1 } else if modes.contains(&0) { 0 } else { 2 };
+    let mode = present_mode(std::env::var("STARLIGHT_VSYNC").ok().as_deref(), b.u("displaySyncEnabled") != 0, &modes);
     let drawables = b.u("maximumDrawableCount").clamp(2, 3) as u32;
     let vkf = surface_format(pf);
     let paced = super::framegen::on() && vkf == 44; // the made-up pictures are written as BGRA8Unorm
@@ -606,5 +616,17 @@ pub fn register_display_link(object: Option<*mut Class>) {
     }, &[]);
     if let Some(view) = class_named("NSView") {
         add_methods(view, [(crate::objc::sel("displayLinkWithTarget:selector:"), view_display_link as *const () as usize)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn present_mode() {
+        use super::present_mode as mode;
+        let all = [0, 1, 2, 3];
+        assert_eq!([Some("fifo"), Some("mailbox"), Some("immediate"), None].map(|c| mode(c, true, &all)), [2, 1, 0, 2]);
+        assert_eq!(mode(None, false, &all), 1);
+        assert_eq!((mode(Some("mailbox"), true, &[0, 2]), mode(Some("immediate"), true, &[1, 2]), mode(Some("immediate"), true, &[2])), (0, 1, 2), "fallbacks");
     }
 }

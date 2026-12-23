@@ -35,10 +35,10 @@ pub fn slots() -> Vec<String> {
     s
 }
 pub fn custom_dir() -> PathBuf {
-    data_dir().join("custom")
+    profiles::dir().join("custom")
 }
 fn presets_dir() -> PathBuf {
-    data_dir().join("presets")
+    profiles::dir().join("presets")
 }
 
 /// The overlay folders for STARLIGHT_MODS: the user's mods first (they win), then the presets.
