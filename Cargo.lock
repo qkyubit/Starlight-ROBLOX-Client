@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "starlight"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "serde",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "starlight-rt"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "serde_json",
