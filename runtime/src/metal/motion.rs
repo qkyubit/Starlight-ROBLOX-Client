@@ -276,6 +276,8 @@ struct State {
     shared: Vec<Shared>,
     /// The frame `draws` are from.
     recorded: u64,
+    /// The command buffer they were last recorded in.
+    cmd: usize,
     /// The frame `offsets` and `shared` are from.
     frame: u64,
     sampler: u64,
@@ -293,19 +295,23 @@ struct Stats {
     repeated: usize,
     unknown: usize,
     late: usize,
+    left: usize,
+    between: usize,
+    elsewhere: usize,
     bytes: u64,
     time: std::time::Duration,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// A geometry pass ended.
-pub fn add(draws: &mut Vec<Draw>) {
+pub fn add(cmd: usize, draws: &mut Vec<Draw>) {
     if !draws.is_empty() {
         let mut guard = STATE.lock().unwrap();
         let st = guard.get_or_insert_default();
         if std::mem::replace(&mut st.recorded, super::temporal::frame()) != st.recorded {
             st.draws.clear(); // of a frame that was not upscaled
         }
+        st.cmd = cmd;
         st.draws.append(draws);
     }
 }
@@ -331,6 +337,19 @@ pub struct Frame<'a> {
     pub show: bool,
 }
 
+/// This frame's draws. A frame that is not upscaled leaves its own behind, and `add` clears them only when the next one has any:
+/// drawn again after their buffers were freed, they can hang the GPU.
+fn take_draws(st: &mut State, frame: u64, cmd: usize) -> Vec<Draw> {
+    if st.recorded != frame {
+        st.stats.left += st.draws.len();
+        st.draws.clear();
+    }
+    if st.cmd != cmd {
+        st.stats.elsewhere += st.draws.len();
+    }
+    std::mem::take(&mut st.draws)
+}
+
 /// The pipelines that are built, with each draw's key.
 fn ready(draws: &[Draw]) -> Vec<(&Draw, &Pipeline, u64)> {
     let mut seen: HashMap<u64, u64> = HashMap::new();
@@ -354,7 +373,7 @@ pub fn solid(g: &Gpu, cmd: usize, f: &Frame) {
     let Some(st) = guard.as_mut() else { return };
     let start = std::time::Instant::now();
     super::gpu::marks::step(g, cmd, super::gpu::marks::GAME, || "motion vectors of solid objects".into());
-    let draws = std::mem::take(&mut st.draws);
+    let draws = take_draws(st, f.number, cmd);
     if st.frame.wrapping_add(1) != f.number {
         st.offsets.clear();
         st.shared.clear();
@@ -363,7 +382,11 @@ pub fn solid(g: &Gpu, cmd: usize, f: &Frame) {
         let mut pc = [0f32; 19];
         pc[..16].copy_from_slice(reproj);
         pc[16..].copy_from_slice(&[f.motion.width as f32, f.motion.height as f32, f.show as u32 as f32]);
-        repeat(g, cmd, st, &ready(&draws), f.motion, Some((&pc, [f.depth, f.past])));
+        // See-through surfaces between the solid ones wait for `finish`: their pipelines take other descriptors, and drawn
+        // with these they read constants that are not there, which hangs the GPU.
+        let (later, solid): (Vec<_>, Vec<_>) = ready(&draws).into_iter().partition(|d| d.1.see_through);
+        st.stats.between += later.len();
+        repeat(g, cmd, st, &solid, f.motion, Some((&pc, [f.depth, f.past])));
     }
     st.draws = draws; // `finish` keeps their buffers
     st.stats.time += start.elapsed();
@@ -375,7 +398,7 @@ pub fn finish(g: &Gpu, cmd: usize, f: &Frame) {
     let Some(st) = guard.as_mut() else { return };
     let start = std::time::Instant::now();
     super::gpu::marks::step(g, cmd, super::gpu::marks::GAME, || "motion vectors of see-through objects".into());
-    let mut draws = std::mem::take(&mut st.draws);
+    let mut draws = take_draws(st, f.number, cmd);
     let all = ready(&draws);
     let see_through: Vec<_> = all.iter().filter(|d| d.1.see_through).copied().collect();
     if let Some(reproj) = f.reproj && !see_through.is_empty() {
@@ -397,8 +420,8 @@ pub fn finish(g: &Gpu, cmd: usize, f: &Frame) {
         let since = *s.since.get_or_insert(start);
         if since.elapsed().as_secs() >= 5 {
             let n = s.frames as usize;
-            eprintln!("starlight-rt: object motion: {} draws a frame ({} see-through), {} repeated, {} new or changed, {} KiB kept, {:.0} us; {} skipped in all, their pipeline came late",
-                s.draws / n, s.see_through / n, s.repeated / n, s.unknown / n, s.bytes / 1024 / n as u64, s.time.as_secs_f64() * 1e6 / n as f64, s.late);
+            eprintln!("starlight-rt: object motion: {} draws a frame ({} see-through), {} repeated, {} new or changed, {} KiB kept, {:.0} us; {} skipped in all, their pipeline came late; {} of frames that were not upscaled dropped, {} see-through ones between solid ones, {} from another command buffer",
+                s.draws / n, s.see_through / n, s.repeated / n, s.unknown / n, s.bytes / 1024 / n as u64, s.time.as_secs_f64() * 1e6 / n as f64, s.late, s.left, s.between, s.elsewhere);
             *s = Stats::default();
         }
     }
@@ -824,6 +847,47 @@ pub fn selftest() -> Result<(), String> {
             bad += !ok as u32;
             println!("{kind}: {what}: motion {mx:.2}, {my:.2} px (expected {want:.2}, 0) {}", if ok { "ok" } else { "WRONG" });
         }
+        // The next frame has the objects but is not upscaled (no `finish`), then their buffers go. In the frame after it nothing is
+        // drawn: the old draws must not come back (with STARLIGHT_VK_VALIDATE=1, buffers that are gone show).
+        let camera = buffer(&bytes(&[&[0.8f32, 0.0, 0.0, 0.0, 0.0, 1.42, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, -1.0, 0.0][..], &[0.0; 232]].concat()));
+        for drawn in [true, false] {
+            super::layer::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let slots: Vec<(u64, Vec<Id>)> = data([-2.0, 2.0]).iter().map(|(slot, v)| (*slot, v.iter().map(|b| buffer(b)).collect())).collect();
+            let cmd = send!(queue, "commandBuffer");
+            for (color, depth) in [(color, depth), (post, 0)] {
+                let rp = new_of("MTLRenderPassDescriptor");
+                let a = send!(send!(rp, "colorAttachments"), "objectAtIndexedSubscript:", 0 => u64);
+                bag(a).objs.insert("texture".into(), retain(color));
+                bag(a).vals.insert("loadAction".into(), 2);
+                if depth != 0 {
+                    let a = send!(rp, "depthAttachment");
+                    bag(a).objs.insert("texture".into(), retain(depth));
+                    bag(a).vals.extend([("loadAction".into(), 2), ("clearDepth".into(), WALL.to_bits())]);
+                }
+                let e = send!(cmd, "renderCommandEncoderWithDescriptor:", rp => Id);
+                if depth != 0 {
+                    send!(e, "setVertexBuffer:offset:atIndex:", camera => Id, 0 => u64, 0 => u64);
+                }
+                if depth != 0 && drawn {
+                    send!(e, "setRenderPipelineState:", pipeline => Id);
+                    send!(e, "setDepthStencilState:", ds => Id);
+                    send!(e, "setVertexBuffer:offset:atIndex:", mesh => Id, 0 => u64, 30 => u64);
+                    send!(e, "setVertexBuffer:offset:atIndex:", numbers => Id, 0 => u64, 29 => u64);
+                    send!(e, "setFragmentBuffer:offset:atIndex:", camera => Id, 0 => u64, 0 => u64);
+                    for (slot, buffers) in &slots {
+                        send!(e, "setVertexBuffer:offset:atIndex:", buffers[0] => Id, 0 => u64, *slot => u64);
+                    }
+                    send!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", 3 => u64, 0 => u64, 6 => u64, 1 => u64, 0 => u64);
+                }
+                send!(e, "endEncoding");
+            }
+            send!(cmd, "commit");
+            send!(cmd, "waitUntilCompleted");
+            slots.into_iter().flat_map(|s| s.1).for_each(|b| release(b));
+        }
+        let old = STATE.lock().unwrap().as_ref().map_or(0, |s| s.draws.len());
+        bad += (old > 0) as u32;
+        println!("{kind}: {old} draws of an earlier frame came back {}", if old == 0 { "ok" } else { "WRONG" });
     }
     if bad > 0 { Err(format!("{bad} motion vectors are wrong")) } else { Ok(()) }
 }

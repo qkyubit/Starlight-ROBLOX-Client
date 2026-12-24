@@ -1097,7 +1097,7 @@ extern "C" fn enc_end(this: Id, _: Sel) {
                 e.query_open = false;
             }
             call!(g.f, cmd_end_rendering(e.cmd));
-            super::motion::add(&mut e.draws);
+            super::motion::add(e.cmd, &mut e.draws);
             if let Some(vb) = buffer(e.visibility) {
                 for &(q, offset) in &e.pending_queries {
                     call!(g.f, cmd_copy_query_pool_results(e.cmd, e.queries, q, 1, vb.buf, offset, 8, 1 | 2)); // 64-bit, wait
