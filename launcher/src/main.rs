@@ -54,7 +54,7 @@ block_telemetry = true
 block_hosts = []
 
 # How frames reach the screen: "fifo" = vsync (even, a little later), "mailbox" = no waiting and no tearing (always the
-# newest frame), "immediate" = no waiting, may tear.
+# newest frame), "immediate" = no waiting, may tear, and more frames than the screen shows (up to Roblox's own limit).
 vsync = "mailbox"
 
 # Probe the path MTU before launch (cached; re-probe with `starlight mtu`) and hand it
@@ -1388,7 +1388,7 @@ fn prepare_launch(config: &Config, target: Option<&str>, opts: &RunOptions, logi
     }
     if opts.no_fps_cap {
         // Roblox also paces to the screen refresh it is told about (see the runtime's STARLIGHT_DISPLAY_HZ).
-        cmd.env("STARLIGHT_DISPLAY_HZ", "9999");
+        cmd.env("STARLIGHT_DISPLAY_HZ", "1000");
     }
     if opts.gl {
         cmd.env("STARLIGHT_METAL", "0");

@@ -715,7 +715,7 @@ fn offer(e: &sdl::Event, window: Id) -> bool {
                     return false; // pressed in the game
                 }
             }
-            let key = unsafe { sdl::SDL_GetKeyFromScancode(scancode, sdl::SDL_GetModState() & !0xC0, false) };
+            let key = super::typed_key(scancode, e.u16(32));
             let keyval = keyval(scancode).unwrap_or_else(|| unsafe { (api.gdk_unicode_to_keyval)(key) });
             Gdk::new(api, if down { 8 } else { 9 }, root).put(20, time()).put(24, state_bits()).put(28, keyval).put(48, keycode(api, keyval)).device(true).send();
             true

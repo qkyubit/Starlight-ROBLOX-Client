@@ -6,7 +6,7 @@ pub const CLIENT: &[(&str, &str, &str, &str)] = &[
     ("SavedQualityLevel", "Graphics", "Graphics quality", "Roblox's menu level: 0 = automatic, 1–10."),
     ("GraphicsQualityLevel", "Graphics", "Internal quality level", "The finer level behind the menu (1–21); not shown in Roblox's menu."),
     ("MaxQualityEnabled", "Graphics", "Maximum quality", ""),
-    ("FramerateCap", "Graphics", "Frame rate limit", "Frames per second; 9999 = no limit (also see --no-fps-cap)."),
+    ("FramerateCap", "Graphics", "Frame rate limit", "Frames per second; 9999 = no limit. More than the screen shows only with Vsync off."),
     ("GraphicsOptimizationMode", "Graphics", "Graphics optimisation mode", "Raw value."),
     ("Fullscreen", "Window", "Fullscreen", ""),
     ("StartMaximized", "Window", "Start maximised", ""),

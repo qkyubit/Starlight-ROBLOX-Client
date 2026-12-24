@@ -154,6 +154,8 @@ unsafe extern "C" {
     pub fn SDL_WaitEventTimeout(e: *mut Event, ms: i32) -> bool;
     pub fn SDL_PushEvent(e: *mut Event) -> bool;
     pub fn SDL_SetWindowRelativeMouseMode(w: *mut Window, enabled: bool) -> bool;
+    pub fn SDL_SetWindowMouseRect(w: *mut Window, rect: *const Rect) -> bool;
+    pub fn SDL_GetCurrentVideoDriver() -> *const c_char;
     pub fn SDL_WarpMouseInWindow(w: *mut Window, x: f32, y: f32);
     pub fn SDL_ShowCursor() -> bool;
     pub fn SDL_HideCursor() -> bool;

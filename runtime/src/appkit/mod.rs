@@ -1193,12 +1193,12 @@ extern "C" fn screen_description(_this: Id, _: Sel) -> Id {
     autorelease(d)
 }
 /// The primary display's refresh rate in Hz (SDL_DisplayMode.refresh_rate, at byte 20), or
-/// STARLIGHT_DISPLAY_HZ. Roblox paces its frames to what NSScreen reports, so the launcher's
-/// --no-fps-cap reports a high rate to lift that pacing (with vsync off, nothing else limits it).
+/// STARLIGHT_DISPLAY_HZ. Roblox paces its frames to what NSScreen reports, vsync or not, so with vsync off (and
+/// the launcher's --no-fps-cap) it hears a high rate: then only its own "Maximum Frame Rate" limits it, as on Windows.
 pub fn refresh_rate() -> f64 {
     static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     let made = crate::metal::framegen::on();
-    if let Some(hz) = *OVERRIDE.get_or_init(|| std::env::var("STARLIGHT_DISPLAY_HZ").ok().and_then(|v| v.parse().ok()).filter(|&v: &f64| v > 0.0))
+    if let Some(hz) = *OVERRIDE.get_or_init(|| reported_rate(std::env::var("STARLIGHT_DISPLAY_HZ").ok(), std::env::var("STARLIGHT_VSYNC").ok()))
         && !made
     {
         return hz;
@@ -1207,6 +1207,11 @@ pub fn refresh_rate() -> f64 {
     let hz = if mode.is_null() { 0.0 } else { f64::from(unsafe { *(mode.add(20) as *const f32) }) };
     // Frame generation fills in every other refresh, so Roblox draws for a screen half as fast (whatever the override says).
     (if hz > 0.0 { hz } else { 60.0 }) / if made { 2.0 } else { 1.0 }
+}
+/// The refresh rate to report instead of the screen's, if any. Not above 1000: the display link ticks at this rate on the main
+/// thread, and 9999 kept it so busy that frames stalled for 30 ms, 20 times a second.
+fn reported_rate(hz: Option<String>, vsync: Option<String>) -> Option<f64> {
+    hz.and_then(|v| v.parse().ok()).filter(|&v| v > 0.0).or((vsync.as_deref() == Some("immediate")).then_some(1000.0))
 }
 extern "C" fn screen_max_fps(_this: Id, _: Sel) -> isize {
     refresh_rate().round() as isize
@@ -1383,7 +1388,7 @@ pub fn mac_keycode(scancode: u32) -> Option<u16> {
 
 /// The characters AppKit reports for a key: text for printable keys, private-use function
 /// key codes (NSUpArrowFunctionKey = 0xF700, ...) for the rest.
-fn key_chars(scancode: u32, key: u32, shift: bool) -> String {
+fn key_chars(scancode: u32, key: u32) -> String {
     let special = match scancode {
         40 | 88 => Some('\r'),
         41 => Some('\u{1b}'),
@@ -1407,15 +1412,24 @@ fn key_chars(scancode: u32, key: u32, shift: bool) -> String {
         return c.to_string();
     }
     match char::from_u32(key) {
-        Some(c) if !c.is_control() => {
-            if shift { shifted(c).to_string() } else { c.to_string() }
-        }
+        Some(c) if !c.is_control() => c.to_string(),
         _ => String::new(),
     }
 }
-fn shifted(c: char) -> char {
-    const PAIRS: &[(char, char)] = &[('1', '!'), ('2', '@'), ('3', '#'), ('4', '$'), ('5', '%'), ('6', '^'), ('7', '&'), ('8', '*'), ('9', '('), ('0', ')'), ('-', '_'), ('=', '+'), ('[', '{'), (']', '}'), ('\\', '|'), (';', ':'), ('\'', '"'), (',', '<'), ('.', '>'), ('/', '?'), ('`', '~')];
-    PAIRS.iter().find(|p| p.0 == c).map_or(c.to_ascii_uppercase(), |p| p.1)
+/// The SDL key code (for text keys: the character) a key types with these modifiers (SDL_Keymod), in the user's keyboard layout.
+fn typed_key(scancode: u32, mods: u16) -> u32 {
+    const CAPS: u16 = 0x2000;
+    const NUM: u16 = 0x1000;
+    match scancode {
+        84..=87 => u32::from(b"/*-+"[scancode as usize - 84]), // the keypad; SDL has its own key codes for it
+        89..=99 if mods & NUM != 0 => u32::from(b"1234567890."[scancode as usize - 89]),
+        _ => {
+            let key = unsafe { sdl::SDL_GetKeyFromScancode(scancode, mods, false) };
+            // SDL's layout tables miss Shift with Caps Lock together and answer as for Shift alone.
+            let small = |c: char| c.to_lowercase().next().map_or(key, u32::from);
+            if mods & CAPS != 0 && mods & 0x3 != 0 { char::from_u32(key).map_or(key, small) } else { key }
+        }
+    }
 }
 
 fn uptime() -> f64 {
@@ -1529,8 +1543,8 @@ pub fn handle_sdl_event(e: &sdl::Event) {
             }
             event.key_code = code;
             event.repeat = repeat;
-            event.chars = key_chars(scancode, key, mods & (1 << 17) != 0);
-            event.chars_plain = key_chars(scancode, key, false);
+            event.chars = key_chars(scancode, typed_key(scancode, e.u16(32)));
+            event.chars_plain = key_chars(scancode, key);
             if event.kind == 10 && textview::paste_shortcut(w(window).first_responder, mods, &event.chars_plain) {
                 return;
             }
@@ -1652,14 +1666,38 @@ extern "C" fn cg_associate_mouse(connected: bool) -> i32 {
             // SDL's own idea of the position went along with the movement: the pointer comes back where it was locked.
             warp(key, p);
         }
-        unsafe { sdl::SDL_SetWindowRelativeMouseMode(w(key).sdl, !connected) };
+        hold_pointer(key, (!connected).then(|| *MOUSE.lock().unwrap()));
     }
     *LOCKED_AT.lock().unwrap() = (!connected).then(|| *MOUSE.lock().unwrap());
     0
 }
+/// Relative mouse mode with the pointer held at a point of the window's content; `None` lets it go.
+fn hold_pointer(window: Id, at: Option<Point>) {
+    // Wayland keeps a held pointer still. X11 only keeps it inside the window, where everyone sees it wander (it stays visible,
+    // see `sdl_init`), so there it also gets an area of one pixel. SDL moves no pointer that has an area: that goes first.
+    static X11: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let x11 = *X11.get_or_init(|| {
+        let driver = unsafe { sdl::SDL_GetCurrentVideoDriver() };
+        !driver.is_null() && unsafe { std::ffi::CStr::from_ptr(driver) } == c"x11"
+    });
+    let sdl_window = w(window).sdl;
+    unsafe {
+        if x11 && at.is_none() {
+            sdl::SDL_SetWindowMouseRect(sdl_window, std::ptr::null());
+        }
+        sdl::SDL_SetWindowRelativeMouseMode(sdl_window, at.is_some());
+        if let Some((x, y)) = at.filter(|_| x11).map(|p| window_pixel(window, p)) {
+            sdl::SDL_SetWindowMouseRect(sdl_window, &sdl::Rect { x: x as i32, y: y as i32, w: 1, h: 1 });
+        }
+    }
+}
+/// A point of the window's content (origin bottom left) as SDL counts it.
+fn window_pixel(window: Id, p: Point) -> (f64, f64) {
+    (p.x * point_scale(), (content_size(window).h - p.y) * point_scale())
+}
 /// Moves the pointer to a point of the window's content (origin bottom left).
 fn warp(window: Id, p: Point) {
-    let (x, y) = (p.x * point_scale(), (content_size(window).h - p.y) * point_scale());
+    let (x, y) = window_pixel(window, p);
     unsafe { sdl::SDL_WarpMouseInWindow(w(window).sdl, x as f32, y as f32) };
 }
 /// Global display coordinates (origin top left) -> the key window's content. Windows have no place on the screen here:
@@ -1674,10 +1712,9 @@ extern "C" fn cg_warp(p: Point) -> i32 {
             Some(l) => {
                 if (l.x - at.x).abs() >= 1.0 || (l.y - at.y).abs() >= 1.0 {
                     // The pointer is visible there, and SDL does not move a locked one: let go, move, lock again.
-                    let window = w(key).sdl;
-                    unsafe { sdl::SDL_SetWindowRelativeMouseMode(window, false) };
+                    hold_pointer(key, None);
                     warp(key, at);
-                    unsafe { sdl::SDL_SetWindowRelativeMouseMode(window, true) };
+                    hold_pointer(key, Some(at));
                 }
                 *l = at;
                 let mut d = WARPED.lock().unwrap();
@@ -2062,6 +2099,19 @@ mod tests {
     use super::*;
 
     /// Shift lock: Roblox locks the pointer, warps it to the middle and takes the warp off the next event's delta.
+    #[test]
+    fn typed_characters() {
+        // Scancodes: 8 e, 31 the 2, 36 the 7, 93 keypad 5; SDL answers for a US keyboard while no window is open.
+        let typed = |keys: &[(u32, u16)]| keys.iter().map(|&(s, m)| super::key_chars(s, super::typed_key(s, m))).collect::<String>();
+        assert_eq!(typed(&[(8, 0), (8, 0x1), (8, 0x2000), (8, 0x2001), (8, 0x2002)]), "eEEee");
+        assert_eq!(typed(&[(31, 0x2000), (36, 0x1), (36, 0x2001), (93, 0x1000), (93, 0), (84, 0)]), "2&&5/");
+    }
+    #[test]
+    fn reported_refresh_rate() {
+        let rate = |hz: Option<&str>, vsync: Option<&str>| super::reported_rate(hz.map(Into::into), vsync.map(Into::into));
+        assert_eq!([rate(None, None), rate(None, Some("mailbox")), rate(None, Some("fifo")), rate(Some("0"), None)], [None; 4]);
+        assert_eq!((rate(None, Some("immediate")), rate(Some("144"), Some("immediate"))), (Some(1000.0), Some(144.0)));
+    }
     #[test]
     fn a_warp_counts_as_movement() {
         // SAFETY: the only test that opens a window, and nothing else reads this variable.

@@ -617,7 +617,7 @@ fn editor(config: &Config) -> Value {
         group("Rendering", vec![
             choice("renderer", "Renderer", "Metal shows Roblox's full effects tier; OpenGL is its reduced tier.", &[("metal", "Metal"), ("gl", "OpenGL")]),
             device("gpu", "GPU", "Which graphics card renders. Automatic takes the separate card if there is one. Metal only.", "Automatic", gpus()),
-            choice("vsync", "Vsync", "On waits for the screen: even, but a little later. Fast never waits and shows the newest frame, without tearing. Off never waits and may tear (often only in full screen). OpenGL has only on and off.", &[("fifo", "On (FIFO)"), ("mailbox", "Fast (Mailbox)"), ("immediate", "Off (Immediate)")]),
+            choice("vsync", "Vsync", "On waits for the screen: even, but a little later. Fast never waits and shows the newest frame, without tearing; Roblox still draws at the screen's rate. Off lifts that limit too, up to the Maximum Frame Rate set in Roblox, and may tear (often only in full screen). OpenGL has only on and off.", &[("fifo", "On (FIFO)"), ("mailbox", "Fast (Mailbox)"), ("immediate", "Off (Immediate)")]),
         ]),
         group("Upscaling", {
             let missing: Vec<&str> = [("DLSS", crate::dlss::installed()), ("XeSS", crate::xess::installed())].into_iter().filter(|f| !f.1).map(|f| f.0).collect();
