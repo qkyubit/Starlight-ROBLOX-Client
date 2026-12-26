@@ -7,6 +7,8 @@
 
 pub mod audio;
 pub mod dispatch;
+pub mod files;
+pub mod fsevents;
 pub mod iokit;
 pub mod kqueue;
 pub mod locale;
@@ -14,6 +16,7 @@ pub mod net;
 pub mod relay;
 pub mod signal;
 pub mod posix;
+pub mod process;
 pub mod mach;
 pub mod pthread;
 
@@ -104,7 +107,11 @@ const PASSTHROUGH: &[&str] = &[
     "sinhf", "asinhf", "cbrtf", "erff", "lroundf", "roundl", "powl", "frexpl", "ldexpl", "llroundl", "fmal", "lldiv",
     "pread", "pwrite", "readv", "fchown", "chown", "lchown", "chmod", "dup2", "fsync", "getppid", "fdopen", "fgetc",
     "putchar", "random", "strtok", "strndup", "valloc", "wcscmp", "wcsncpy", "unsetenv", "mkstemp", "mkdtemp", "mlock",
-    "munlock", "futimes", "lutimes", "utimes", "vsscanf", "ttyname_r",
+    "munlock", "dup", "getentropy", "pause", "setuid", "setgid", "setpgid", "chroot", "tzset", "backtrace_symbols", "timezone", "daylight", "tzname", "futimes", "lutimes", "utimes", "vsscanf", "ttyname_r",
+    // for Studio: strings, time, stdio, names (struct group, servent and hostent are laid out alike)
+    "strcoll", "strsignal", "strptime", "ctime", "srandom", "wcscoll", "wcsrchr", "wmemset", "vsprintf", "vasprintf", "perror", "tempnam", "getchar",
+    "flockfile", "funlockfile", "putenv", "posix_madvise", "getgrgid_r", "getservbyname", "getservbyport", "gethostbyname", "ttyname", "hypot",
+    "mbstowcs", "mbsrtowcs", "mbtowc", "wcstombs", "wcsrtombs", "wctomb", "expm1f", "logb", "j0", "j1", "jn", "y0", "y1", "yn",
     // math
     "acos", "acosf", "asin", "asinf", "atan", "atan2", "atan2f", "atanf", "cbrt", "ceil",
     "ceilf", "cos", "cosf", "cosh", "coshf", "erfcf", "exp", "exp2f", "expf", "expm1", "floor",
@@ -122,6 +129,7 @@ const RENAMED: &[(&str, &str)] = &[
     ("_malloc_size", "malloc_usable_size"),
     ("___exp10", "exp10"),
     ("___exp10f", "exp10f"),
+    ("_vfree", "free"),
     ("___strlcat_chk", "strlcat"), // the trailing object-size argument is ignored
     ("___strncpy_chk", "strncpy"),
 ];
@@ -262,6 +270,9 @@ fn build() -> HashMap<&'static str, usize> {
     t.extend(data);
     t.extend(pthread::symbols());
     t.extend(posix::symbols());
+    t.extend(files::symbols());
+    t.extend(fsevents::symbols());
+    t.extend(process::symbols());
     t.extend(locale::symbols());
     t.extend(crate::objc::symbols());
     t.extend(dispatch::symbols());
@@ -310,11 +321,12 @@ fn constant(symbol: &str) -> Option<usize> {
     }
     const SUFFIXES: [&str; 6] = ["Key", "Notification", "Domain", "Type", "Mode", "Name"];
     let looks_constant = name.starts_with('k') && name.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase())
-        || SUFFIXES.iter().any(|s| name.ends_with(s))
-        || name.starts_with("AVMediaType")
+        // (a function such as CFBundleGetValueForInfoDictionaryKey is none)
+        || name.starts_with(|c: char| c.is_ascii_uppercase()) && SUFFIXES.iter().any(|s| name.ends_with(s)) && !["Get", "Copy", "Create", "Set", "Add", "Run", "Is", "Contains"].iter().any(|verb| name.contains(verb))
+        || name.starts_with("AVMediaType") || name.starts_with("UTType") || name.starts_with("WKWebsiteDataType")
         // AppKit/Foundation string constants: NSRunLoopCommonModes, NSDeviceSize, NSAppearanceNameAqua, ...
         // (NS functions such as NSTemporaryDirectory or NSInsetRect must be implemented, not land here.)
-        || name.starts_with("NS") && name.chars().nth(2).is_some_and(|c| c.is_ascii_uppercase());
+        || name.starts_with("NS") && name.chars().nth(2).is_some_and(|c| c.is_ascii_uppercase()) && !name.contains("From");
     looks_constant.then(|| crate::objc::foundation::string_constant(name))
 }
 
@@ -329,9 +341,21 @@ fn base_name(symbol: &str) -> &str {
     s
 }
 
+/// zlib has the same interface and structures on both systems, so the host's own serves.
+fn zlib(symbol: &str) -> Option<usize> {
+    static LIB: OnceLock<usize> = OnceLock::new();
+    let lib = *LIB.get_or_init(|| unsafe { libc::dlopen(c"libz.so.1".as_ptr(), libc::RTLD_NOW) } as usize);
+    let name = std::ffi::CString::new(symbol.strip_prefix('_')?).ok()?;
+    let found = if lib == 0 { std::ptr::null_mut() } else { unsafe { libc::dlsym(lib as *mut _, name.as_ptr()) } };
+    (!found.is_null()).then_some(found as usize)
+}
 /// Host address for `symbol` imported from guest library `library`.
 pub fn lookup(library: &str, symbol: &str) -> Option<usize> {
     let symbol = base_name(symbol);
+    #[cfg(feature = "dev")]
+    if symbol == "_fwrite" && std::env::var_os("STARLIGHT_DEBUG_CRASH").is_some() {
+        return Some(crate::fault::watched_fwrite as *const () as usize);
+    }
     static TABLE: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
     if let Some(&a) = TABLE.get_or_init(build).get(symbol) {
         return Some(a);
@@ -341,6 +365,9 @@ pub fn lookup(library: &str, symbol: &str) -> Option<usize> {
     }
     if library == "OpenGL" {
         return crate::appkit::gl::gl_symbol(symbol);
+    }
+    if library == "libz.1.dylib" {
+        return zlib(symbol);
     }
     if library != "libSystem.B.dylib" {
         return None;

@@ -61,10 +61,22 @@ extern "C" fn ns_get_executable_path(buf: *mut c_char, size: *mut u32) -> c_int 
     0
 }
 
+static ARGS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+/// What _NSGetArgc and _NSGetArgv answer.
+pub fn set_args(argc: &'static i32, argv: &'static *const *const c_char) {
+    let _ = ARGS.set((argc as *const i32 as usize, argv as *const _ as usize));
+}
+extern "C" fn ns_get_argc() -> usize {
+    ARGS.get().map_or(0, |a| a.0)
+}
+extern "C" fn ns_get_argv() -> usize {
+    ARGS.get().map_or(0, |a| a.1)
+}
+
 // ---- open flags and *at() --------------------------------------------------------------
 
 /// Darwin O_* -> Linux. ACCMODE (0-2) matches.
-fn open_flags(f: c_int) -> c_int {
+pub fn open_flags(f: c_int) -> c_int {
     const MAP: [(c_int, c_int); 11] = [
         (0x4, libc::O_NONBLOCK),
         (0x8, libc::O_APPEND),
@@ -81,7 +93,7 @@ fn open_flags(f: c_int) -> c_int {
     MAP.iter().filter(|(mac, _)| f & mac != 0).fold(f & 3, |acc, (_, linux)| acc | linux)
 }
 /// Darwin AT_FDCWD is -2.
-fn at_fd(fd: c_int) -> c_int {
+pub fn at_fd(fd: c_int) -> c_int {
     if fd == -2 { libc::AT_FDCWD } else { fd }
 }
 /// Darwin AT_SYMLINK_NOFOLLOW 0x20, AT_REMOVEDIR 0x80, AT_SYMLINK_FOLLOW 0x40.
@@ -99,7 +111,7 @@ fn at_flags(f: c_int) -> c_int {
     out
 }
 
-fn check(r: c_int) -> c_int {
+pub fn check(r: c_int) -> c_int {
     if r == -1 {
         fix_errno();
     }
@@ -163,6 +175,12 @@ extern "C" fn open(path: *const c_char, flags: c_int, mode: libc::c_uint) -> c_i
 extern "C" fn openat(fd: c_int, path: *const c_char, flags: c_int, mode: libc::c_uint) -> c_int {
     check(unsafe { libc::openat(at_fd(fd), modded(path), open_flags(flags), mode) })
 }
+extern "C" fn shm_open(name: *const c_char, flags: c_int, mode: libc::c_uint) -> c_int {
+    check(unsafe { libc::shm_open(name, open_flags(flags), mode) })
+}
+extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    check(unsafe { libc::shm_unlink(name) })
+}
 /// Host FILE*s, as the stdio passthroughs expect.
 extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
     let f = unsafe { libc::fopen(modded(path), mode) };
@@ -178,7 +196,25 @@ extern "C" fn fchmodat(fd: c_int, path: *const c_char, mode: libc::mode_t, flags
     check(unsafe { libc::fchmodat(at_fd(fd), path, mode, at_flags(flags)) })
 }
 extern "C" fn utimensat(fd: c_int, path: *const c_char, times: *const libc::timespec, flags: c_int) -> c_int {
-    check(unsafe { libc::utimensat(at_fd(fd), path, times, at_flags(flags)) })
+    let times = file_times(times);
+    check(unsafe { libc::utimensat(at_fd(fd), path, times.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), at_flags(flags)) })
+}
+extern "C" fn futimens(fd: c_int, times: *const libc::timespec) -> c_int {
+    let times = file_times(times);
+    check(unsafe { libc::futimens(fd, times.as_ref().map_or(std::ptr::null(), |t| t.as_ptr())) })
+}
+/// Darwin's UTIME_NOW is -1 and UTIME_OMIT -2, in the nanoseconds.
+fn file_times(times: *const libc::timespec) -> Option<[libc::timespec; 2]> {
+    (!times.is_null()).then(|| {
+        unsafe { [*times, *times.add(1)] }.map(|t| libc::timespec {
+            tv_sec: t.tv_sec,
+            tv_nsec: match t.tv_nsec {
+                -1 => libc::UTIME_NOW,
+                -2 => libc::UTIME_OMIT,
+                n => n,
+            },
+        })
+    })
 }
 
 // ---- stat (Darwin 64-bit-inode layout) ----------------------------------------------------
@@ -307,15 +343,16 @@ extern "C" fn statfs(path: *const c_char, out: *mut StatFs) -> c_int {
 // ---- directories: Darwin DIR wraps a glibc DIR plus a Darwin dirent buffer ----------------
 
 #[repr(C)]
-struct Dirent {
+#[derive(Clone)]
+pub struct Dirent {
     ino: u64,
     seekoff: u64,
     reclen: u16,
     namlen: u16,
     kind: u8,
-    name: [u8; 1024],
+    pub name: [u8; 1024],
 }
-struct Dir {
+pub struct Dir {
     host: *mut libc::DIR,
     entry: Dirent,
 }
@@ -327,13 +364,16 @@ fn wrap_dir(host: *mut libc::DIR) -> *mut Dir {
     }
     Box::into_raw(Box::new(Dir { host, entry: Dirent { ino: 0, seekoff: 0, reclen: 0, namlen: 0, kind: 0, name: [0; 1024] } }))
 }
-extern "C" fn opendir(path: *const c_char) -> *mut Dir {
+pub extern "C" fn opendir(path: *const c_char) -> *mut Dir {
     wrap_dir(unsafe { libc::opendir(path) })
 }
 extern "C" fn fdopendir(fd: c_int) -> *mut Dir {
     wrap_dir(unsafe { libc::fdopendir(fd) })
 }
-extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
+extern "C" fn dirfd(d: *mut Dir) -> c_int {
+    unsafe { libc::dirfd((*d).host) }
+}
+pub extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
     unsafe {
         let e = libc::readdir((*d).host);
         if e.is_null() {
@@ -352,7 +392,7 @@ extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
         out
     }
 }
-extern "C" fn closedir(d: *mut Dir) -> c_int {
+pub extern "C" fn closedir(d: *mut Dir) -> c_int {
     let d = unsafe { Box::from_raw(d) };
     check(unsafe { libc::closedir(d.host) })
 }
@@ -624,7 +664,7 @@ extern "C" fn setrlimit(resource: c_int, limit: *const [u64; 2]) -> c_int {
     let h = |v: u64| if v >= MAC_RLIM_INFINITY { libc::RLIM_INFINITY } else { v };
     check(unsafe { libc::setrlimit(r as _, &libc::rlimit { rlim_cur: h(cur), rlim_max: h(max) }) })
 }
-fn fail(mac_errno: c_int) -> c_int {
+pub fn fail(mac_errno: c_int) -> c_int {
     unsafe { *libc::__errno_location() = mac_errno };
     -1
 }
@@ -750,7 +790,7 @@ extern "C" fn uuid_generate(out: *mut u8) {
         *out.add(8) = (*out.add(8) & 0x3F) | 0x80;
     }
 }
-/// Children would run Mach-O images the host cannot exec. The guest forks only to start
+/// The player forks only to start
 /// Crashpad's handler (fork, setsid, posix_spawn), so fork pretends to succeed on the parent
 /// side with a pid that waitpid reports as a clean exit; crash reporting stays off.
 const FAKE_PID_BASE: c_int = 0x3fff_0000;
@@ -766,6 +806,8 @@ extern "C" fn fork() -> c_int {
         msg.extend((name.len() as u32).to_le_bytes());
         msg.extend(name);
         unsafe { libc::write(write_end, msg.as_ptr().cast(), msg.len()) };
+    } else if crate::appkit::desktop() {
+        return check(unsafe { libc::fork() }); // Qt's QProcess: the child goes on to exec (process.rs)
     }
     NEXT_FAKE_PID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
@@ -783,16 +825,6 @@ extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
     }
     check(unsafe { libc::waitpid(pid, status, options) })
 }
-extern "C" fn posix_spawn_fail(_pid: *mut c_int, _path: *const c_char, _actions: usize, _attr: usize, _argv: usize, _envp: usize) -> c_int {
-    2 // ENOENT
-}
-extern "C" fn spawn_init(_obj: *mut usize) -> c_int {
-    0
-}
-extern "C" fn spawn_set(_obj: *mut usize, _v: c_int) -> c_int {
-    0
-}
-
 /// Darwin socket option -> Linux (level, name). None: no Linux counterpart, so set is a no-op
 /// and get reads 0. Only SOL_SOCKET, IPPROTO_TCP and IPPROTO_IP/IPV6 option numbers differ.
 pub fn sockopt(level: c_int, name: c_int) -> Option<(c_int, c_int)> {
@@ -905,6 +937,36 @@ extern "C" fn strerror(e: c_int) -> *const c_char {
     unsafe { libc::strerror(super::to_linux(e)) }
 }
 
+/// CommonCrypto: 0 is success. StudioMCP makes its login token from these bytes.
+extern "C" fn cc_random(buf: *mut c_void, n: usize) -> c_int {
+    arc4random_buf(buf, n);
+    0
+}
+/// Darwin's codes (see `net`), its wording.
+extern "C" fn gai_strerror(e: c_int) -> *const c_char {
+    match e {
+        0 => c"success",
+        2 => c"Temporary failure in name resolution",
+        3 => c"Invalid value for ai_flags",
+        4 => c"Non-recoverable failure in name resolution",
+        5 => c"ai_family not supported",
+        6 => c"Memory allocation failure",
+        8 => c"nodename nor servname provided, or not known",
+        9 => c"servname not supported for ai_socktype",
+        10 => c"ai_socktype not supported",
+        11 => c"System error",
+        _ => c"Unknown error",
+    }.as_ptr()
+}
+/// Darwin struct utsname: five fields of 256 bytes.
+extern "C" fn uname(out: *mut [[u8; 256]; 5]) -> c_int {
+    let fields: [&[u8]; 5] = [b"Darwin", b"localhost", b"24.0.0", b"Darwin Kernel Version 24.0.0", b"x86_64"];
+    let out = unsafe { &mut *out };
+    *out = [[0; 256]; 5];
+    out.iter_mut().zip(fields).for_each(|(o, f)| o[..f.len()].copy_from_slice(f));
+    0
+}
+
 /// Darwin struct passwd: name, passwd, uid, gid, change, class, gecos, dir, shell, expire.
 #[repr(C)]
 pub struct Passwd {
@@ -920,7 +982,7 @@ pub struct Passwd {
     expire: i64,
 }
 /// The guest's home is Starlight's home directory, so ~/Library resolves inside it.
-fn passwd_for(uid: u32) -> Passwd {
+pub fn passwd_for(uid: u32) -> Passwd {
     static STRINGS: std::sync::OnceLock<(std::ffi::CString, std::ffi::CString)> = std::sync::OnceLock::new();
     let (name, dir) = STRINGS.get_or_init(|| {
         let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
@@ -957,7 +1019,14 @@ extern "C" fn getpwuid_r(uid: u32, out: *mut Passwd, _buf: *mut c_char, _len: us
 }
 
 extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
-    check(unsafe { libc::socket(family(domain), kind, protocol) })
+    let r = check(unsafe { libc::socket(family(domain), kind, protocol) });
+    if r >= 0 && kind & 0xf == libc::SOCK_STREAM && matches!(family(domain), libc::AF_INET | libc::AF_INET6) {
+        // A connection that died without a word (VPN switched, Wi-Fi changed) fails after 15 s without an answer, so Roblox opens
+        // a new one. Without this, each request on the old one hangs for as long as Roblox waits: 120 s in Studio.
+        let ms: c_int = 15_000;
+        unsafe { libc::setsockopt(r, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, (&raw const ms).cast(), 4) };
+    }
+    r
 }
 
 /// Darwin fcntl: F_GETLK 7, F_SETLK 8, F_SETLKW 9, F_DUPFD_CLOEXEC 67; struct flock is
@@ -969,8 +1038,11 @@ extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
     };
     unsafe {
         match cmd {
-            0 => check(libc::fcntl(fd, libc::F_DUPFD, arg as c_int)),
-            67 => check(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as c_int)),
+            0 | 67 => {
+                let new = check(libc::fcntl(fd, if cmd == 0 { libc::F_DUPFD } else { libc::F_DUPFD_CLOEXEC }, arg as c_int));
+                super::kqueue::duplicated(fd, new);
+                new
+            }
             1 | 2 => check(libc::fcntl(fd, cmd, arg as c_int)),
             3 => {
                 let r = check(libc::fcntl(fd, libc::F_GETFL));
@@ -1013,8 +1085,20 @@ macro_rules! table {
     ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
 }
 
+/// The compiler's atomics for values no single instruction can move (more than 16 bytes).
+static WIDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+extern "C" fn atomic_load(size: usize, from: *const u8, to: *mut u8, _order: c_int) {
+    let _held = WIDE.lock();
+    unsafe { std::ptr::copy_nonoverlapping(from, to, size) };
+}
+extern "C" fn atomic_store(size: usize, to: *mut u8, from: *const u8, _order: c_int) {
+    let _held = WIDE.lock();
+    unsafe { std::ptr::copy_nonoverlapping(from, to, size) };
+}
+
 pub fn symbols() -> Vec<(&'static str, usize)> {
     table! {
+        "___atomic_load" => atomic_load, "___atomic_store" => atomic_store,
         "_read" => read,
         "_write" => write,
         "_writev" => writev,
@@ -1026,10 +1110,10 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "__NSGetExecutablePath" => ns_get_executable_path,
         "_open" => open,
         "_fopen" => fopen,
-        "_openat" => openat,
+        "_openat" => openat, "_shm_open" => shm_open, "_shm_unlink" => shm_unlink,
         "_unlinkat" => unlinkat,
         "_fchmodat" => fchmodat,
-        "_utimensat" => utimensat,
+        "_utimensat" => utimensat, "_futimens" => futimens,
         "_stat" => stat,
         "_lstat" => lstat,
         "_fstat" => fstat,
@@ -1067,17 +1151,26 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_sysctlbyname" => sysctlbyname,
         "_memset_pattern16" => memset_pattern16,
         "_getxattr" => getxattr, "_setxattr" => setxattr, "_removexattr" => removexattr, "_flock" => flock,
-        "_uuid_generate" => uuid_generate, "_fork" => fork, "_waitpid" => waitpid, "_posix_spawn" => posix_spawn_fail,
-        "_posix_spawnp" => posix_spawn_fail, "_posix_spawnattr_init" => spawn_init,
-        "_posix_spawnattr_setflags" => spawn_set, "_posix_spawn_file_actions_init" => spawn_init,
-        "_posix_spawn_file_actions_addinherit_np" => spawn_set, "_setsockopt" => setsockopt,
-        "_socketpair" => socketpair, "_shutdown" => shutdown, "_atexit" => atexit, "_strerror" => strerror,
+        "_uuid_generate" => uuid_generate, "_fork" => fork, "_waitpid" => waitpid,
+        "_setgroups" => zero_ok,
+        "__NSGetArgc" => ns_get_argc, "__NSGetArgv" => ns_get_argv, "_dirfd" => dirfd, "_gai_strerror" => gai_strerror,
+        "_uname" => uname, "_CCRandomGenerateBytes" => cc_random, "_setsockopt" => setsockopt,
+        "_socketpair" => socketpair, "_shutdown" => shutdown, "_atexit" => atexit, "_atexit_b" => zero_ok, "_strerror" => strerror,
         "_getpwuid" => getpwuid, "_getpwuid_r" => getpwuid_r, "_socket" => socket, "_fcntl" => fcntl,
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_dead_connection_gives_up() {
+        let fd = super::socket(2, 1, 0);
+        let (mut ms, mut len) = (0i32, 4);
+        unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, (&raw mut ms).cast(), &mut len) };
+        unsafe { libc::close(fd) };
+        assert_eq!(ms, 15_000);
+    }
     #[test]
     fn mod_paths() {
         let p = b"/d/RobloxPlayer.app/Contents/Resources/content/sounds/ouch.ogg";

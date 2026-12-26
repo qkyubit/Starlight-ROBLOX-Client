@@ -115,6 +115,8 @@ extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *c
     if !node.is_null() && blocked(&unsafe { CStr::from_ptr(node) }.to_string_lossy()) {
         return 8; // EAI_NONAME
     }
+    let own = (!node.is_null() && is_own_name(unsafe { CStr::from_ptr(node) })).then(|| own_address(unsafe { hints.as_ref() }.map_or(0, |h| family(h.family))));
+    let node = own.as_ref().map_or(node, |a| a.as_ptr());
     let mut h: libc::addrinfo = unsafe { std::mem::zeroed() };
     if let Some(hi) = unsafe { hints.as_ref() } {
         h.ai_flags = ai_flags(hi.flags);
@@ -162,6 +164,34 @@ extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *c
         *out = head;
     }
     0
+}
+fn is_own_name(name: &CStr) -> bool {
+    let mut own = [0 as c_char; 256];
+    unsafe { libc::gethostname(own.as_mut_ptr(), own.len() - 1) == 0 && CStr::from_ptr(own.as_ptr()) == name }
+}
+/// This computer's address on its network, as a number. Roblox looks its own name up before it opens a game's sockets, and a Mac always knows it. Asking the
+/// network takes many seconds where no hosts file has the name, and Studio's Play never got over that.
+fn own_address(family: c_int) -> std::ffi::CString {
+    let wanted = if family == libc::AF_INET6 { libc::AF_INET6 } else { libc::AF_INET };
+    let mut found = None;
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } == 0 {
+        let mut cur = list;
+        while let (Some(i), None) = (unsafe { cur.as_ref() }, &found) {
+            cur = i.ifa_next;
+            let flags = i.ifa_flags as c_int & (libc::IFF_UP | libc::IFF_LOOPBACK);
+            if flags != libc::IFF_UP || i.ifa_addr.is_null() || unsafe { (*i.ifa_addr).sa_family } as c_int != wanted {
+                continue;
+            }
+            let mut text = [0 as c_char; 64];
+            let len = if wanted == libc::AF_INET { size_of::<libc::sockaddr_in>() } else { size_of::<libc::sockaddr_in6>() };
+            if unsafe { libc::getnameinfo(i.ifa_addr, len as u32, text.as_mut_ptr(), 64, std::ptr::null_mut(), 0, libc::NI_NUMERICHOST) } == 0 {
+                found = Some(unsafe { CStr::from_ptr(text.as_ptr()) }.to_owned());
+            }
+        }
+        unsafe { libc::freeifaddrs(list) };
+    }
+    found.unwrap_or_else(|| if wanted == libc::AF_INET { c"127.0.0.1" } else { c"::1" }.to_owned())
 }
 extern "C" fn freeaddrinfo(mut a: *mut MacAddrInfo) {
     while !a.is_null() {
@@ -594,6 +624,21 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn this_computer_knows_its_own_name() {
+        let mut own = [0 as c_char; 256];
+        unsafe { libc::gethostname(own.as_mut_ptr(), 255) };
+        for (hint, answer) in [(0, 2), (2, 2), (MAC_AF_INET6 as c_int, MAC_AF_INET6 as c_int)] {
+            let hints = MacAddrInfo { family: hint, ..unsafe { std::mem::zeroed() } };
+            let mut out = std::ptr::null_mut();
+            let started = std::time::Instant::now();
+            assert_eq!(getaddrinfo(own.as_ptr(), std::ptr::null(), &hints, &mut out), 0);
+            assert!(started.elapsed().as_millis() < 500);
+            assert_eq!(unsafe { (*out).family }, answer);
+            freeaddrinfo(out);
+        }
+        assert!(!is_own_name(c"apis.roblox.com"));
+    }
     #[test]
     fn timestamp_cmsg_becomes_darwin() {
         let mut p = [0; 2];

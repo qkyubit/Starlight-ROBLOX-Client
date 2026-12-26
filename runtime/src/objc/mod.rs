@@ -18,10 +18,13 @@ macro_rules! sel {
     }};
 }
 
+pub mod cf;
 pub mod collections;
 pub mod format;
 pub mod foundation;
 pub mod msgsend;
+pub mod prefs;
+pub mod reflect;
 pub mod system;
 pub mod web;
 
@@ -362,6 +365,7 @@ pub struct Header {
 const HEADER: usize = std::mem::size_of::<Header>();
 const MAGIC: u32 = 0x5354_4C52;
 const HAS_WEAK: u32 = 1;
+const HAS_ASSOCIATED: u32 = 2;
 
 fn alloc_raw(size: usize) -> Id {
     let p = unsafe { libc::calloc(1, HEADER + size) } as usize;
@@ -374,7 +378,7 @@ pub fn header(obj: Id) -> *mut Header {
 }
 
 /// Address ranges of loaded images (lock-free: checked on every retain and release).
-static RANGES: [(AtomicUsize, AtomicUsize); 8] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 8];
+static RANGES: [(AtomicUsize, AtomicUsize); 64] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 64];
 static RANGE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn add_static_range(lo: usize, hi: usize) {
@@ -397,7 +401,34 @@ fn is_static(obj: Id) -> bool {
 /// a header there would scribble on the guest's stack.
 #[inline]
 fn counted(obj: Id) -> bool {
-    obj != 0 && !is_static(obj) && unsafe { (*header(obj)).magic } == MAGIC
+    if obj == 0 || is_static(obj) {
+        return false;
+    }
+    let magic = unsafe { (*header(obj)).magic };
+    #[cfg(feature = "dev")]
+    if magic == DEAD {
+        used_after_free(obj);
+    }
+    magic == MAGIC
+}
+/// `STARLIGHT_DEBUG_ZOMBIES=1`: freed objects stay in memory under this mark, and each later use of one is reported with the calls that led to it.
+#[cfg(feature = "dev")]
+const DEAD: u32 = 0x4441_4544;
+#[cfg(feature = "dev")]
+fn keep_zombies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STARLIGHT_DEBUG_ZOMBIES").is_some())
+}
+#[cfg(feature = "dev")]
+#[cold]
+fn used_after_free(obj: Id) {
+    static SEEN: std::sync::Mutex<Vec<Id>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if seen.len() < 40 && !seen.contains(&obj) {
+        seen.push(obj);
+        drop(seen);
+        eprintln!("starlight-rt: ZOMBIE {} {obj:#x} used after it was freed\n{}", class_name(isa(obj)), std::backtrace::Backtrace::force_capture());
+    }
 }
 
 /// A new instance of `cls`, retain count 1, with its C++ ivars constructed (Apple's
@@ -431,9 +462,17 @@ pub fn dispose(obj: Id) {
         if (*h).flags.load(Acquire) & HAS_WEAK != 0 {
             clear_weak(obj);
         }
+        if (*h).flags.load(Acquire) & HAS_ASSOCIATED != 0 {
+            reflect::clear_associated(obj);
+        }
         let state = (*h).state.swap(std::ptr::null_mut(), AcqRel);
         if !state.is_null() {
             drop(Box::from_raw(state as *mut Box<dyn std::any::Any>));
+        }
+        #[cfg(feature = "dev")]
+        if keep_zombies() {
+            (*h).magic = DEAD;
+            return;
         }
         libc::free(h.cast());
     }
@@ -764,8 +803,30 @@ macro_rules! table {
     ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
 }
 
+extern "C" fn sel_register(name: *const std::ffi::c_char) -> Sel {
+    if name.is_null() { 0 } else { sel(&unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy()) }
+}
+extern "C" fn get_class(name: *const c_char) -> usize {
+    class_named(&unsafe { CStr::from_ptr(name) }.to_string_lossy()).map_or(0, |c| c as usize)
+}
+extern "C" fn get_isa(obj: Id) -> usize {
+    if obj == 0 { 0 } else { unsafe { *(obj as *const usize) } }
+}
+/// A C string that stays valid, as selectors do.
+extern "C" fn object_class_name(obj: Id) -> usize {
+    sel(&if obj == 0 { "nil".into() } else { class_name(get_isa(obj) as *mut Class) })
+}
+extern "C" fn class_from_string(name: Id) -> Id {
+    class_named(&foundation::string(name)).map_or(0, |c| c as Id)
+}
+extern "C" fn is_meta(cls: *mut Class) -> bool {
+    is_metaclass(cls)
+}
+
 pub fn symbols() -> Vec<(&'static str, usize)> {
     let mut t = table! {
+        "_sel_registerName" => sel_register, "_objc_getClass" => get_class, "_object_getClass" => get_isa, "_class_isMetaClass" => is_meta,
+        "_object_getClassName" => object_class_name, "_NSClassFromString" => class_from_string,
         "_objc_msgSend" => msgsend::objc_msgSend,
         "_objc_msgSend_stret" => msgsend::objc_msgSend_stret,
         "_objc_msgSendSuper2" => msgsend::objc_msgSendSuper2,
@@ -797,6 +858,9 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
     t.extend(foundation::symbols());
     t.extend(format::symbols());
     t.extend(collections::symbols());
+    t.extend(cf::symbols());
+    t.extend(prefs::symbols());
+    t.extend(reflect::symbols());
     t.extend(system::symbols());
     t.extend(web::symbols());
     t

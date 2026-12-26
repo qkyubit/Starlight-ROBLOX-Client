@@ -416,6 +416,8 @@ struct Cairo {
     close_path: extern "C" fn(*mut c_void),
     fill: extern "C" fn(*mut c_void),
     move_to: extern "C" fn(*mut c_void, f64, f64),
+    line_to: extern "C" fn(*mut c_void, f64, f64),
+    scale: extern "C" fn(*mut c_void, f64, f64),
     show_text: extern "C" fn(*mut c_void, *const c_char),
     flush: extern "C" fn(*mut c_void),
     data: extern "C" fn(*mut c_void) -> *const u8,
@@ -462,6 +464,8 @@ fn cairo() -> Option<&'static Cairo> {
             close_path: f!("cairo_close_path"),
             fill: f!("cairo_fill"),
             move_to: f!("cairo_move_to"),
+            line_to: f!("cairo_line_to"),
+            scale: f!("cairo_scale"),
             show_text: f!("cairo_show_text"),
             flush: f!("cairo_surface_flush"),
             data: f!("cairo_image_surface_get_data"),
@@ -477,6 +481,69 @@ fn cairo() -> Option<&'static Cairo> {
         })
     })
     .as_ref()
+}
+
+/// Simple drawing for the menus of desktop mode, in points.
+pub struct Brush {
+    c: &'static Cairo,
+    cr: *mut c_void,
+    size: f64,
+}
+pub type Rgba = [f64; 4];
+impl Brush {
+    fn text_of(&self, text: &str) -> CString {
+        (self.c.select_font_face)(self.cr, c"sans-serif".as_ptr(), 0, 0);
+        (self.c.set_font_size)(self.cr, self.size);
+        CString::new(text.replace('\0', "")).unwrap()
+    }
+    pub fn width(&self, text: &str) -> f64 {
+        let mut e = TextExtents::default();
+        (self.c.text_extents)(self.cr, self.text_of(text).as_ptr(), &mut e);
+        e.x_advance
+    }
+    fn colour(&self, [r, g, b, a]: Rgba) {
+        (self.c.set_source_rgba)(self.cr, r, g, b, a);
+    }
+    pub fn text(&self, x: f64, baseline: f64, text: &str, colour: Rgba) {
+        let text = self.text_of(text);
+        self.colour(colour);
+        (self.c.move_to)(self.cr, x, baseline);
+        (self.c.show_text)(self.cr, text.as_ptr());
+    }
+    /// A filled rectangle with round corners.
+    pub fn block(&self, x: f64, y: f64, w: f64, h: f64, r: f64, colour: Rgba) {
+        let (c, cr, quarter) = (self.c, self.cr, std::f64::consts::FRAC_PI_2);
+        (c.new_sub_path)(cr);
+        for (i, (cx, cy)) in [(x + w - r, y + r), (x + w - r, y + h - r), (x + r, y + h - r), (x + r, y + r)].into_iter().enumerate() {
+            (c.arc)(cr, cx, cy, r, (i as f64 - 1.0) * quarter, i as f64 * quarter);
+        }
+        (c.close_path)(cr);
+        self.colour(colour);
+        (c.fill)(cr);
+    }
+    /// A line through these points.
+    pub fn line(&self, points: &[(f64, f64)], wide: f64, colour: Rgba) {
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if i == 0 { (self.c.move_to)(self.cr, x, y) } else { (self.c.line_to)(self.cr, x, y) }
+        }
+        self.colour(colour);
+        (self.c.set_line_width)(self.cr, wide);
+        (self.c.stroke)(self.cr);
+    }
+}
+/// Draws a picture of `w` x `h` pixels, `scale` of them to a point; text is `size` points. Rows without gaps, blue first.
+pub fn draw<T>(w: u32, h: u32, scale: f64, size: f64, how: impl FnOnce(&Brush) -> T) -> Option<(Vec<u8>, T)> {
+    let c = cairo()?;
+    let surface = (c.surface_create)(0, w as c_int, h as c_int);
+    let cr = (c.create)(surface);
+    (c.scale)(cr, scale, scale);
+    let result = how(&Brush { c, cr, size });
+    (c.flush)(surface);
+    let (stride, data) = ((c.stride)(surface) as usize, (c.data)(surface));
+    let pixels = (0..h as usize).flat_map(|y| unsafe { std::slice::from_raw_parts(data.add(y * stride), w as usize * 4) }).copied().collect();
+    (c.destroy)(cr);
+    (c.surface_destroy)(surface);
+    Some((pixels, result))
 }
 
 /// A rounded panel in the theme's colours: an accent bar (the launcher's gradient) on the left, then rows of a dim
@@ -610,6 +677,12 @@ pub fn notify(json: &str) {
     }
 }
 
+/// There is something to see: the launcher's loading popup can go.
+pub fn first_picture() {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| notify(r#"{"first_frame":true}"#));
+}
+
 fn handle(line: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         eprintln!("starlight-rt: control: not JSON: {line}");
@@ -633,6 +706,9 @@ fn handle(line: &str) {
             s.server = sv.as_str().map(str::to_owned);
         }
         s.rows_at = None;
+    }
+    if let Some(what) = v.get("open").and_then(|o| o.as_str()).map(str::to_owned) {
+        crate::appkit::runloop::run_on_main(move || crate::appkit::deliver_url(&what));
     }
     if let Some(e) = v.get("effects") {
         crate::metal::effects::set(e);

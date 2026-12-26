@@ -14,6 +14,7 @@ mod proxy;
 mod servers;
 mod session;
 mod socks;
+mod studio;
 mod update;
 mod vault;
 mod vblank;
@@ -668,55 +669,100 @@ fn fetch(url: &str) -> Result<String> {
     run(proxy::curl()?.args(["-fsSL", "--max-time", "20", url]))
 }
 
-/// Latest MacPlayer version. Falls back to the CDN's own file when roblox.com is unreachable.
-fn latest_version() -> Result<String> {
-    // Only clientsettingscdn is current: setup.rbxcdn.com/mac/version still names a 2023 build (0.588).
-    let json = fetch(VERSION_URL).map_err(|e| format!("cannot reach {VERSION_URL} ({e}); check DNS (`resolvectl query clientsettingscdn.roblox.com`)"))?;
-    let version = serde_json::from_str::<Value>(&json)
-        .ok()
-        .and_then(|v| v["clientVersionUpload"].as_str().map(str::to_owned))
-        .ok_or_else(|| format!("no clientVersionUpload in {VERSION_URL}"))?;
-    let version = version.trim().to_owned();
-    // The version names a directory: accept only what Roblox actually publishes.
-    match version.strip_prefix("version-") {
-        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(version),
-        _ => Err(format!("unexpected client version {version:?}")),
+/// One of Roblox's programs for the Mac.
+pub struct App {
+    name: &'static str,
+    version_url: &'static str,
+    zip: &'static str,
+    bundle: &'static str,
+    /// Its program, inside the bundle.
+    binary: &'static str,
+    /// The folder with its versions, in Starlight's data folder.
+    dir: &'static str,
+}
+const PLAYER: App = App { name: "Roblox", version_url: VERSION_URL, zip: "RobloxPlayer.zip", bundle: APP, binary: BINARY_IN_APP, dir: "roblox" };
+impl App {
+    /// The version in use (`version-…`), if there is one.
+    pub fn installed(&self) -> Option<String> {
+        fs::read_link(data_dir().join(self.dir).join("current")).ok().map(|p| p.display().to_string())
+    }
+    pub fn current(&self) -> PathBuf {
+        data_dir().join(self.dir).join("current").join(self.bundle)
+    }
+    pub fn latest(&self) -> Result<String> {
+        // Only clientsettingscdn is current: setup.rbxcdn.com/mac/version still names a 2023 build (0.588).
+        let url = self.version_url;
+        let json = fetch(url).map_err(|e| format!("cannot reach {url} ({e}); check DNS (`resolvectl query clientsettingscdn.roblox.com`)"))?;
+        let version = serde_json::from_str::<Value>(&json)
+            .ok()
+            .and_then(|v| v["clientVersionUpload"].as_str().map(str::to_owned))
+            .ok_or_else(|| format!("no clientVersionUpload in {url}"))?;
+        let version = version.trim().to_owned();
+        // The version names a directory: accept only what Roblox actually publishes.
+        match version.strip_prefix("version-") {
+            Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(version),
+            _ => Err(format!("unexpected client version {version:?}")),
+        }
     }
 }
 
 fn install(config: &Config) -> Result<()> {
-    let version = latest_version()?;
-    let roblox = data_dir().join("roblox");
-    let target = roblox.join(&version);
-    if target.join(APP).join(BINARY_IN_APP).is_file() {
-        println!("Roblox {version} is installed");
+    download(&PLAYER, None)?;
+    write_flags(config, &BTreeMap::new())
+}
+/// Installs the latest version of a program and removes the older ones. `progress` hears how far it is; without it curl shows a bar.
+pub fn download(app: &App, progress: Option<&dyn Fn(&str)>) -> Result<()> {
+    let version = app.latest()?;
+    let versions = data_dir().join(app.dir);
+    // One process at a time: the launcher window and a game it started may both want it.
+    fs::create_dir_all(&versions).map_err(|e| e.to_string())?;
+    let lock = fs::File::create(versions.join(".lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let target = versions.join(&version);
+    if target.join(app.bundle).join(app.binary).is_file() {
+        println!("{} {version} is installed", app.name);
     } else {
-        let zip = cache_dir().join(format!("{version}-RobloxPlayer.zip"));
+        let zip = cache_dir().join(format!("{version}-{}", app.zip));
         fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
-        println!("downloading Roblox {version}");
-        let url = format!("{CDN}/{version}-RobloxPlayer.zip");
-        let status = proxy::curl()?.args(["-fL#", "--retry", "3", "-o"]).arg(&zip).arg(&url).status();
+        println!("downloading {} {version}", app.name);
+        let url = format!("{CDN}/{version}-{}", app.zip);
+        let size = progress.and_then(|_| {
+            run(proxy::curl().ok()?.args(["-fsSIL", "--max-time", "20", "-o", "/dev/null", "-w", "%header{content-length}", &url])).ok()?.trim().parse::<u64>().ok()
+        });
+        let mut curl = proxy::curl()?;
+        curl.args([if progress.is_some() { "-fsSL" } else { "-fL#" }, "--retry", "3", "-o"]).arg(&zip).arg(&url);
+        let mut child = curl.spawn().map_err(|e| format!("curl: {e}"))?;
+        while let (Some(progress), Ok(None)) = (progress, child.try_wait()) {
+            let mb = |bytes: u64| bytes / 1_000_000;
+            let of = size.map_or(String::new(), |s| format!(" of {}", mb(s)));
+            progress(&format!("Downloading: {}{of} MB", mb(fs::metadata(&zip).map_or(0, |m| m.len()))));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let status = child.wait();
         if !status.is_ok_and(|s| s.success()) {
             return Err(format!("download of {url} failed"));
         }
-        let staging = roblox.join(format!(".{version}.unpacking"));
+        if let Some(progress) = progress {
+            progress("Unpacking");
+        }
+        let staging = versions.join(format!(".{version}.unpacking"));
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
         run(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&staging))?;
-        if !staging.join(APP).join(BINARY_IN_APP).is_file() {
-            return Err(format!("the download has no {APP}/{BINARY_IN_APP}"));
+        if !staging.join(app.bundle).join(app.binary).is_file() {
+            return Err(format!("the download has no {}/{}", app.bundle, app.binary));
         }
         fs::rename(&staging, &target).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&zip);
-        println!("installed Roblox {version}");
+        println!("installed {} {version}", app.name);
     }
 
-    let current = roblox.join("current");
-    let tmp = roblox.join(".current");
+    let current = versions.join("current");
+    let tmp = versions.join(".current");
     let _ = fs::remove_file(&tmp);
     std::os::unix::fs::symlink(&version, &tmp).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &current).map_err(|e| e.to_string())?;
-    for entry in fs::read_dir(&roblox).map_err(|e| e.to_string())?.flatten() {
+    for entry in fs::read_dir(&versions).map_err(|e| e.to_string())?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("version-") && name != version {
@@ -724,7 +770,7 @@ fn install(config: &Config) -> Result<()> {
             println!("removed old {name}");
         }
     }
-    write_flags(config, &BTreeMap::new())
+    Ok(())
 }
 
 /// Roblox's FastFlag allowlist (cached for when roblox.com is unreachable). Downloaded once per process: the window
@@ -988,18 +1034,23 @@ fn xess_dir() -> PathBuf {
     data_dir().join("xess")
 }
 
+/// Where the runtime of the launcher copy `name` is written down.
+fn runtime_path(name: &str) -> PathBuf {
+    data_dir().join(if name == "starlight" { "runtime-path".to_owned() } else { format!("runtime-path-{name}") })
+}
 /// The runtime beside this launcher, else the one `register` recorded (the launcher copy in
 /// ~/.local/bin has none beside it), else `starlight-rt` on PATH.
 fn runtime_binary() -> PathBuf {
     let beside = env::current_exe().ok().and_then(|p| Some(p.parent()?.join("starlight-rt")));
-    let recorded = fs::read_to_string(data_dir().join("runtime-path")).ok().map(|p| PathBuf::from(p.trim()));
+    let me = env::current_exe().ok().and_then(|p| Some(p.file_name()?.to_str()?.to_owned()));
+    let recorded = fs::read_to_string(runtime_path(me.as_deref().unwrap_or("starlight"))).ok().map(|p| PathBuf::from(p.trim()));
     beside.into_iter().chain(recorded).find(|p| p.is_file()).unwrap_or_else(|| "starlight-rt".into())
 }
 /// GIO hands opaque links over as `roblox-player:///1+launchmode:…`; Roblox expects `roblox-player:1+…`.
 fn normalize_uri(uri: &str) -> String {
-    match uri.strip_prefix("roblox-player:") {
-        Some(rest) => format!("roblox-player:{}", rest.trim_start_matches('/')),
-        None => uri.to_owned(),
+    match uri.split_once(':') {
+        Some((scheme @ ("roblox-player" | "roblox-studio"), rest)) => format!("{scheme}:{}", rest.trim_start_matches('/')),
+        _ => uri.to_owned(),
     }
 }
 
@@ -1703,35 +1754,61 @@ const DESKTOP_FILE: &str = "starlight-roblox.desktop";
 fn applications_dir() -> PathBuf {
     data_dir().parent().map_or_else(|| PathBuf::from("."), |p| p.join("applications"))
 }
-/// Handlers we replaced, as "scheme=desktop-file" lines, so `unregister` can put them back.
+/// Handlers we replaced, so `unregister` can put them back.
 fn previous_handlers_path() -> PathBuf {
     data_dir().join("previous-url-handlers")
 }
+/// Exec quoting (Desktop Entry spec): double quotes, with \ " ` $ escaped inside.
+fn quoted(exe: &std::path::Path) -> String {
+    let inside: String = exe.display().to_string().chars().flat_map(|c| if "\\\"`$".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    format!("\"{inside}\"")
+}
 fn desktop_entry(exe: &std::path::Path) -> String {
-    // Exec quoting (Desktop Entry spec): double quotes, with \ " ` $ escaped inside.
-    let quoted: String = exe.display().to_string().chars().flat_map(|c| if "\\\"`$".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    let quoted = quoted(exe);
     let mimes: String = SCHEMES.iter().map(|s| format!("x-scheme-handler/{s};")).collect();
     format!(
         "[Desktop Entry]\nType=Application\nName=Roblox (Starlight)\nComment=Play Roblox through Starlight\n\
-         Exec=\"{quoted}\" launch --ask %u\nIcon={}\nTerminal=false\nNoDisplay=true\nCategories=Game;\nMimeType={mimes}\n",
+         Exec={quoted} launch --ask %u\nIcon={}\nTerminal=false\nNoDisplay=true\nCategories=Game;\nMimeType={mimes}\n",
         icons::install(&load_config().unwrap_or_default())[1].display()
     )
 }
 const MENU_FILE: &str = "starlight.desktop";
 fn menu_entry(exe: &std::path::Path) -> String {
-    let quoted: String = exe.display().to_string().chars().flat_map(|c| if "\\\"`$".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    let quoted = quoted(exe);
     format!(
         "[Desktop Entry]\nType=Application\nName=Starlight\nGenericName=Roblox launcher\nComment=Play Roblox through Starlight\n\
-         Exec=\"{quoted}\"\nIcon={}\nTerminal=false\nCategories=Game;\nStartupWMClass=starlight\nActions=settings;\n\n\
-         [Desktop Action settings]\nName=Settings\nExec=\"{quoted}\" settings\n",
+         Exec={quoted}\nIcon={}\nTerminal=false\nCategories=Game;\nStartupWMClass=starlight\nActions=settings;\n\n\
+         [Desktop Action settings]\nName=Settings\nExec={quoted} settings\n",
         icons::install(&load_config().unwrap_or_default())[0].display()
     )
 }
-fn handler_of(scheme: &str) -> Option<String> {
-    run(Command::new("xdg-mime").args(["query", "default", &format!("x-scheme-handler/{scheme}")]))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+/// Makes `entry` the program for these MIME types, and writes down in `previous` which ones they had ("type=desktop-file" lines).
+fn take_over(types: &[String], entry: &str, previous: &std::path::Path) -> Result<()> {
+    let mut old = String::new();
+    for kind in types {
+        let handler = run(Command::new("xdg-mime").args(["query", "default", kind])).unwrap_or_default().trim().to_owned();
+        if !handler.is_empty() && handler != entry {
+            println!("{kind}: was {handler}");
+            old += &format!("{kind}={handler}\n");
+        }
+        run(Command::new("xdg-mime").args(["default", entry, kind]))?;
+    }
+    if !old.is_empty() {
+        fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+        fs::write(previous, old).map_err(|e| e.to_string())?;
+    }
+    let _ = Command::new("update-desktop-database").arg(applications_dir()).output();
+    Ok(())
+}
+fn give_back(previous: &std::path::Path) -> Result<()> {
+    for (kind, old) in fs::read_to_string(previous).unwrap_or_default().lines().filter_map(|l| l.split_once('=')) {
+        // Up to 0.3.4 the lines had a scheme's bare name.
+        let kind = if kind.contains('/') { kind.to_owned() } else { format!("x-scheme-handler/{kind}") };
+        run(Command::new("xdg-mime").args(["default", old, &kind]))?;
+        println!("{kind}: back to {old}");
+    }
+    let _ = fs::remove_file(previous);
+    Ok(())
 }
 /// Where `register` puts the launcher a browser runs. AppArmor setups (apparmor.d's
 /// gio-launch-desktop and child-open-any profiles) only let link handlers start programs from
@@ -1739,63 +1816,43 @@ fn handler_of(scheme: &str) -> Option<String> {
 fn user_bin() -> PathBuf {
     PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/bin")
 }
-fn install_launcher_copy() -> Result<PathBuf> {
+fn install_launcher_copy(name: &str) -> Result<PathBuf> {
     let me = env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
-    let target = user_bin().join("starlight");
+    let target = user_bin().join(name);
     if me == target {
         return Ok(target);
     }
     let runtime = runtime_binary().canonicalize().map_err(|e| format!("starlight-rt not found beside {}: {e}", me.display()))?;
     fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-    fs::write(data_dir().join("runtime-path"), runtime.display().to_string()).map_err(|e| e.to_string())?;
+    fs::write(runtime_path(name), runtime.display().to_string()).map_err(|e| e.to_string())?;
     fs::create_dir_all(user_bin()).map_err(|e| e.to_string())?;
-    let tmp = user_bin().join(".starlight.tmp");
+    let tmp = user_bin().join(format!(".{name}.tmp"));
     fs::copy(&me, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     fs::rename(&tmp, &target).map_err(|e| e.to_string())?; // rename: safe while a copy is running
-    fs::write(data_dir().join("installed-launcher"), target.display().to_string()).map_err(|e| e.to_string())?;
     Ok(target)
 }
 fn register() -> Result<()> {
-    let exe = install_launcher_copy()?;
+    let exe = install_launcher_copy("starlight")?;
+    fs::write(data_dir().join("installed-launcher"), exe.display().to_string()).map_err(|e| e.to_string())?;
     let apps = applications_dir();
     fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
     fs::write(apps.join(DESKTOP_FILE), desktop_entry(&exe)).map_err(|e| e.to_string())?;
     // The app-menu entry for the launcher window (the name matches the GUI's Wayland app id).
     fs::write(apps.join(MENU_FILE), menu_entry(&exe)).map_err(|e| e.to_string())?;
-    let mut previous = String::new();
-    for scheme in SCHEMES {
-        match handler_of(scheme) {
-            Some(old) if old != DESKTOP_FILE => {
-                println!("{scheme}: was {old}");
-                previous += &format!("{scheme}={old}\n");
-            }
-            _ => {}
-        }
-        run(Command::new("xdg-mime").args(["default", DESKTOP_FILE, &format!("x-scheme-handler/{scheme}")]))?;
-    }
-    if !previous.is_empty() {
-        fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-        fs::write(previous_handlers_path(), previous).map_err(|e| e.to_string())?;
-    }
-    let _ = Command::new("update-desktop-database").arg(&apps).status();
+    take_over(&SCHEMES.map(|s| format!("x-scheme-handler/{s}")), DESKTOP_FILE, &previous_handlers_path())?;
     println!("Roblox links now open in Starlight ({}); `starlight unregister` restores the previous handlers", apps.join(DESKTOP_FILE).display());
     Ok(())
 }
 fn unregister() -> Result<()> {
-    let previous = fs::read_to_string(previous_handlers_path()).unwrap_or_default();
-    for (scheme, old) in previous.lines().filter_map(|l| l.split_once('=')) {
-        run(Command::new("xdg-mime").args(["default", old, &format!("x-scheme-handler/{scheme}")]))?;
-        println!("{scheme}: back to {old}");
-    }
+    give_back(&previous_handlers_path())?;
     let apps = applications_dir();
     let _ = fs::remove_file(apps.join(DESKTOP_FILE));
     let _ = fs::remove_file(apps.join(MENU_FILE));
-    let _ = fs::remove_file(previous_handlers_path());
     if let Ok(copy) = fs::read_to_string(data_dir().join("installed-launcher")) {
         let _ = fs::remove_file(copy.trim());
         let _ = fs::remove_file(data_dir().join("installed-launcher"));
     }
-    let _ = Command::new("update-desktop-database").arg(&apps).status();
+    let _ = Command::new("update-desktop-database").arg(&apps).output();
     println!("Starlight no longer handles Roblox links");
     Ok(())
 }
@@ -1809,7 +1866,11 @@ const USAGE: &str = "usage: starlight [launch] [PLACE_ID|LINK] [--profile NAME] 
   --profile NAME          use this profile, with any command (else the one picked in the window)
   settings                open the launcher window at its settings
   install                 install or update the macOS Roblox player
-  update                  update the Roblox player, then Starlight when a newer release is out
+  update                  update the Roblox player and Studio (if installed), then Starlight when a newer release is out
+  studio [FILE|PLACE_ID]  start Roblox Studio, with a place file or one of your places
+  studio install          install or update Roblox Studio
+  studio register         open Studio's links and place files in Starlight; `studio unregister` gives them back
+  studio-mcp              Studio's MCP server on standard input and output, for `claude mcp add` and the like
   flags                   write FastFlags from the config into the client
   dlss                    download NVIDIA's DLSS files
   xess                    download Intel's XeSS library
@@ -1834,7 +1895,7 @@ fn self_update() -> Result<()> {
 
 /// The commands that start Roblox or the launcher window.
 fn opens_window(command: &[&str]) -> bool {
-    matches!(command, [] | ["settings"] | ["launch", ..]) || matches!(command, [target] if is_target(target))
+    matches!(command, [] | ["settings"] | ["launch" | "studio", ..]) || matches!(command, [target] if is_target(target))
 }
 
 fn main() -> ExitCode {
@@ -1856,7 +1917,13 @@ fn main() -> ExitCode {
         ["launch", target] => launch(Some(target), &opts),
         [target] if is_target(target) => launch(Some(target), &opts),
         ["install"] => install(&config),
-        ["update"] => install(&config).and_then(|()| self_update()),
+        ["update"] => install(&config).and_then(|()| if studio::STUDIO.installed().is_some() { studio::install(None) } else { Ok(()) }).and_then(|()| self_update()),
+        ["studio"] => studio::start(config, None, &opts),
+        ["studio", "install" | "update"] => studio::install(None),
+        ["studio", "register"] => studio::register().map(|()| println!("Studio's links and place files now open in Starlight; `starlight studio unregister` restores the previous handlers")),
+        ["studio", "unregister"] => studio::unregister(),
+        ["studio", target] => studio::start(config, Some(target), &opts),
+        ["studio-mcp"] => studio::mcp(&config),
         ["flags"] => write_flags(&config, &opts.flags),
         ["register"] => register(),
         ["unregister"] => unregister(),

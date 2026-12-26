@@ -160,6 +160,7 @@ fn now() -> f64 {
 }
 /// NSDate's reference date (2001-01-01) in Unix time.
 const REFERENCE: f64 = 978_307_200.0;
+/// Autoreleased, unlike `data`, `array` and the like: who hands ownership on (`…Create…`, the property list reader) retains it.
 pub fn date(t: f64) -> Id {
     let obj = new_of("NSDate");
     set_state(obj, Date(t));
@@ -546,6 +547,36 @@ extern "C" fn dict_enumerate(this: Id, _: Sel, st: *mut [usize; 8], _buf: *mut I
     }
     d.keys.len()
 }
+variadic!(arr_with_objects, "2", "rdx", v_arr_with_objects);
+/// Ends with nil.
+extern "C" fn v_arr_with_objects(_cls: Id, _: Sel, args: *mut super::format::VaList) -> Id {
+    let all: Vec<Id> = std::iter::from_fn(|| Some(unsafe { (*args).gp() } as Id).filter(|&o| o != 0)).collect();
+    all.iter().for_each(|&o| { retain(o); });
+    autorelease(array(all))
+}
+variadic!(dict_with_objects_and_keys, "2", "rdx", v_dict_with_objects_and_keys);
+/// Object, key, object, key… and nil.
+extern "C" fn v_dict_with_objects_and_keys(cls: Id, _: Sel, args: *mut super::format::VaList) -> Id {
+    let next = || Some(unsafe { (*args).gp() } as Id).filter(|&o| o != 0);
+    let entries: Vec<(Id, Id)> = std::iter::from_fn(|| next().and_then(|value| Some((next()?, value)))).collect();
+    class_dict(cls, &entries)
+}
+/// NSEnumerationReverse is 2.
+extern "C" fn arr_index_passing(this: Id, _: Sel, options: usize, block: Id) -> usize {
+    let test: extern "C" fn(Id, Id, usize, *mut bool) -> bool = unsafe { std::mem::transmute(*((block + 16) as *const usize)) };
+    let all = items(this).clone();
+    let (mut stop, n) = (false, all.len());
+    for i in 0..n {
+        let i = if options & 2 != 0 { n - 1 - i } else { i };
+        if test(block, all[i], i, &mut stop) {
+            return i;
+        }
+        if stop {
+            break;
+        }
+    }
+    isize::MAX as usize // NSNotFound
+}
 /// -enumerateKeysAndObjectsUsingBlock: ^(id key, id obj, BOOL *stop).
 extern "C" fn dict_enumerate_block(this: Id, _: Sel, block: Id) {
     let invoke: extern "C" fn(Id, Id, Id, *mut bool) = unsafe { std::mem::transmute(read::<usize>(block + 16)) };
@@ -595,12 +626,16 @@ static CF_ALLOCATOR_DEFAULT: usize = 0;
 static CF_ALLOCATOR_NULL_OBJ: crate::shims::Data<16> = crate::shims::Data([0; 16]);
 static CF_ALLOCATOR_NULL: AtomicUsize = AtomicUsize::new(0);
 static CF_TRUE: AtomicUsize = AtomicUsize::new(0);
+static CF_FALSE: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn cf_retain(o: Id) -> Id {
     retain(o)
 }
 extern "C" fn cf_release(o: Id) {
     release(o)
+}
+extern "C" fn cf_equal(a: Id, b: Id) -> bool {
+    a == b || a != 0 && b != 0 && msg1(a, sel!("isEqual:"), b) & 0xff != 0
 }
 extern "C" fn cf_hash(o: Id) -> usize {
     msg0(o, sel!("hash"))
@@ -620,6 +655,9 @@ const TYPE_IDS: &[(&str, usize)] = &[
     ("NSBundle", 31),
     ("NSUUID", 33),
 ];
+pub fn type_id(class: &str) -> usize {
+    TYPE_IDS.iter().find(|(n, _)| *n == class).map_or(99, |t| t.1)
+}
 extern "C" fn cf_get_type_id(o: Id) -> usize {
     let mut c = isa(o);
     while !c.is_null() {
@@ -727,6 +765,9 @@ extern "C" fn cf_number_get(o: Id, kind: isize, p: *mut c_void) -> bool {
     true
 }
 
+extern "C" fn cf_data_create(_a: usize, bytes: *const u8, len: isize) -> Id {
+    data(if len > 0 { unsafe { std::slice::from_raw_parts(bytes, len as usize) }.to_vec() } else { Vec::new() })
+}
 extern "C" fn cf_data_copy(_a: usize, d: Id) -> Id {
     data(bytes_of(d).to_vec())
 }
@@ -881,8 +922,12 @@ pub fn install() {
         },
     );
     define_class("__NSCFBoolean", Some(number), 8, &[], &[]);
-    let t = super::collections::number(Num::Bool(true));
-    CF_TRUE.store(t, Relaxed);
+    // Both live forever: programs release them without owning them (Qt's settings do).
+    for (constant, value) in [(&CF_TRUE, true), (&CF_FALSE, false)] {
+        let b = super::collections::number(Num::Bool(value));
+        unsafe { (*header(b)).refs.store(isize::MAX / 2, Relaxed) };
+        constant.store(b, Relaxed);
+    }
     CF_ALLOCATOR_NULL.store(&CF_ALLOCATOR_NULL_OBJ as *const _ as usize, Relaxed);
 
     define_class(
@@ -909,14 +954,14 @@ pub fn install() {
         "initWithArray:" => arr_init_array, "dealloc" => list_dealloc, "count" => arr_count,
         "sortedArrayUsingSelector:" => arr_sorted_by, "objectAtIndex:" => arr_at, "objectAtIndexedSubscript:" => arr_at, "firstObject" => arr_first,
         "lastObject" => arr_last, "anyObject" => arr_first, "containsObject:" => arr_contains,
-        "indexOfObject:" => arr_index_of, "allObjects" => arr_all_objects, "array" => arr_all_objects,
+        "indexOfObject:" => arr_index_of, "indexOfObjectWithOptions:passingTest:" => arr_index_passing, "allObjects" => arr_all_objects, "array" => arr_all_objects,
         "componentsJoinedByString:" => arr_joined, "copyWithZone:" => arr_copy,
         "mutableCopyWithZone:" => arr_mutable_copy, "description" => arr_description,
         "countByEnumeratingWithState:objects:count:" => arr_enumerate,
     };
     let list_class_methods = m! {
         "array" => arr_empty, "set" => arr_empty, "orderedSet" => arr_empty, "arrayWithObject:" => arr_with_object,
-        "setWithObject:" => arr_with_object, "arrayWithObjects:count:" => arr_with_objects_count,
+        "setWithObject:" => arr_with_object, "arrayWithObjects:count:" => arr_with_objects_count, "arrayWithObjects:" => arr_with_objects,
         "setWithObjects:count:" => arr_with_objects_count, "arrayWithArray:" => arr_with_array,
         "setWithArray:" => arr_with_array, "arrayWithCapacity:" => arr_capacity, "setWithCapacity:" => arr_capacity,
     };
@@ -950,7 +995,7 @@ pub fn install() {
         },
         m! {
             "dictionary" => dict_empty, "dictionaryWithObjects:forKeys:count:" => dict_with_objects_keys,
-            "dictionaryWithObject:forKey:" => dict_with_object_key, "dictionaryWithDictionary:" => dict_with_dict,
+            "dictionaryWithObjectsAndKeys:" => dict_with_objects_and_keys, "dictionaryWithObject:forKey:" => dict_with_object_key, "dictionaryWithDictionary:" => dict_with_dict,
             "dictionaryWithContentsOfFile:" => dict_with_file, "dictionaryWithCapacity:" => arr_capacity_dict,
         },
     );
@@ -981,7 +1026,7 @@ macro_rules! table {
 pub fn symbols() -> Vec<(&'static str, usize)> {
     super::foundation::init();
     let mut t = table! {
-        "_CFRetain" => cf_retain, "_CFRelease" => cf_release, "_CFHash" => cf_hash,
+        "_CFRetain" => cf_retain, "_CFRelease" => cf_release, "_CFHash" => cf_hash, "_CFEqual" => cf_equal,
         "_CFGetTypeID" => cf_get_type_id, "_CFStringGetTypeID" => cf_string_type_id,
         "_CFNumberGetTypeID" => cf_number_type_id,
         "_CFArrayCreate" => cf_array_create, "_CFArrayGetCount" => cf_array_count,
@@ -990,10 +1035,10 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_CFDictionaryGetCount" => cf_dict_count, "_CFDictionaryGetValue" => cf_dict_get,
         "_CFDictionaryGetValueIfPresent" => cf_dict_get_if_present, "_CFDictionarySetValue" => cf_dict_set,
         "_CFNumberCreate" => cf_number_create, "_CFNumberGetValue" => cf_number_get,
-        "_CFDataCreateCopy" => cf_data_copy, "_CFDataGetBytePtr" => cf_data_ptr,
+        "_CFDataCreate" => cf_data_create, "_CFDataCreateCopy" => cf_data_copy, "_CFDataGetBytePtr" => cf_data_ptr,
         "_CFSetGetCount" => cf_set_count, "_CFSetGetValues" => cf_set_values,
         "_CFStringCreateWithCString" => cf_str_with_cstring, "_CFStringCreateWithBytes" => cf_str_with_bytes,
-        "_CFStringCreateWithCharacters" => cf_str_with_chars, "_CFStringCreateMutableCopy" => cf_str_mutable_copy,
+        "_CFStringCreateWithCharacters" => cf_str_with_chars, "_CFStringCreateWithCharactersNoCopy" => cf_str_with_chars, "_CFStringCreateWithCStringNoCopy" => cf_str_with_cstring, "_CFStringCreateMutableCopy" => cf_str_mutable_copy,
         "_CFStringGetLength" => cf_str_length, "_CFStringGetCString" => cf_str_get_cstring,
         "_CFStringGetCStringPtr" => cf_str_get_cstring_ptr, "_CFStringGetBytes" => cf_str_get_bytes,
         "_CFStringGetMaximumSizeForEncoding" => cf_str_max_size,
@@ -1007,6 +1052,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         ("_kCFAllocatorDefault", &CF_ALLOCATOR_DEFAULT as *const usize as usize),
         ("_kCFAllocatorNull", CF_ALLOCATOR_NULL.as_ptr() as usize),
         ("_kCFBooleanTrue", CF_TRUE.as_ptr() as usize),
+        ("_kCFBooleanFalse", CF_FALSE.as_ptr() as usize),
     ]);
     // __NSArray0__ / __NSDictionary0__ are the empty singletons themselves (the symbol is the object).
     let forever = |o: Id| {
@@ -1033,6 +1079,9 @@ mod tests {
         cf_dict_set(d, k, v);
         assert_eq!(cf_dict_get(d, k2), v, "string keys compare by contents");
         assert_eq!(msg1(d, sel!("objectForKey:"), k2), v);
+        let make: extern "C" fn(Id, Sel, Id, Id, Id, Id, usize) -> Id = unsafe { std::mem::transmute(super::super::msgsend::objc_msgSend as *const ()) };
+        let two = make(class_named("NSDictionary").unwrap() as Id, sel!("dictionaryWithObjectsAndKeys:"), v, k, k, v, 0);
+        assert_eq!((msg1(two, sel!("objectForKey:"), k2), msg1(two, sel!("objectForKey:"), v)), (v, k));
         let mut out = 0i32;
         cf_number_get(v, 3, (&raw mut out).cast());
         assert_eq!(out, 42);
@@ -1054,6 +1103,7 @@ mod tests {
         assert_eq!(&buf[..4], "hé\0".as_bytes());
         assert_eq!(cf_get_type_id(s), 7);
         assert_eq!(cf_get_type_id(CF_TRUE.load(Relaxed)), 21);
+        assert!([&CF_TRUE, &CF_FALSE].iter().all(|b| unsafe { (*header(b.load(Relaxed))).refs.load(Relaxed) } > isize::MAX / 4));
         pool_pop(pool);
     }
 }

@@ -113,11 +113,21 @@ fn xml_value(s: &str, pos: &mut usize) -> Option<Id> {
             let text: String = xml_text(s, pos, "data").chars().filter(|c| !c.is_whitespace()).collect();
             super::collections::data(base64(&text))
         }
-        "date" => nsstring(&xml_text(s, pos, "date")),
+        "date" => retain(super::collections::date(from_utc(&xml_text(s, pos, "date")))),
         _ => return None,
     })
 }
 
+/// "2026-12-25T10:20:30Z" in Unix seconds.
+fn from_utc(text: &str) -> f64 {
+    let n: Vec<i32> = text.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse().ok()).collect();
+    let [year, month, day, hour, min, sec] = n[..] else { return 0.0 };
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec) = (year - 1900, month - 1, day, hour, min, sec);
+        libc::timegm(&mut tm) as f64
+    }
+}
 fn base64(s: &str) -> Vec<u8> {
     let val = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -303,6 +313,9 @@ extern "C" fn b_executable_path(this: Id, _: Sel) -> Id {
     let name = string(info_value(this, "CFBundleExecutable"));
     s(&format!("{}/Contents/MacOS/{name}", bundle_path(this)))
 }
+extern "C" fn b_executable_url(this: Id, cmd: Sel) -> Id {
+    autorelease(file_url(&string(b_executable_path(this, cmd))))
+}
 extern "C" fn b_frameworks_path(this: Id, _: Sel) -> Id {
     s(&format!("{}/Contents/Frameworks", bundle_path(this)))
 }
@@ -443,6 +456,61 @@ extern "C" fn url_query(this: Id, _: Sel) -> Id {
     url_text(this).split_once('?').map_or(0, |(_, q)| s(q.split('#').next().unwrap_or("")))
 }
 
+extern "C" fn url_standard(this: Id, _: Sel) -> Id {
+    if !url_is_file(this, 0) {
+        return this;
+    }
+    autorelease(file_url(&string(msg0(url_path_m(this, 0), sel!("stringByStandardizingPath")))))
+}
+
+/// NSURLComponents, put together by a program (Roblox Studio builds its cookie address with it).
+extern "C" fn components_url(this: Id, _: Sel) -> Id {
+    use super::reflect::get;
+    let part = |name: &str, before: &str, after: &str| match get(this, sel(name)) {
+        0 => String::new(),
+        text => format!("{before}{}{after}", string(text)),
+    };
+    let port = match get(this, sel("port")) { 0 => String::new(), n => format!(":{}", super::collections::num(n).into_f64()) };
+    let query = part("query", "?", "") + &part("percentEncodedQuery", "?", "");
+    s_url(&format!("{}{}{port}{}{query}{}", part("scheme", "", ":"), part("host", "//", ""), part("path", "", ""), part("fragment", "#", "")))
+}
+fn s_url(text: &str) -> Id {
+    url_string(0, 0, s(text))
+}
+extern "C" fn components_string(this: Id, cmd: Sel) -> Id {
+    url_absolute(components_url(this, cmd), cmd)
+}
+extern "C" fn components_of(cls: Id, _: Sel, url: Id, _resolve: bool) -> Id {
+    use super::reflect::set_object;
+    let this = autorelease(msg0(cls, sel!("new")));
+    for (name, value) in [("scheme", url_scheme(url, 0)), ("host", url_host(url, 0)), ("path", url_path_m(url, 0)), ("query", url_query(url, 0))] {
+        if value != 0 {
+            set_object(this, sel(&format!("set{}{}:", name[..1].to_uppercase(), &name[1..])), value);
+        }
+    }
+    this
+}
+/// The query as NSURLQueryItems: name and value, both decoded. Studio reads its web pages' messages from them.
+extern "C" fn components_items(this: Id, _: Sel) -> Id {
+    use super::reflect::{get, set_object};
+    let query = get(this, sel("query"));
+    if query == 0 {
+        return 0;
+    }
+    let decoded = |text: &str| msg0(s(text), sel!("stringByRemovingPercentEncoding"));
+    let items = string(query).split('&').map(|part| {
+        let (name, value) = part.split_once('=').map_or((part, 0), |(name, value)| (name, decoded(value)));
+        let item = msg0(class_named("NSURLQueryItem").unwrap() as Id, sel!("new"));
+        set_object(item, sel("setName:"), decoded(name));
+        set_object(item, sel("setValue:"), value);
+        item
+    }).collect();
+    autorelease(super::collections::array(items))
+}
+extern "C" fn components_of_string(cls: Id, cmd: Sel, text: Id) -> Id {
+    components_of(cls, cmd, s_url(&string(text)), false)
+}
+
 // ---- NSProcessInfo --------------------------------------------------------------------------
 
 #[repr(C)]
@@ -454,7 +522,7 @@ pub struct OsVersion {
 }
 const OS: OsVersion = OsVersion { major: 15, minor: 0, patch: 0 };
 
-fn singleton(slot: &'static AtomicUsize, class: &str) -> Id {
+pub fn singleton(slot: &'static AtomicUsize, class: &str) -> Id {
     let v = slot.load(Acquire);
     if v != 0 {
         return v;
@@ -589,6 +657,59 @@ extern "C" fn fm_remove(_this: Id, _: Sel, path: Id, _err: *mut Id) -> bool {
     let p = string(path);
     std::fs::remove_dir_all(&p).or_else(|_| std::fs::remove_file(&p)).is_ok()
 }
+/// The desktop's trash (freedesktop.org's rules): the file goes to `files`, a note about where it was to `info`.
+extern "C" fn fm_trash(_this: Id, _: Sel, url: Id, result: *mut Id, error: *mut Id) -> bool {
+    let path = std::path::PathBuf::from(string(msg0(url, sel!("path"))));
+    match trash(&path) {
+        Ok(new) => {
+            if !result.is_null() {
+                unsafe { *result = autorelease(file_url(&new.display().to_string())) };
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("starlight-rt: trash {}: {e}", path.display());
+            if !error.is_null() {
+                unsafe { *error = 0 };
+            }
+            false
+        }
+    }
+}
+fn trash(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind::*, Write};
+    let path = std::path::absolute(path)?;
+    path.symlink_metadata()?;
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".local/share"))).ok_or(Error::from(NotFound))?;
+    let bin = data.join("Trash");
+    std::fs::create_dir_all(bin.join("files"))?;
+    std::fs::create_dir_all(bin.join("info"))?;
+    let name = path.file_name().ok_or(Error::from(InvalidInput))?.to_string_lossy().into_owned();
+    let mut now: libc::time_t = 0;
+    let mut stamp = [0u8; 32];
+    let n = unsafe {
+        libc::time(&mut now);
+        let mut t = std::mem::zeroed();
+        libc::localtime_r(&now, &mut t);
+        libc::strftime(stamp.as_mut_ptr().cast(), stamp.len(), c"%Y-%m-%dT%H:%M:%S".as_ptr(), &t)
+    };
+    let place: String = path.display().to_string().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    for i in 1.. {
+        let free = if i == 1 { name.clone() } else { format!("{name}.{i}") };
+        // The note is made first and only if new: whoever makes it owns the name.
+        let note = bin.join("info").join(format!("{free}.trashinfo"));
+        let mut file = match std::fs::File::create_new(&note) {
+            Err(e) if e.kind() == AlreadyExists => continue,
+            other => other?,
+        };
+        write!(file, "[Trash Info]\nPath={place}\nDeletionDate={}\n", String::from_utf8_lossy(&stamp[..n]))?;
+        let to = bin.join("files").join(&free);
+        // (Another disk's files stay where they are: a trash there is the desktop's business.)
+        return std::fs::rename(&path, &to).map(|_| to).inspect_err(|_| { let _ = std::fs::remove_file(&note); });
+    }
+    unreachable!()
+}
 extern "C" fn fm_contents(_this: Id, _: Sel, path: Id, _err: *mut Id) -> Id {
     let Ok(rd) = std::fs::read_dir(string(path)) else { return 0 };
     let names: Vec<Id> = rd.flatten().map(|e| nsstring(&e.file_name().to_string_lossy())).collect();
@@ -619,7 +740,8 @@ fn search_path(directory: usize) -> Option<String> {
     let h = home();
     Some(match directory {
         5 => format!("{h}/Library"),
-        9 => format!("{h}/Documents"),
+        // Studio works in the user's own documents (the launcher names the folder), the player never leaves its home.
+        9 => std::env::var("STARLIGHT_DOCUMENTS").unwrap_or_else(|_| format!("{h}/Documents")),
         12 => format!("{h}/Desktop"),
         13 => format!("{h}/Library/Caches"),
         14 => format!("{h}/Library/Application Support"),
@@ -975,15 +1097,16 @@ extern "C" fn ae_remove_handler(_this: Id, _: Sel, class: u32, id: u32) {
     EVENT_HANDLERS.lock().unwrap().retain(|e| !(e.0 == class && e.1 == id));
 }
 
-/// Child processes would be Mach-O images: report that the task could not start.
-extern "C" fn task_launch(_cls: Id, _: Sel, path: Id, _args: Id) -> Id {
-    eprintln!("starlight-rt: not launching task {}", string(path));
-    0
-}
-/// NSTask instances: the executable is recorded, launching is refused (Roblox starts helpers
-/// such as its menu-bar app and crash handler; none of them is needed).
+/// NSTask. The player gets none (its menu-bar app and crash handler are not needed); Studio starts its dialogs and the
+/// servers and clients of local tests this way. Updates are the launcher's: Studio's installer is refused.
 #[derive(Default)]
-struct Task(String, Vec<String>);
+struct Task {
+    path: String,
+    args: Vec<String>,
+    pid: i32,
+    /// The wait status once it ended.
+    ended: std::sync::Arc<(Mutex<Option<i32>>, std::sync::Condvar)>,
+}
 fn task(this: Id) -> &'static mut Task {
     if state::<Task>(this).is_none() {
         set_state(this, Task::default());
@@ -991,29 +1114,78 @@ fn task(this: Id) -> &'static mut Task {
     state::<Task>(this).unwrap()
 }
 extern "C" fn task_set_url(this: Id, _: Sel, url: Id) {
-    task(this).0 = string(msg0(url, sel!("path")));
+    task(this).path = string(msg0(url, sel!("path")));
 }
 extern "C" fn task_set_path(this: Id, _: Sel, path: Id) {
-    task(this).0 = string(path);
+    task(this).path = string(path);
 }
 extern "C" fn task_set_args(this: Id, _: Sel, args: Id) {
-    task(this).1 = super::collections::items(args).iter().map(|&a| string(a)).collect();
+    task(this).args = super::collections::items(args).iter().map(|&a| string(a)).collect();
+}
+fn launch(t: &mut Task) -> bool {
+    let started = if !crate::appkit::desktop() || t.path.contains("RobloxStudioInstaller") {
+        Err("not needed here".into())
+    } else {
+        crate::shims::process::start(&t.path, &t.args)
+    };
+    match started {
+        Ok(pid) => {
+            t.pid = pid;
+            let ended = t.ended.clone();
+            std::thread::spawn(move || {
+                let mut status = 0;
+                while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+                *ended.0.lock().unwrap() = Some(status);
+                ended.1.notify_all();
+            });
+            true
+        }
+        Err(e) => {
+            eprintln!("starlight-rt: not launching task {} {:?}: {e}", t.path, t.args);
+            false
+        }
+    }
+}
+extern "C" fn task_launch(cls: Id, _: Sel, path: Id, args: Id) -> Id {
+    let new = crate::objc::autorelease(msg0(msg0(cls, sel!("alloc")), sel!("init")));
+    task_set_path(new, 0 as Sel, path);
+    task_set_args(new, 0 as Sel, args);
+    if launch(task(new)) { new } else { 0 }
 }
 extern "C" fn task_launch_error(this: Id, _: Sel, error: *mut Id) -> bool {
-    let t = task(this);
-    eprintln!("starlight-rt: not launching task {} {:?}", t.0, t.1);
     if !error.is_null() {
         unsafe { *error = 0 };
     }
-    false
+    launch(task(this))
 }
-extern "C" fn task_launch_plain(this: Id, s: Sel) {
-    task_launch_error(this, s, std::ptr::null_mut());
+extern "C" fn task_launch_plain(this: Id, _: Sel) {
+    launch(task(this));
+}
+extern "C" fn task_running(this: Id, _: Sel) -> bool {
+    let t = task(this);
+    t.pid != 0 && t.ended.0.lock().unwrap().is_none()
+}
+extern "C" fn task_pid(this: Id, _: Sel) -> i32 {
+    task(this).pid
+}
+extern "C" fn task_wait(this: Id, _: Sel) {
+    let t = task(this);
+    if t.pid != 0 {
+        let ended = t.ended.0.lock().unwrap();
+        drop(t.ended.1.wait_while(ended, |e| e.is_none()).unwrap());
+    }
+}
+/// Its exit code, or the signal that ended it.
+extern "C" fn task_status(this: Id, _: Sel) -> i32 {
+    let status = task(this).ended.0.lock().unwrap().unwrap_or(0);
+    if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { libc::WTERMSIG(status) }
+}
+extern "C" fn task_terminate(this: Id, s: Sel) {
+    if task_running(this, s) {
+        unsafe { libc::kill(task(this).pid, libc::SIGTERM) };
+    }
 }
 extern "C" fn task_ignore1(_this: Id, _: Sel, _a: usize) {}
-extern "C" fn task_not_running(_this: Id, _: Sel) -> bool {
-    false
-}
 extern "C" fn distributed_center(_cls: Id, _: Sel) -> Id {
     static CENTER: AtomicUsize = AtomicUsize::new(0);
     singleton(&CENTER, "NSDistributedNotificationCenter")
@@ -1033,7 +1205,10 @@ fn uuid_string(b: &[u8; 16]) -> String {
     format!("{}-{}-{}-{}-{}", h[0..4].concat(), h[4..6].concat(), h[6..8].concat(), h[8..10].concat(), h[10..16].concat())
 }
 struct Uuid([u8; 16]);
-fn uuid_object(b: [u8; 16]) -> Id {
+pub fn uuid_bytes(u: Id) -> [u8; 16] {
+    state::<Uuid>(u).map_or([0; 16], |u| u.0)
+}
+pub fn uuid_object(b: [u8; 16]) -> Id {
     let o = new_of("NSUUID");
     set_state(o, Uuid(b));
     o
@@ -1042,7 +1217,7 @@ extern "C" fn cf_uuid_create(_a: usize) -> Id {
     uuid_object(random_uuid())
 }
 extern "C" fn cf_uuid_string(_a: usize, u: Id) -> Id {
-    nsstring(&uuid_string(&state::<Uuid>(u).map_or([0; 16], |u| u.0)))
+    nsstring(&uuid_string(&uuid_bytes(u)))
 }
 #[allow(clippy::too_many_arguments)]
 extern "C" fn cf_uuid_constant(
@@ -1172,7 +1347,7 @@ pub fn install() {
         object,
         8,
         m! {
-            "bundlePath" => b_path, "resourcePath" => b_resource_path, "executablePath" => b_executable_path,
+            "bundlePath" => b_path, "resourcePath" => b_resource_path, "executablePath" => b_executable_path, "executableURL" => b_executable_url,
             "privateFrameworksPath" => b_frameworks_path, "builtInPlugInsPath" => b_plugins_path,
             "bundleURL" => b_url, "resourceURL" => b_resource_url, "bundleIdentifier" => b_identifier,
             "infoDictionary" => b_info, "objectForInfoDictionaryKey:" => b_info_key,
@@ -1189,7 +1364,7 @@ pub fn install() {
         8,
         m! {
             "resourceValuesForKeys:error:" => url_resource_values, "initFileURLWithPath:" => url_init_file, "path" => url_path_m, "absoluteString" => url_absolute,
-            "description" => url_absolute, "isFileURL" => url_is_file, "URLByAppendingPathComponent:" => url_append,
+            "description" => url_absolute, "isFileURL" => url_is_file, "URLByAppendingPathComponent:" => url_append, "URLByStandardizingPath" => url_standard,
             "lastPathComponent" => url_last, "fileSystemRepresentation" => url_fs_rep, "scheme" => url_scheme,
             "host" => url_host, "query" => url_query,
         },
@@ -1215,7 +1390,7 @@ pub fn install() {
         "NSFileManager",
         object,
         8,
-        m! {
+        m! { "trashItemAtURL:resultingItemURL:error:" => fm_trash,
             "stringWithFileSystemRepresentation:length:" => fm_string_from_fs, "fileExistsAtPath:" => fm_exists, "fileExistsAtPath:isDirectory:" => fm_exists_dir,
             "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" => fm_create_dir,
             "removeItemAtPath:error:" => fm_remove, "contentsOfDirectoryAtPath:error:" => fm_contents,
@@ -1300,9 +1475,23 @@ pub fn install() {
         m! { "setExecutableURL:" => task_set_url, "setLaunchPath:" => task_set_path, "setArguments:" => task_set_args,
              "setEnvironment:" => task_ignore1, "setCurrentDirectoryURL:" => task_ignore1, "setStandardOutput:" => task_ignore1,
              "setStandardError:" => task_ignore1, "setStandardInput:" => task_ignore1, "setTerminationHandler:" => task_ignore1,
-             "launchAndReturnError:" => task_launch_error, "launch" => task_launch_plain, "isRunning" => task_not_running },
+             "launchAndReturnError:" => task_launch_error, "launch" => task_launch_plain, "isRunning" => task_running,
+             "processIdentifier" => task_pid, "waitUntilExit" => task_wait, "terminationStatus" => task_status, "terminate" => task_terminate },
         m! { "launchedTaskWithLaunchPath:arguments:" => task_launch },
     );
+    {
+        use super::reflect::{get, set_object};
+        define_class(
+            "NSURLComponents",
+            object,
+            8,
+            m! { "URL" => components_url, "string" => components_string, "queryItems" => components_items, "scheme" => get, "host" => get, "path" => get, "query" => get, "fragment" => get,
+                 "port" => get, "percentEncodedQuery" => get, "setScheme:" => set_object, "setHost:" => set_object, "setPath:" => set_object,
+                 "setQuery:" => set_object, "setFragment:" => set_object, "setPort:" => set_object, "setPercentEncodedQuery:" => set_object },
+            m! { "componentsWithURL:resolvingAgainstBaseURL:" => components_of, "componentsWithString:" => components_of_string },
+        );
+        define_class("NSURLQueryItem", object, 8, m! { "name" => get, "value" => get, "setName:" => set_object, "setValue:" => set_object }, &[]);
+    }
     define_class(
         "NSLocale",
         object,

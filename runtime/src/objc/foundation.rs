@@ -185,6 +185,20 @@ extern "C" fn str_expand_tilde(this: Id, _: Sel) -> Id {
     };
     autorelease(nsstring(&expanded))
 }
+/// -stringByStandardizingPath: the home directory filled in, "." and ".." and double slashes taken out.
+extern "C" fn str_standard_path(this: Id, cmd: Sel) -> Id {
+    let t = string(str_expand_tilde(this, cmd));
+    let mut parts: Vec<&str> = Vec::new();
+    for part in t.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if t.starts_with('/') => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let root = if t.starts_with('/') { "/" } else { "" };
+    autorelease(nsstring(&format!("{root}{}", parts.join("/"))))
+}
 /// -dataUsingEncoding: (UTF-8 for every 8-bit encoding; UTF-16 little-endian for 10).
 extern "C" fn str_data_encoding(this: Id, _: Sel, encoding: usize) -> Id {
     let text = string(this);
@@ -242,6 +256,14 @@ extern "C" fn str_length(this: Id, _: Sel) -> usize {
 }
 extern "C" fn str_char_at(this: Id, _: Sel, i: usize) -> u16 {
     string(this).encode_utf16().nth(i).unwrap_or(0)
+}
+extern "C" fn str_get_chars(this: Id, _: Sel, out: *mut u16, range: Range) {
+    for (i, u) in string(this).encode_utf16().skip(range.location).take(range.length).enumerate() {
+        unsafe { *out.add(i) = u };
+    }
+}
+extern "C" fn str_class_chars(_cls: Id, _: Sel, p: *const u16, n: usize) -> Id {
+    autorelease(nsstring(&String::from_utf16_lossy(if n > 0 { unsafe { std::slice::from_raw_parts(p, n) } } else { &[] })))
 }
 extern "C" fn str_equal(this: Id, _: Sel, other: Id) -> bool {
     other != 0 && responds(isa(other), sel!("UTF8String")) && string(this) == string(other)
@@ -328,7 +350,7 @@ extern "C" fn str_components(this: Id, _: Sel, separator: Id) -> Id {
     let (text, sep) = (string(this), string(separator));
     let parts: Vec<Id> = if sep.is_empty() { vec![nsstring(&text)] } else { text.split(sep.as_str()).map(nsstring).collect() };
     let list = autorelease(super::collections::array(parts.clone()));
-    parts.into_iter().for_each(|p| release(p));
+    parts.into_iter().for_each(|o| release(o));
     list
 }
 extern "C" fn str_compare_nocase(this: Id, _: Sel, other: Id) -> isize {
@@ -598,7 +620,7 @@ pub fn init() {
             "initWithBytes:length:encoding:" => str_init_bytes, "initWithData:encoding:" => str_init_data,
             "dataUsingEncoding:" => str_data_encoding,
             "cStringUsingEncoding:" => str_cstring, "fileSystemRepresentation" => str_utf8, "length" => str_length,
-            "characterAtIndex:" => str_char_at, "isEqualToString:" => str_equal, "isEqual:" => str_equal,
+            "characterAtIndex:" => str_char_at, "getCharacters:range:" => str_get_chars, "isEqualToString:" => str_equal, "isEqual:" => str_equal,
             "hash" => str_hash, "copyWithZone:" => str_copy, "mutableCopyWithZone:" => str_mutable_copy,
             "description" => obj_self, "hasPrefix:" => str_has_prefix, "hasSuffix:" => str_has_suffix,
             "containsString:" => str_contains, "stringByAppendingString:" => str_append,
@@ -610,12 +632,12 @@ pub fn init() {
             "stringByReplacingOccurrencesOfString:withString:" => str_replacing,
             "stringByAppendingPathComponent:" => str_append_path, "lastPathComponent" => str_last_path,
             "stringByDeletingLastPathComponent" => str_delete_last_path, "pathExtension" => str_path_extension,
-            "stringByDeletingPathExtension" => str_delete_extension, "stringByExpandingTildeInPath" => str_expand_tilde,
+            "stringByDeletingPathExtension" => str_delete_extension, "stringByExpandingTildeInPath" => str_expand_tilde, "stringByStandardizingPath" => str_standard_path,
             "rangeOfString:" => str_range_of,
         };
         let string_class_methods = m! {
             "stringWithUTF8String:" => str_class_utf8, "stringWithString:" => str_class_string,
-            "string" => str_class_empty, "stringWithCString:encoding:" => str_class_cstring,
+            "stringWithCharacters:length:" => str_class_chars, "string" => str_class_empty, "stringWithCString:encoding:" => str_class_cstring,
         };
         let string = define_class("NSString", Some(object), 8, string_methods, string_class_methods);
         define_class("NSMutableString", Some(string), 8, m! { "appendString:" => mstr_append, "setString:" => mstr_set }, &[]);

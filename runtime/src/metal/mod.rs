@@ -10,6 +10,7 @@ pub mod fsr3;
 mod fsr3gen;
 pub mod motion;
 pub mod gpu;
+pub mod child;
 mod layer;
 mod objects;
 mod overlay;
@@ -87,6 +88,30 @@ pub fn layer_attached(layer: Id, view: Id) {
         layer::attach(layer, view);
     }
 }
+
+/// The view of a layer is gone.
+pub fn layer_detached(layer: Id) {
+    if enabled() && layer != 0 && class_name(isa(layer)) == "CAMetalLayer" {
+        layer::attach(layer, 0);
+    }
+}
+/// Desktop mode: SDL's window with this number is about to be destroyed.
+pub fn window_going(window: u32) {
+    if enabled() {
+        layer::window_going(window);
+    }
+}
+/// Desktop mode: the window has been painted, `follow` was called for the 3D views on it.
+pub fn painted(window: u32) {
+    if enabled() {
+        layer::painted(window);
+    }
+}
+/// Moves a 3D view's own surface to where the view is now; whether it shows through the window's picture.
+pub fn follow(layer: Id, view: Id) -> bool {
+    layer::follow(layer, view)
+}
+pub use layer::uncover;
 
 /// Debug key (dev builds with `STARLIGHT_DEBUG_METAL`): cycles the upscaler (DLSS → FSR 1 → Roblox's own stretch).
 /// Returns the new mode's name.

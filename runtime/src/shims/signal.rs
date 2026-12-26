@@ -180,6 +180,25 @@ sem_wrap! {
     sem_unlink(name: *const c_char);
 }
 
+/// Darwin's sigset_t is a u32, signal n in bit n - 1.
+extern "C" fn sigemptyset(set: *mut u32) -> c_int {
+    unsafe { *set = 0 };
+    0
+}
+extern "C" fn sigaddset(set: *mut u32, signal: c_int) -> c_int {
+    if (1..32).contains(&signal) {
+        unsafe { *set |= 1 << (signal - 1) };
+    }
+    0
+}
+/// Alternate stacks belong to our own crash handler: the guest hears that it has none.
+extern "C" fn sigaltstack(_new: usize, old: *mut [u64; 3]) -> c_int {
+    if !old.is_null() {
+        unsafe { *old = [0, 0, 4] }; // address, size, SS_DISABLE
+    }
+    0
+}
+
 macro_rules! table {
     ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
 }
@@ -189,6 +208,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_sigaction" => sigaction, "_signal" => signal, "_kill" => kill,
         "_setjmp" => setjmp, "__setjmp" => setjmp, "_longjmp" => longjmp, "__longjmp" => longjmp,
         "_sem_open" => sem_open, "_sem_wait" => sem_wait, "_sem_post" => sem_post,
+        "_sigemptyset" => sigemptyset, "_sigaddset" => sigaddset, "_sigaltstack" => sigaltstack,
         "_sem_close" => sem_close, "_sem_unlink" => sem_unlink,
     }
 }

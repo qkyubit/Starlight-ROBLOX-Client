@@ -254,6 +254,10 @@ extern "C" fn swap_exception_ports(_t: u32, _mask: u32, _port: u32, _behavior: c
 pub fn now() -> u64 {
     absolute_time()
 }
+/// The same clock in seconds.
+extern "C" fn media_time() -> f64 {
+    absolute_time() as f64 / 1e9
+}
 extern "C" fn absolute_time() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
@@ -302,6 +306,10 @@ fn sem(name: u32) -> Option<&'static AtomicU32> {
     (p != 0).then(|| unsafe { &*(p as *const AtomicU32) })
 }
 
+/// A semaphore's word: its count in the low 20 bits, and above them how often `semaphore_signal_all` was called. That one
+/// lets go everybody who waits at the time and leaves nothing for who comes later.
+const ROUND: u32 = 1 << 20;
+
 extern "C" fn semaphore_create(_task: u32, out: *mut u32, _policy: c_int, value: c_int) -> c_int {
     let name = new_port();
     let counter = Box::into_raw(Box::new(AtomicU32::new(value.max(0) as u32)));
@@ -322,16 +330,19 @@ extern "C" fn semaphore_signal(name: u32) -> c_int {
 }
 extern "C" fn semaphore_signal_all(name: u32) -> c_int {
     let Some(s) = sem(name) else { return KERN_INVALID_ARGUMENT };
-    // ponytail: wakes everyone with one extra count each pass; Mach wakes only current waiters.
-    s.fetch_add(1, Release);
+    s.fetch_add(ROUND, Release);
     futex_wake(s, i32::MAX as u32);
     KERN_SUCCESS
 }
 fn semaphore_wait_until(name: u32, deadline: Option<std::time::Instant>) -> c_int {
     let Some(s) = sem(name) else { return KERN_INVALID_ARGUMENT };
+    let round = s.load(Acquire) / ROUND;
     loop {
         let v = s.load(Acquire);
-        if v > 0 {
+        if v / ROUND != round {
+            return KERN_SUCCESS;
+        }
+        if v % ROUND > 0 {
             if s.compare_exchange_weak(v, v - 1, AcqRel, Relaxed).is_ok() {
                 return KERN_SUCCESS;
             }
@@ -344,7 +355,7 @@ fn semaphore_wait_until(name: u32, deadline: Option<std::time::Instant>) -> c_in
                 _ => return KERN_OPERATION_TIMED_OUT,
             },
         };
-        futex_wait(s, 0, timeout.as_ref().map_or(std::ptr::null(), |t| t));
+        futex_wait(s, v, timeout.as_ref().map_or(std::ptr::null(), |t| t));
     }
 }
 extern "C" fn semaphore_wait(name: u32) -> c_int {
@@ -453,19 +464,28 @@ fn find_symbol(name: &str) -> usize {
         .unwrap_or(0)
 }
 
-extern "C" fn dlsym(_handle: usize, name: *const c_char) -> usize {
+extern "C" fn dlsym(handle: usize, name: *const c_char) -> usize {
     let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    // Every Qt plugin exports the same names.
+    if let Some(own) = IMAGES.lock().unwrap().iter().find(|m| m.header == handle).and_then(|m| m.exports.get(&format!("_{name}"))) {
+        return *own;
+    }
     match crate::appkit::gl::gl_symbol(&name) {
         Some(f) => f,
         None => find_symbol(&name),
     }
 }
-/// The OpenGL framework opens to a marker handle (its symbols come from the host driver);
-/// nothing else can be opened yet, and NULL sends callers down their fallback path.
+/// The OpenGL framework opens to a marker handle (its symbols come from the host driver), a file that was loaded with the
+/// app (its plugins) to its header; nothing else can be opened yet, and NULL sends callers down their fallback path.
 const OPENGL_HANDLE: usize = 0x6f70_656e_676c;
 extern "C" fn dlopen(path: *const c_char, _mode: c_int) -> usize {
     let p = if path.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy().into_owned() };
-    if p.contains("OpenGL") { OPENGL_HANDLE } else { 0 }
+    if p.contains("OpenGL") {
+        return OPENGL_HANDLE;
+    }
+    let real = |p: &str| std::fs::canonicalize(p).ok();
+    let Some(want) = real(&p) else { return 0 };
+    IMAGES.lock().unwrap().iter().find(|m| m.path.to_str().ok().and_then(real).as_ref() == Some(&want)).map_or(0, |m| m.header)
 }
 extern "C" fn dlerror() -> *const c_char {
     c"image not found".as_ptr()
@@ -610,7 +630,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_task_swap_exception_ports" => swap_exception_ports,
         "_thread_swap_exception_ports" => swap_exception_ports,
         "_host_swap_exception_ports" => swap_exception_ports,
-        "_mach_absolute_time" => absolute_time,
+        "_mach_absolute_time" => absolute_time, "_CACurrentMediaTime" => media_time,
         "_mach_timebase_info" => timebase_info,
         "_swtch_pri" => swtch_pri,
         "_host_page_size" => host_page_size,
@@ -650,6 +670,21 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn signal_all_lets_go_those_who_wait_and_nobody_later() {
+        let mut name = 0;
+        semaphore_create(0, &mut name, 0, 0);
+        let brief = 20_000_000u64 << 32; // 20 ms
+        assert_eq!(semaphore_signal_all(name), KERN_SUCCESS);
+        assert_eq!(semaphore_timedwait(name, brief), KERN_OPERATION_TIMED_OUT);
+        let waiting: Vec<_> = (0..3).map(|_| std::thread::spawn(move || semaphore_timedwait(name, 5))).collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        semaphore_signal_all(name);
+        assert!(waiting.into_iter().all(|t| t.join().unwrap() == KERN_SUCCESS));
+        semaphore_signal(name);
+        assert_eq!(semaphore_wait(name), KERN_SUCCESS);
+        assert_eq!(semaphore_timedwait(name, brief), KERN_OPERATION_TIMED_OUT);
+    }
     #[test]
     fn memory_figures() {
         let mut info = [0u64; 23];

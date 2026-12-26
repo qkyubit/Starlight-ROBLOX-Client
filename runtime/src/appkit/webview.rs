@@ -55,14 +55,20 @@ api! {
     webkit_user_content_manager_new: fn() -> G;
     webkit_user_content_manager_register_script_message_handler: fn(G, *const c_char) -> c_int;
     webkit_user_content_manager_unregister_script_message_handler: fn(G, *const c_char);
+    webkit_user_content_manager_add_script: fn(G, G);
+    webkit_user_content_manager_remove_all_scripts: fn(G);
+    webkit_user_script_new: fn(*const c_char, c_int, c_int, *const *const c_char, *const *const c_char) -> G;
+    webkit_user_script_unref: fn(G);
     webkit_web_view_new_with_user_content_manager: fn(G) -> G;
     webkit_web_view_get_settings: fn(G) -> G;
+    webkit_settings_set_enable_write_console_messages_to_stdout: fn(G, c_int);
     webkit_settings_set_user_agent: fn(G, *const c_char);
     webkit_web_view_load_request: fn(G, G);
     webkit_uri_request_new: fn(*const c_char) -> G;
     webkit_uri_request_get_uri: fn(G) -> *const c_char;
     webkit_uri_request_get_http_headers: fn(G) -> G;
     soup_message_headers_append: fn(G, *const c_char, *const c_char);
+    soup_message_headers_get_one: fn(G, *const c_char) -> *const c_char;
     webkit_web_view_go_back: fn(G);
     webkit_web_view_go_forward: fn(G);
     webkit_web_view_reload: fn(G);
@@ -82,6 +88,8 @@ api! {
     webkit_policy_decision_use: fn(G);
     webkit_policy_decision_ignore: fn(G);
     webkit_web_view_evaluate_javascript: fn(G, *const c_char, isize, *const c_char, *const c_char, G, G, G);
+    webkit_web_view_evaluate_javascript_finish: fn(G, G, *mut *mut GError) -> G;
+    g_error_free: fn(*mut GError);
     webkit_web_context_get_default: fn() -> G;
     webkit_web_context_new_ephemeral: fn() -> G;
     webkit_web_context_set_network_proxy_settings: fn(G, c_int, G);
@@ -93,6 +101,7 @@ api! {
     webkit_cookie_manager_add_cookie: fn(G, G, G, *const c_void, *mut c_void);
     webkit_cookie_manager_add_cookie_finish: fn(G, G, G) -> c_int;
     webkit_cookie_manager_delete_cookie: fn(G, G, G, *const c_void, *mut c_void);
+    webkit_cookie_manager_delete_all_cookies: fn(G);
     webkit_cookie_manager_delete_cookie_finish: fn(G, G, G) -> c_int;
     webkit_cookie_manager_get_all_cookies: fn(G, G, *const c_void, *mut c_void);
     webkit_cookie_manager_get_all_cookies_finish: fn(G, G, G) -> *mut GList;
@@ -281,6 +290,9 @@ fn config(this: Id) -> &'static mut Config {
 extern "C" fn config_controller(this: Id, _: Sel) -> Id {
     config(this).controller
 }
+extern "C" fn config_set_controller(this: Id, _: Sel, controller: Id) {
+    release(std::mem::replace(&mut config(this).controller, retain(controller)));
+}
 extern "C" fn config_preferences(this: Id, _: Sel) -> Id {
     config(this).preferences
 }
@@ -392,6 +404,25 @@ extern "C" fn cookies_set(this: Id, _: Sel, cookie: Id, completion: Id) {
         (api.soup_cookie_free)(sc);
     }
 }
+/// What the store holds, for programs that clear it (Roblox Studio before each login): one record that stands for everything.
+extern "C" fn store_records(_this: Id, _: Sel, _types: Id, completion: Id) {
+    let block = block_copy(completion);
+    super::runloop::run_on_main(move || give_cookies(block, vec![new_of("WKWebsiteDataRecord")]));
+}
+extern "C" fn rec_no_types(_this: Id, _: Sel) -> Id {
+    msg0(class_named("NSSet").unwrap() as Id, sel("set"))
+}
+extern "C" fn record_name(_this: Id, _: Sel) -> Id {
+    s("roblox.com")
+}
+// ponytail: cookies only; WebKit's caches and page storage go too once something depends on it
+extern "C" fn store_remove(this: Id, _: Sel, _types: Id, _which: Id, completion: Id) {
+    let block = block_copy(completion);
+    if let Some((api, manager)) = cookie_manager(this) {
+        unsafe { (api.webkit_cookie_manager_delete_all_cookies)(manager) };
+    }
+    super::runloop::run_on_main(move || complete(block));
+}
 extern "C" fn cookies_set_only(this: Id, sel: Sel, cookie: Id) {
     cookies_set(this, sel, cookie, 0);
 }
@@ -441,7 +472,7 @@ extern "C" fn cookies_got(manager: G, result: G, block: usize) {
 /// Hands owned NSHTTPCookies to a copied `void (^)(NSArray *)` block and releases both.
 fn give_cookies(block: usize, cookies: Vec<Id>) {
     let list = array(cookies.clone());
-    cookies.into_iter().for_each(|c| release(c));
+    cookies.into_iter().for_each(|o| release(o));
     if block != 0 {
         let pool = pool_push();
         let f: extern "C" fn(Id, Id) = unsafe { std::mem::transmute(block_invoke(block)) };
@@ -452,16 +483,17 @@ fn give_cookies(block: usize, cookies: Vec<Id>) {
     release(list);
 }
 
-/// Script message handlers by name (retained, as WebKit does), and the GTK manager once a
+/// Script message handlers by name (retained, as WebKit does), the app's own scripts, and the GTK manager once a
 /// web view uses this controller.
 struct Controller {
     handlers: Vec<(String, Id)>,
+    scripts: Vec<Id>,
     manager: G,
     view: Id,
 }
 fn controller(this: Id) -> &'static mut Controller {
     if state::<Controller>(this).is_none() {
-        set_state(this, Controller { handlers: Vec::new(), manager: std::ptr::null_mut(), view: 0 });
+        set_state(this, Controller { handlers: Vec::new(), scripts: Vec::new(), manager: std::ptr::null_mut(), view: 0 });
     }
     state::<Controller>(this).unwrap()
 }
@@ -499,6 +531,39 @@ extern "C" fn controller_remove_handler(this: Id, _: Sel, name: Id) {
         unsafe { (api.webkit_user_content_manager_unregister_script_message_handler)(ctl.manager, cname.as_ptr()) };
     }
 }
+/// WKUserScript: a script of the app's that runs in each page, before or after the page's own.
+struct UserScript {
+    source: String,
+    at_end: i64,
+    main_frame: bool,
+}
+extern "C" fn script_init(this: Id, _: Sel, source: Id, at_end: i64, main_frame: bool) -> Id {
+    set_state(this, UserScript { source: string(source), at_end, main_frame });
+    this
+}
+fn add_script(api: &Api, manager: G, script: Id) {
+    let Some(script) = state::<UserScript>(script).filter(|_| !manager.is_null()) else { return };
+    let source = c(&script.source);
+    unsafe {
+        let made = (api.webkit_user_script_new)(source.as_ptr(), script.main_frame as c_int, script.at_end as c_int, std::ptr::null(), std::ptr::null());
+        (api.webkit_user_content_manager_add_script)(manager, made);
+        (api.webkit_user_script_unref)(made);
+    }
+}
+extern "C" fn controller_add_script(this: Id, _: Sel, script: Id) {
+    let ctl = controller(this);
+    ctl.scripts.push(retain(script));
+    if let Some(api) = api() {
+        add_script(api, ctl.manager, script);
+    }
+}
+extern "C" fn controller_remove_scripts(this: Id, _: Sel) {
+    let ctl = controller(this);
+    ctl.scripts.drain(..).for_each(|o| release(o));
+    if let (Some(api), false) = (api(), ctl.manager.is_null()) {
+        unsafe { (api.webkit_user_content_manager_remove_all_scripts)(ctl.manager) };
+    }
+}
 extern "C" fn ignore1(_this: Id, _: Sel, _a: usize) {}
 extern "C" fn ignore2(_this: Id, _: Sel, _a: usize, _b: usize) {}
 
@@ -511,6 +576,8 @@ struct Record {
     main_frame: bool,
     target_frame: bool,
     navigation_type: isize,
+    /// "scheme://host" of the page behind it, where known.
+    origin: String,
 }
 impl Drop for Record {
     fn drop(&mut self) {
@@ -544,17 +611,34 @@ extern "C" fn rec_main_frame(this: Id, _: Sel) -> bool {
 extern "C" fn rec_navigation_type(this: Id, _: Sel) -> isize {
     rec(this).map_or(-1, |r| r.navigation_type)
 }
-fn frame_info(request: Id) -> Id {
-    record("WKFrameInfo", Record { name: String::new(), body: 0, request: retain(request), view: 0, main_frame: true, target_frame: true, navigation_type: 0 })
+fn frame_info(request: Id, main_frame: bool, origin: String) -> Id {
+    record("WKFrameInfo", Record { name: String::new(), body: 0, request: retain(request), view: 0, main_frame, target_frame: true, navigation_type: 0, origin })
+}
+/// "scheme://host:port" of an address, empty if it has none.
+fn origin_of(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return String::new() };
+    format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or(""))
+}
+/// WKSecurityOrigin, or nil where the frame's page is unknown.
+extern "C" fn rec_origin(this: Id, _: Sel) -> Id {
+    use crate::objc::reflect::set_object;
+    let Some((scheme, host)) = rec(this).and_then(|r| r.origin.split_once("://")) else { return 0 };
+    let origin = autorelease(new_of("WKSecurityOrigin"));
+    set_object(origin, sel("setProtocol:"), s(scheme));
+    set_object(origin, sel("setHost:"), s(host.split(':').next().unwrap_or("")));
+    origin
+}
+extern "C" fn origin_port(_this: Id, _: Sel) -> isize {
+    0 // "the scheme's own port"
 }
 extern "C" fn rec_target_frame(this: Id, _: Sel) -> Id {
     match rec(this) {
-        Some(r) if r.target_frame => frame_info(r.request),
+        Some(r) if r.target_frame => frame_info(r.request, true, String::new()),
         _ => 0,
     }
 }
 extern "C" fn rec_source_frame(this: Id, _: Sel) -> Id {
-    frame_info(rec(this).map_or(0, |r| r.request))
+    rec(this).map_or(0, |r| frame_info(r.request, r.main_frame, r.origin.clone()))
 }
 
 // ---- WKWebView ------------------------------------------------------------------------------
@@ -621,6 +705,7 @@ extern "C" fn web_init(this: Id, _: Sel, frame: Rect, configuration: Id) -> Id {
             for (name, _) in controller(ctl_obj).handlers.clone() {
                 register(api, ctl_obj, &name);
             }
+            controller(ctl_obj).scripts.iter().for_each(|&s| add_script(api, controller(ctl_obj).manager, s));
         }
         connect(api, w.view, c"load-changed", on_load_changed as *const (), this);
         connect(api, w.view, c"load-failed", on_load_failed as *const (), this);
@@ -664,6 +749,7 @@ fn set_user_agent(api: &Api, view: G, app_name: &str) {
     let ua = if app_name.is_empty() { base.to_owned() } else { format!("{base} {app_name}") };
     if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {
         eprintln!("starlight-rt: webview: user agent {ua:?}");
+        unsafe { (api.webkit_settings_set_enable_write_console_messages_to_stdout)((api.webkit_web_view_get_settings)(view), 1) };
     }
     let cua = c(&ua);
     unsafe { (api.webkit_settings_set_user_agent)((api.webkit_web_view_get_settings)(view), cua.as_ptr()) };
@@ -925,8 +1011,65 @@ extern "C" fn on_load_changed(_view: G, event: u32, this: usize) {
         unsafe { (api.webkit_web_view_evaluate_javascript)(view, script.as_ptr(), -1, std::ptr::null(), std::ptr::null(), n, n, n) };
     }
 }
+/// A page's value as an object; what has no counterpart (undefined, a function) is nil.
+unsafe fn from_js(api: &Api, value: G) -> Id {
+    unsafe {
+        if (api.jsc_value_is_string)(value) != 0 {
+            let p = (api.jsc_value_to_string)(value);
+            let s = crate::objc::foundation::nsstring(&text(p));
+            (api.g_free)(p.cast());
+            return s;
+        }
+        let p = (api.jsc_value_to_json)(value, 0);
+        if p.is_null() {
+            return 0;
+        }
+        let json = text(p);
+        (api.g_free)(p.cast());
+        serde_json::from_str(&json).map_or(0, |v| from_json(&v, false))
+    }
+}
+extern "C" fn web_evaluate(this: Id, _: Sel, script: Id, done: Id) {
+    let Some((api, view)) = gview(this) else { return };
+    let script = c(&string(script));
+    let n = std::ptr::null_mut();
+    let done = if done == 0 { 0 } else { msg0(done, sel("copy")) };
+    unsafe { (api.webkit_web_view_evaluate_javascript)(view, script.as_ptr(), -1, std::ptr::null(), std::ptr::null(), n, on_evaluated as *const () as G, done as G) };
+}
+extern "C" fn on_evaluated(view: G, result: G, done: usize) {
+    let api = api().unwrap();
+    let mut error: *mut GError = std::ptr::null_mut();
+    let value = unsafe { (api.webkit_web_view_evaluate_javascript_finish)(view, result, &mut error) };
+    let pool = pool_push();
+    let (mut answer, mut problem) = (0, 0);
+    if !value.is_null() {
+        answer = unsafe { from_js(api, value) };
+        unsafe { (api.g_object_unref)(value) };
+    } else if !error.is_null() {
+        const EXCEPTION: isize = 4; // WKErrorJavaScriptExceptionOccurred
+        let what = text(unsafe { (*error).message });
+        if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {
+            eprintln!("starlight-rt: webview: script failed: {what}");
+        }
+        problem = web_error("WKErrorDomain", EXCEPTION, &what);
+        unsafe { (api.g_error_free)(error) };
+    }
+    if done != 0 {
+        let f: extern "C" fn(Id, Id, Id) = unsafe { std::mem::transmute(block_invoke(done)) };
+        f(done, answer, problem);
+        release(done);
+    }
+    release(answer);
+    pool_pop(pool);
+}
+fn web_error(domain: &str, code: isize, message: &str) -> Id {
+    let info = crate::objc::collections::dictionary_from(&[(s("NSLocalizedDescription"), s(message))], "NSDictionary");
+    let error = msg_n(class_named("NSError").unwrap() as Id, sel("errorWithDomain:code:userInfo:"), &[s(domain), code as usize, info]);
+    release(info);
+    error
+}
 #[repr(C)]
-struct GError {
+pub(super) struct GError {
     domain: u32,
     code: c_int,
     message: *const c_char,
@@ -936,9 +1079,7 @@ extern "C" fn on_load_failed(_view: G, event: u32, uri: *const c_char, error: *c
     let (code, message) = if error.is_null() { (0, String::new()) } else { unsafe { ((*error).code, text((*error).message)) } };
     eprintln!("starlight-rt: webview: failed to load {}: {message}", text(uri));
     let pool = pool_push();
-    let info = crate::objc::collections::dictionary_from(&[(s("NSLocalizedDescription"), s(&message))], "NSDictionary");
-    let err = msg_n(class_named("NSError").unwrap() as Id, sel("errorWithDomain:code:userInfo:"), &[s("WebKitErrorDomain"), code as usize, info]);
-    release(info);
+    let err = web_error("WebKitErrorDomain", code as isize, &message);
     let selector = if event < 2 { "webView:didFailProvisionalNavigation:withError:" } else { "webView:didFailNavigation:withError:" };
     let navigation = autorelease(new_of("WKNavigation"));
     delegate_call(w.navigation_delegate, selector, &[this, navigation, err]);
@@ -961,7 +1102,7 @@ extern "C" fn decision_invoke(block: Id, policy: isize) {
         (api.g_object_unref)(decision);
     }
 }
-extern "C" fn on_decide_policy(_view: G, decision: G, kind: c_int, this: usize) -> c_int {
+extern "C" fn on_decide_policy(gview: G, decision: G, kind: c_int, this: usize) -> c_int {
     const SELECTOR: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
     let (Some(w), Some(Some(api))) = (web(this), API.get()) else { return 0 };
     let delegate = w.navigation_delegate;
@@ -969,19 +1110,28 @@ extern "C" fn on_decide_policy(_view: G, decision: G, kind: c_int, this: usize) 
         return 0;
     }
     let pool = pool_push();
-    let (uri, navigation_type) = unsafe {
+    let (uri, navigation_type, origin, page) = unsafe {
         let action = (api.webkit_navigation_policy_decision_get_navigation_action)(decision);
-        let uri = text((api.webkit_uri_request_get_uri)((api.webkit_navigation_action_get_request)(action)));
+        let request = (api.webkit_navigation_action_get_request)(action);
+        let uri = text((api.webkit_uri_request_get_uri)(request));
+        // WebKitGTK does not say which frame asks. The request's Referer does, and no page can put another page's name there.
+        let headers = (api.webkit_uri_request_get_http_headers)(request);
+        let referer = if headers.is_null() { std::ptr::null() } else { (api.soup_message_headers_get_one)(headers, c"Referer".as_ptr()) };
+        let origin = if referer.is_null() { String::new() } else { origin_of(&text(referer)) };
+        let page = (api.webkit_web_view_get_uri)(gview);
+        let page = if page.is_null() { String::new() } else { origin_of(&text(page)) };
         // WebKitGTK: link, form, back/forward, reload, resubmit, other; WebKit's other is -1.
         let t = (api.webkit_navigation_action_get_navigation_type)(action);
-        (uri, if (0..=4).contains(&t) { t as isize } else { -1 })
+        (uri, if (0..=4).contains(&t) { t as isize } else { -1 }, origin, page)
     };
     if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {
-        eprintln!("starlight-rt: webview: decide {} {uri} (type {navigation_type})", if kind == 0 { "navigation" } else { "new window" });
+        eprintln!("starlight-rt: webview: decide {} {uri} (type {navigation_type}, from {origin:?} on {page:?})", if kind == 0 { "navigation" } else { "new window" });
     }
     let url = msg1(class_named("NSURL").unwrap() as Id, sel("URLWithString:"), s(&uri));
     let req = msg1(class_named("NSURLRequest").unwrap() as Id, sel("requestWithURL:"), url);
-    let action = record("WKNavigationAction", Record { name: String::new(), body: 0, request: retain(req), view: this, main_frame: true, target_frame: kind == 0, navigation_type });
+    // main_frame is the asking frame's: Studio takes messages from a page only when its main frame sends them.
+    let main_frame = !origin.is_empty() && origin == page;
+    let action = record("WKNavigationAction", Record { name: String::new(), body: 0, request: retain(req), view: this, main_frame, target_frame: kind == 0, navigation_type, origin });
     let block = rust_block(decision_invoke as *const () as usize, unsafe { (api.g_object_ref)(decision) } as usize);
     msg_n(delegate, sel(SELECTOR), &[this, action, block]);
     release(block);
@@ -1041,25 +1191,12 @@ extern "C" fn on_script_message(_manager: G, result: G, data: *const HandlerRef)
     let h = unsafe { &*data };
     let ctl = controller(h.controller);
     let Some(&(_, handler)) = ctl.handlers.iter().find(|(n, _)| *n == h.name) else { return };
-    let body = unsafe {
-        let value = (api.webkit_javascript_result_get_js_value)(result);
-        if (api.jsc_value_is_string)(value) != 0 {
-            let p = (api.jsc_value_to_string)(value);
-            let b = crate::objc::foundation::nsstring(&text(p));
-            (api.g_free)(p.cast());
-            b
-        } else {
-            let p = (api.jsc_value_to_json)(value, 0);
-            let json = text(p);
-            (api.g_free)(p.cast());
-            serde_json::from_str(&json).map_or(0, |v| from_json(&v, false))
-        }
-    };
+    let body = unsafe { from_js(api, (api.webkit_javascript_result_get_js_value)(result)) };
     if std::env::var_os("STARLIGHT_DEBUG_WEBVIEW").is_some() {
         eprintln!("starlight-rt: webview: message to {}: {:?}", h.name, crate::objc::web::to_json(body));
     }
     let pool = pool_push();
-    let message = record("WKScriptMessage", Record { name: h.name.clone(), body, request: 0, view: ctl.view, main_frame: true, target_frame: true, navigation_type: 0 });
+    let message = record("WKScriptMessage", Record { name: h.name.clone(), body, request: 0, view: ctl.view, main_frame: true, target_frame: true, navigation_type: 0, origin: String::new() });
     msg_n(handler, sel("userContentController:didReceiveScriptMessage:"), &[h.controller, message]);
     pool_pop(pool);
 }
@@ -1108,10 +1245,13 @@ pub fn install() {
         m! { "userContentController" => config_controller, "preferences" => config_preferences,
              "setApplicationNameForUserAgent:" => config_set_app_name, "_setApplicationNameForUserAgent:" => config_set_app_name,
              "applicationNameForUserAgent" => config_app_name, "setWebsiteDataStore:" => config_set_store,
-             "websiteDataStore" => config_store, "setMediaTypesRequiringUserActionForPlayback:" => ignore1, "setSuppressesIncrementalRendering:" => ignore1 },
+             "websiteDataStore" => config_store, "setMediaTypesRequiringUserActionForPlayback:" => ignore1, "setSuppressesIncrementalRendering:" => ignore1, "setProcessPool:" => ignore1,
+             "setUserContentController:" => config_set_controller },
         &[],
     );
-    define_class("WKWebsiteDataStore", object, 8, m! { "httpCookieStore" => store_cookies, "isPersistent" => store_is_persistent },
+    define_class("WKWebsiteDataRecord", object, 8, m! { "displayName" => record_name, "dataTypes" => rec_no_types }, &[]);
+    define_class("WKWebsiteDataStore", object, 8, m! { "fetchDataRecordsOfTypes:completionHandler:" => store_records,
+        "removeDataOfTypes:forDataRecords:completionHandler:" => store_remove, "removeDataOfTypes:modifiedSince:completionHandler:" => store_remove, "httpCookieStore" => store_cookies, "isPersistent" => store_is_persistent },
         m! { "defaultDataStore" => store_default, "nonPersistentDataStore" => store_non_persistent });
     define_class("WKHTTPCookieStore", object, 8, m! { "setCookie:completionHandler:" => cookies_set, "setCookie:" => cookies_set_only,
         "deleteCookie:completionHandler:" => cookies_delete, "getAllCookies:" => cookies_get_all }, &[]);
@@ -1122,14 +1262,19 @@ pub fn install() {
         object,
         8,
         m! { "addScriptMessageHandler:name:" => controller_add_handler, "removeScriptMessageHandlerForName:" => controller_remove_handler,
-             "addUserScript:" => ignore1, "removeAllUserScripts" => ignore1 },
+             "addUserScript:" => controller_add_script, "removeAllUserScripts" => controller_remove_scripts },
         &[],
     );
+    define_class("WKUserScript", object, 8, m! { "initWithSource:injectionTime:forMainFrameOnly:" => script_init }, &[]);
     define_class("WKScriptMessage", object, 8, m! { "name" => rec_name, "body" => rec_body, "webView" => rec_view,
         "frameInfo" => rec_source_frame }, &[]);
     define_class("WKNavigationAction", object, 8, m! { "request" => rec_request, "targetFrame" => rec_target_frame,
         "sourceFrame" => rec_source_frame, "navigationType" => rec_navigation_type }, &[]);
-    define_class("WKFrameInfo", object, 8, m! { "isMainFrame" => rec_main_frame, "request" => rec_request }, &[]);
+    define_class("WKFrameInfo", object, 8, m! { "isMainFrame" => rec_main_frame, "request" => rec_request, "securityOrigin" => rec_origin }, &[]);
+    {
+        use crate::objc::reflect::{get, set_object};
+        define_class("WKSecurityOrigin", object, 8, m! { "protocol" => get, "host" => get, "port" => origin_port, "setProtocol:" => set_object, "setHost:" => set_object }, &[]);
+    }
     define_class("WKNavigation", object, 8, &[], &[]);
     define_class(
         "WKWebView",
@@ -1141,7 +1286,7 @@ pub fn install() {
             "UIDelegate" => web_ui_delegate, "setUIDelegate:" => web_set_ui_delegate, "loadRequest:" => web_load_request,
             "goBack" => web_go_back, "goForward" => web_go_forward, "reload" => web_reload, "stopLoading" => web_stop,
             "canGoBack" => web_can_go_back, "canGoForward" => web_can_go_forward, "isLoading" => web_is_loading,
-            "title" => web_title, "URL" => web_url, "setValue:forKey:" => ignore2, "setCustomUserAgent:" => ignore1,
+            "title" => web_title, "URL" => web_url, "evaluateJavaScript:completionHandler:" => web_evaluate, "setValue:forKey:" => ignore2, "setCustomUserAgent:" => ignore1,
             "setAllowsBackForwardNavigationGestures:" => ignore1, "_setApplicationNameForUserAgent:" => web_set_app_name, "setAllowsMagnification:" => ignore1,
         },
         &[],
@@ -1199,13 +1344,29 @@ pub fn selftest(url: &str) -> Result<(), String> {
     extern "C" fn finished(_this: Id, _: Sel, view: Id, _nav: Id) {
         println!("finished: {}", string(msg0(view, sel("title"))));
     }
+    /// Studio's way to get messages out of a page: an address that is never loaded.
+    extern "C" fn decide(_this: Id, _: Sel, _view: Id, action: Id, decided: Id) {
+        let url = msg0(msg0(action, sel("request")), sel("URL"));
+        let bus = string(msg0(url, sel("host"))) == "studiomsgbus.rbx.com";
+        if bus {
+            let source = msg0(action, sel("sourceFrame"));
+            let components = msg_n(class_named("NSURLComponents").unwrap() as Id, sel("componentsWithURL:resolvingAgainstBaseURL:"), &[url, 0]);
+            let item = crate::objc::collections::items(msg0(components, sel("queryItems")))[0];
+            println!("bus: {:?} = {:?} from {:?}, main frame: {}", string(msg0(item, sel("name"))), string(msg0(item, sel("value"))),
+                string(msg0(msg0(source, sel("securityOrigin")), sel("host"))), msg0(source, sel("isMainFrame")) & 1 == 1);
+        }
+        let f: extern "C" fn(Id, isize) = unsafe { std::mem::transmute(block_invoke(decided)) };
+        f(decided, !bus as isize);
+    }
     crate::shims::pthread::init_main_thread();
     crate::objc::foundation::init();
     let handler_class = define_class("StarlightWebTest", class_named("NSObject"), 8,
-        m! { "userContentController:didReceiveScriptMessage:" => received, "webView:didFinishNavigation:" => finished }, &[]);
+        m! { "webView:decidePolicyForNavigationAction:decisionHandler:" => decide, "userContentController:didReceiveScriptMessage:" => received, "webView:didFinishNavigation:" => finished }, &[]);
     let handler = create_instance(handler_class);
     let config = new_of("WKWebViewConfiguration");
     msg_n(msg0(config, sel("userContentController")), sel("addScriptMessageHandler:name:"), &[handler, s("test")]);
+    let script = script_init(new_of("WKUserScript"), sel("init"), s("window.fromApp = 'yes'"), 0, true);
+    controller_add_script(msg0(config, sel("userContentController")), sel("addUserScript:"), script);
     let view = msg0(class_named("WKWebView").unwrap() as Id, sel("alloc"));
     web_init(view, sel("initWithFrame:configuration:"), Rect::new(0.0, 0.0, 800.0, 600.0), config);
     let w = web(view).ok_or("no web view")?;

@@ -262,6 +262,21 @@ fn make_current(window: *mut sdl::Window, context: sdl::GlContext) {
         }
     }
 }
+/// The same trap for the windows' pictures, which SDL draws with contexts of its own (`desk::paint`): without this they go
+/// nowhere after a web page has drawn, until another window's turn makes SDL switch. SDL forgets its record here.
+pub fn let_sdl_switch() {
+    let get = unsafe { sdl::SDL_EGL_GetProcAddress(c"eglGetCurrentContext".as_ptr()) };
+    if get.is_null() {
+        return; // before the first picture SDL has not loaded EGL
+    }
+    let current: extern "C" fn() -> sdl::GlContext = unsafe { std::mem::transmute(get) };
+    unsafe {
+        let believed = sdl::SDL_GL_GetCurrentContext();
+        if !believed.is_null() && current() != believed {
+            sdl::SDL_GL_MakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+        }
+    }
+}
 fn egl_make_current(window: *mut sdl::Window, context: sdl::GlContext) -> bool {
     unsafe {
         let mk = sdl::SDL_EGL_GetProcAddress(c"eglMakeCurrent".as_ptr());
@@ -304,8 +319,7 @@ extern "C" fn ctx_flush(this: Id, _: Sel) {
 /// STARLIGHT_FPS=1: every 5 s, the presented frame rate and frame-time spread (GL and Metal presents call it).
 /// Called once per presented frame by both renderers.
 pub fn fps_tick(n: u64) {
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| crate::overlay::notify(r#"{"first_frame":true}"#));
+    crate::overlay::first_picture();
     crate::overlay::frame();
     static WINDOW_START: std::sync::Mutex<Option<(f64, u64)>> = std::sync::Mutex::new(None);
     // Frame intervals (ms) of the current 5 s window, and the previous present time.

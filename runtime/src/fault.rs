@@ -237,6 +237,35 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
     }
 }
 
+/// Roblox's code says `RBXCRASH: …` when it finds a fault of its own, waits some seconds for a crash reporter that is not there and
+/// then stops itself with a trap.
+/// This says who called, with `STARLIGHT_DEBUG_CRASH=1`.
+#[cfg(feature = "dev")]
+#[unsafe(naked)]
+pub extern "C" fn watched_fwrite() {
+    std::arch::naked_asm!("mov r8, rbp", "jmp {}", sym fwrite_from)
+}
+#[cfg(feature = "dev")]
+extern "C" fn fwrite_from(data: *const u8, size: usize, n: usize, file: *mut libc::FILE, mut rbp: usize) -> usize {
+    unsafe {
+        if size * n > 8 && std::slice::from_raw_parts(data, 8) == b"RBXCRASH" {
+            let mut buf = Buf { bytes: [0; 4096], len: 0 };
+            let floor = &rbp as *const usize as usize;
+            for _ in 0..60 {
+                if !rbp.is_multiple_of(8) || rbp < floor || rbp > floor + (8 << 20) {
+                    break;
+                }
+                let _ = write!(buf, "\n    ");
+                describe(&mut buf, *((rbp + 8) as *const usize));
+                rbp = *(rbp as *const usize);
+            }
+            let _ = writeln!(buf);
+            libc::write(2, buf.bytes.as_ptr().cast(), buf.len);
+        }
+        libc::fwrite(data.cast(), size, n, file)
+    }
+}
+
 /// Gives the calling thread an alternate signal stack, so faults report even on overflow.
 pub fn install_altstack() {
     unsafe {
@@ -254,14 +283,14 @@ pub fn install_altstack() {
     }
 }
 
-/// Installs the SIGSEGV/SIGBUS/SIGILL handler (process-wide) and this thread's alt-stack.
+/// Installs the SIGSEGV/SIGBUS/SIGILL/SIGTRAP handler (process-wide) and this thread's alt-stack.
 pub fn install() {
     install_altstack();
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_fault as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL] {
+        for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGTRAP] {
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }

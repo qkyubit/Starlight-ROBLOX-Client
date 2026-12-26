@@ -103,8 +103,12 @@ fn fire(action: &Action, object: Id) {
     }
 }
 
-/// Fires due timers; returns seconds until the next one.
-fn run_timers() -> f64 {
+/// Seconds until the next timer. Asked for right before the wait: what runs before it may set timers (Qt does in its source).
+fn next_timer() -> f64 {
+    TIMERS.lock().unwrap().iter().filter(|tm| tm.valid.load(Acquire)).map(|tm| tm.fire - now()).fold(f64::INFINITY, f64::min)
+}
+/// Fires due timers.
+fn run_timers() {
     let t = now();
     let due: Vec<(Arc<AtomicBool>, usize)> = {
         let mut timers = TIMERS.lock().unwrap();
@@ -139,8 +143,6 @@ fn run_timers() -> f64 {
             }
         }
     }
-    let timers = TIMERS.lock().unwrap();
-    timers.iter().filter(|tm| tm.valid.load(Acquire)).map(|tm| tm.fire - now()).fold(f64::INFINITY, f64::min)
 }
 fn clone_action(a: &Action) -> Action {
     match *a {
@@ -164,7 +166,9 @@ static SOURCES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 fn run_sources() {
     let sources = SOURCES.lock().unwrap().clone();
     for src in sources {
-        if let Some(s) = state::<Source>(src)
+        // An earlier one may have taken it away (Qt does when a child process ends).
+        if SOURCES.lock().unwrap().contains(&src)
+            && let Some(s) = state::<Source>(src)
             && s.signaled.swap(false, AcqRel)
             && s.perform != 0
         {
@@ -174,6 +178,123 @@ fn run_sources() {
         }
     }
 }
+
+// ---- CFRunLoop observers and timers (Qt's event loop) -------------------------------------------
+
+pub const ENTRY: usize = 1 << 0;
+const BEFORE_SOURCES: usize = 1 << 2;
+const BEFORE_WAITING: usize = 1 << 5;
+const AFTER_WAITING: usize = 1 << 6;
+/// CFRunLoopIsWaiting (kept for desktop programs only).
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+struct Observer {
+    activities: usize,
+    repeats: bool,
+    callout: usize,
+    info: usize,
+}
+static OBSERVERS: Mutex<Vec<Id>> = Mutex::new(Vec::new());
+
+/// Calls the observers of one of the run loop's steps.
+pub fn run_observers(activity: usize) {
+    let all = OBSERVERS.lock().unwrap().clone();
+    for obj in all {
+        if !OBSERVERS.lock().unwrap().contains(&obj) {
+            continue; // an earlier one took it away
+        }
+        let Some(o) = state::<Observer>(obj).filter(|o| o.activities & activity != 0) else { continue };
+        retain(obj);
+        if !o.repeats {
+            cf_observer_invalidate(obj);
+        }
+        let call: extern "C" fn(Id, usize, usize) = unsafe { std::mem::transmute(o.callout) };
+        call(obj, activity, o.info);
+        release(obj);
+    }
+}
+extern "C" fn cf_observer_create(_alloc: usize, activities: usize, repeats: bool, _order: isize, callout: usize, context: *const usize) -> Id {
+    let obj = create_instance(class_named("NSObject").unwrap());
+    let info = if context.is_null() { 0 } else { unsafe { *context.add(1) } };
+    set_state(obj, Observer { activities, repeats, callout, info });
+    obj
+}
+extern "C" fn cf_add_observer(_rl: Id, observer: Id, mode: Id) {
+    note_mode(mode);
+    let mut all = OBSERVERS.lock().unwrap();
+    if !all.contains(&observer) {
+        all.push(retain(observer));
+    }
+}
+extern "C" fn cf_observer_invalidate(observer: Id) {
+    let gone = {
+        let mut all = OBSERVERS.lock().unwrap();
+        all.iter().position(|&o| o == observer).map(|i| all.remove(i))
+    };
+    release(gone.unwrap_or(0));
+}
+extern "C" fn cf_remove_observer(_rl: Id, observer: Id, _mode: Id) {
+    cf_observer_invalidate(observer);
+}
+extern "C" fn cf_is_waiting(_rl: Id) -> bool {
+    WAITING.load(Relaxed)
+}
+extern "C" fn cf_remove_source(_rl: Id, source: Id, _mode: Id) {
+    let gone = {
+        let mut all = SOURCES.lock().unwrap();
+        all.iter().position(|&s| s == source).map(|i| all.remove(i))
+    };
+    release(gone.unwrap_or(0));
+}
+pub extern "C" fn cf_source_invalidate(source: Id) {
+    cf_remove_source(0, source, 0);
+}
+
+/// CFRunLoopTimer: scheduled once it is added; `fire` is in seconds since 2001, as Apple counts.
+struct CfTimer {
+    fire: f64,
+    interval: f64,
+    callout: extern "C" fn(usize, usize),
+    info: usize,
+    valid: Option<Arc<AtomicBool>>,
+}
+/// Seconds from now to a CFAbsoluteTime.
+fn until(absolute: f64) -> f64 {
+    absolute - (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) - 978_307_200.0)
+}
+extern "C" fn cf_timer_create(_alloc: usize, fire: f64, interval: f64, _flags: usize, _order: isize, callout: extern "C" fn(usize, usize), context: *const usize) -> Id {
+    let obj = create_instance(class_named("NSObject").unwrap());
+    let info = if context.is_null() { 0 } else { unsafe { *context.add(1) } };
+    set_state(obj, CfTimer { fire, interval, callout, info, valid: None });
+    obj
+}
+extern "C" fn cf_add_timer(_rl: Id, timer: Id, mode: Id) {
+    note_mode(mode);
+    if let Some(t) = state::<CfTimer>(timer).filter(|t| t.valid.is_none()) {
+        t.valid = Some(add_timer(until(t.fire), t.interval, t.interval > 0.0, Action::Callback(t.callout, t.info), retain(timer)));
+    }
+}
+extern "C" fn cf_timer_set_next(timer: Id, fire: f64) {
+    let Some(t) = state::<CfTimer>(timer) else { return };
+    t.fire = fire;
+    let Some(valid) = &t.valid else { return };
+    if let Some(scheduled) = TIMERS.lock().unwrap().iter_mut().find(|tm| Arc::ptr_eq(&tm.valid, valid)) {
+        scheduled.fire = now() + until(fire).max(0.0);
+    }
+    if !is_main_thread() {
+        wake_main();
+    }
+}
+extern "C" fn cf_timer_invalidate(timer: Id) {
+    if let Some(valid) = state::<CfTimer>(timer).and_then(|t| t.valid.as_ref()) {
+        valid.store(false, Release);
+    }
+}
+extern "C" fn cf_timer_interval(timer: Id) -> f64 {
+    state::<CfTimer>(timer).map_or(0.0, |t| t.interval)
+}
+/// Modes are not told apart: every source and timer runs in all of them.
+extern "C" fn cf_ignore() {}
 
 /// One main run loop iteration: tasks, timers, sources, then wait (up to `max_wait` seconds)
 /// for SDL events and translate them.
@@ -195,15 +316,30 @@ pub fn run_main_once(max_wait: f64) {
             None => break,
         }
     }
-    let next_timer = run_timers();
+    let desktop = super::desktop();
+    run_timers();
+    if desktop {
+        run_observers(BEFORE_SOURCES);
+    }
     run_sources();
-    let pending = !TASKS.lock().unwrap().is_empty();
-    let mut wait = if pending { 0.0 } else { next_timer.min(max_wait).max(0.0) };
-    if let Some(soon) = super::webview::pump() {
+    // A desktop program's web pages go first: what they change is drawn, and what they call is run, before the wait.
+    let pages = if desktop { super::webview::pump() } else { None };
+    let busy = desktop && {
+        run_observers(BEFORE_WAITING);
+        super::desk::draw() || SOURCES.lock().unwrap().iter().any(|&s| state::<Source>(s).is_some_and(|s| s.signaled.load(Acquire)))
+    };
+    let pending = busy || !TASKS.lock().unwrap().is_empty();
+    let mut wait = if pending { 0.0 } else { next_timer().min(max_wait).max(0.0) };
+    if let Some(soon) = if desktop { pages } else { super::webview::pump() } {
         wait = wait.min(soon); // keep GTK (web views) responsive
     }
     let mut e = sdl::Event([0; 128]);
+    WAITING.store(desktop, Relaxed);
     let got = unsafe { sdl::SDL_WaitEventTimeout(&mut e, (wait * 1000.0).ceil() as i32) };
+    if desktop {
+        WAITING.store(false, Relaxed);
+        run_observers(AFTER_WAITING);
+    }
     if got {
         handle(&e);
         while unsafe { sdl::SDL_PollEvent(&mut e) } {
@@ -287,7 +423,7 @@ fn probe_input(e: &sdl::Event) -> bool {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     let t = start.elapsed().as_secs_f64();
-                    let window = super::WINDOWS_BY_SDL.lock().unwrap().first().map_or(0, |w| w.0);
+                    let window = if super::desktop() { super::desk::front() } else { super::WINDOWS_BY_SDL.lock().unwrap().first().map_or(0, |w| w.0) };
                     let mut p = sdl::Event([0; 128]);
                     if poke && next < script.len() && t >= script[next].0 && window != 0 {
                         let (_, kind, [scan, key], (x, y)) = script[next];
@@ -352,7 +488,7 @@ fn probe_input(e: &sdl::Event) -> bool {
 
 /// One scripted input step: time, SDL event, [scancode, key], (x, y).
 type Step = (f64, u32, [u32; 2], (f32, f32));
-/// `<seconds> click x,y | move x,y | wheel x,y,dy | type text | key [ctrl+|super+|shift+]letter | f10 - | f11 -`, separated by `;`.
+/// `<seconds> click x,y | move x,y | wheel x,y,dy | type text | key [ctrl+|super+|shift+]letter | f10 - | f11 - | close -`, separated by `;`.
 fn poke_script(text: &str) -> Vec<Step> {
     let mut out = Vec::new();
     let mut press = |t: f64, c: u8, mods: u16| {
@@ -393,6 +529,7 @@ fn poke_script(text: &str) -> Vec<Step> {
                 pointer.push((at, sdl::EVENT_KEY_DOWN, [key, 0x4000_0000 | key], (0.0, 0.0)));
                 pointer.push((at + 0.05, sdl::EVENT_KEY_UP, [key, 0x4000_0000 | key], (0.0, 0.0)));
             }
+            ("close", _) => pointer.push((at, sdl::EVENT_WINDOW_CLOSE_REQUESTED, [0, 0], (0.0, 0.0))),
             ("move", &[x, y]) => pointer.push((at, sdl::EVENT_MOUSE_MOTION, [0, 0], (x, y))),
             ("wheel", &[x, y, dy]) => pointer.push((at, sdl::EVENT_MOUSE_WHEEL, [dy.to_bits(), 0], (x, y))),
             _ => eprintln!("starlight-rt: poke: cannot read {step:?}"),
@@ -501,19 +638,20 @@ extern "C" fn cf_get_main() -> Id {
 extern "C" fn cf_get_current() -> Id {
     main_loop()
 }
-extern "C" fn cf_source_create(_alloc: usize, _order: isize, context: *const usize) -> Id {
+pub extern "C" fn cf_source_create(_alloc: usize, _order: isize, context: *const usize) -> Id {
     let obj = create_instance(class_named("NSObject").unwrap());
     let (info, perform) = unsafe { (*context.add(1), *context.add(9)) };
     set_state(obj, Source { info, perform, signaled: AtomicBool::new(false) });
     obj
 }
-extern "C" fn cf_add_source(_rl: Id, source: Id, _mode: Id) {
+extern "C" fn cf_add_source(_rl: Id, source: Id, mode: Id) {
+    note_mode(mode);
     let mut s = SOURCES.lock().unwrap();
     if !s.contains(&source) {
         s.push(retain(source));
     }
 }
-extern "C" fn cf_source_signal(source: Id) {
+pub extern "C" fn cf_source_signal(source: Id) {
     if let Some(s) = state::<Source>(source) {
         s.signaled.store(true, Release);
     }
@@ -526,8 +664,28 @@ extern "C" fn cf_stop(_rl: Id) {
     STOP.store(true, Release);
     wake_main();
 }
+/// Modes of a program's own that something was added to. The usual ones (default, common, AppKit's) are one and the same here.
+// ponytail: whoever runs one of these gets the whole main loop; give each its own list if a program minds.
+static OWN_MODES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn own_mode(mode: Id) -> Option<String> {
+    let name = if mode == 0 { String::new() } else { crate::objc::foundation::string(mode) };
+    (!name.is_empty() && !name.starts_with("kCFRunLoop") && !name.starts_with("NS")).then_some(name)
+}
+fn note_mode(mode: Id) {
+    if let Some(name) = own_mode(mode) {
+        let mut all = OWN_MODES.lock().unwrap();
+        if !all.contains(&name) {
+            all.push(name);
+        }
+    }
+}
 /// kCFRunLoopRunFinished 1, Stopped 2, TimedOut 3, HandledSource 4.
-extern "C" fn cf_run_in_mode(_mode: Id, seconds: f64, _return_after_source: bool) -> i32 {
+extern "C" fn cf_run_in_mode(mode: Id, seconds: f64, _return_after_source: bool) -> i32 {
+    // Roblox's SDL looks for gamepads in a mode "SDLJoystick", in the middle of a frame. Nothing is in that mode, so nothing
+    // may run: Studio tore down the place that it was drawing, and stopped itself.
+    if own_mode(mode).is_some_and(|name| !OWN_MODES.lock().unwrap().contains(&name)) {
+        return 1;
+    }
     if !is_main_thread() {
         std::thread::sleep(std::time::Duration::from_secs_f64(seconds.clamp(0.0, 1.0)));
         return 3;
@@ -589,5 +747,21 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_CFRunLoopSourceCreate" => cf_source_create, "_CFRunLoopAddSource" => cf_add_source,
         "_CFRunLoopSourceSignal" => cf_source_signal, "_CFRunLoopWakeUp" => cf_wake_up,
         "_CFRunLoopStop" => cf_stop, "_CFRunLoopRunInMode" => cf_run_in_mode,
+        "_CFRunLoopAddCommonMode" => cf_ignore, "_CFRunLoopRemoveSource" => cf_remove_source, "_CFRunLoopSourceInvalidate" => cf_source_invalidate,
+        "_CFRunLoopIsWaiting" => cf_is_waiting, "_CFRunLoopObserverCreate" => cf_observer_create, "_CFRunLoopAddObserver" => cf_add_observer,
+        "_CFRunLoopRemoveObserver" => cf_remove_observer, "_CFRunLoopObserverInvalidate" => cf_observer_invalidate,
+        "_CFRunLoopTimerCreate" => cf_timer_create, "_CFRunLoopAddTimer" => cf_add_timer, "_CFRunLoopTimerSetNextFireDate" => cf_timer_set_next,
+        "_CFRunLoopTimerInvalidate" => cf_timer_invalidate, "_CFRunLoopTimerGetInterval" => cf_timer_interval,
     }
+}
+
+#[test]
+fn a_mode_without_sources_runs_nothing() {
+    crate::objc::symbols();
+    let mode = crate::objc::foundation::nsstring("SDLJoystick");
+    assert_eq!(cf_run_in_mode(mode, 5.0, true), 1);
+    note_mode(crate::objc::foundation::nsstring("kCFRunLoopDefaultMode"));
+    assert!(OWN_MODES.lock().unwrap().is_empty());
+    note_mode(mode);
+    assert_eq!(cf_run_in_mode(mode, 0.0, true), 3);
 }

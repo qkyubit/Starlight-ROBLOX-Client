@@ -2,7 +2,7 @@
 //! own pixels (Roblox fills `bitmapData` itself) and show it as an SDL color cursor.
 
 use super::sdl;
-use super::{Point, Size};
+use super::{Point, Size, new_of};
 use crate::objc::*;
 
 macro_rules! m {
@@ -27,7 +27,8 @@ impl Drop for Image {
     }
 }
 
-struct Cursor(*mut sdl::Cursor);
+/// The pointer, and whether its picture is empty (Qt's way to hide it).
+struct Cursor(*mut sdl::Cursor, bool);
 impl Drop for Cursor {
     fn drop(&mut self) {
         unsafe { sdl::SDL_DestroyCursor(self.0) };
@@ -91,6 +92,9 @@ extern "C" fn image_add_rep(this: Id, _: Sel, rep: Id) {
 extern "C" fn image_set_size(this: Id, _: Sel, size: Size) {
     image(this).size = size;
 }
+pub fn size_of(picture: Id) -> Size {
+    image(picture).size
+}
 extern "C" fn image_size(this: Id, _: Sel) -> Size {
     image(this).size
 }
@@ -144,13 +148,23 @@ extern "C" fn cursor_init_image(this: Id, _: Sel, img: Id, hot: Point) -> Id {
         let cursor = sdl::SDL_CreateColorCursor(surface, (hot.x * scale) as i32, (hot.y * scale) as i32);
         sdl::SDL_DestroySurface(surface);
         if !cursor.is_null() {
-            set_state(this, Cursor(cursor));
+            set_state(this, Cursor(cursor, px.iter().skip(3).step_by(4).all(|&a| a == 0)));
         }
     }
     this
 }
+/// One of the desktop's own pointers (SDL_SystemCursor), made once and kept.
+pub fn system_cursor(shape: u32) -> Id {
+    let obj = create_instance(class_named("NSCursor").unwrap());
+    unsafe { (*header(obj)).refs.store(isize::MAX / 2, std::sync::atomic::Ordering::Relaxed) };
+    set_state(obj, Cursor(unsafe { sdl::SDL_CreateSystemCursor(shape) }, false));
+    obj
+}
 /// A custom cursor shows its pixels; the shared system cursors all restore the default arrow.
 pub extern "C" fn cursor_set(this: Id, _: Sel) {
+    if super::desk::debug() {
+        eprintln!("starlight-rt: pointer {this:x}: {}", match state::<Cursor>(this) { Some(c) if c.1 => "empty", Some(_) => "a picture", None => "the desktop's" });
+    }
     show_cursor(state::<Cursor>(this).map_or_else(|| unsafe { sdl::SDL_GetDefaultCursor() }, |c| c.0));
 }
 fn show_cursor(cursor: *mut sdl::Cursor) {
@@ -168,7 +182,7 @@ pub fn install() {
         8,
         m! {
             "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:" => rep_init_planes,
-            "bitmapData" => rep_data, "pixelsWide" => rep_wide, "pixelsHigh" => rep_high, "bytesPerRow" => rep_row, "size" => rep_size,
+            "bitmapData" => rep_data, "pixelsWide" => rep_wide, "pixelsHigh" => rep_high, "bytesPerRow" => rep_row, "size" => rep_size, "initWithCGImage:" => rep_init_cg, "setSize:" => rep_set_size,
         },
         &[],
     );
@@ -177,7 +191,8 @@ pub fn install() {
         object,
         8,
         m! { "initWithSize:" => image_init_size, "addRepresentation:" => image_add_rep, "setSize:" => image_set_size,
-             "size" => image_size, "representations" => image_reps },
+             "size" => image_size, "representations" => image_reps, "initWithCGImage:size:" => image_init_cg,
+             "CGImageForProposedRect:context:hints:" => image_cg },
         m! { "imageNamed:" => image_named },
     );
     use super::{cursor_hide, cursor_shared, cursor_unhide};
@@ -197,10 +212,130 @@ extern "C" fn cursor_pop(_this: Id, _: Sel) {
     show_cursor(unsafe { sdl::SDL_GetDefaultCursor() });
 }
 
+// ---- CGImage (Qt's pictures for pointers, drags and icons): an image is the NSBitmapImageRep that shows it ----
 
+struct Provider(Vec<u8>);
+
+extern "C" fn colour_space() -> Id {
+    new_of("NSObject")
+}
+extern "C" fn drop_object(object: Id) {
+    release(object);
+}
+/// Copies, so the caller's data can go at once.
+extern "C" fn provider_with_data(info: usize, bytes: *const u8, size: usize, done: Option<extern "C" fn(usize, *const u8, usize)>) -> Id {
+    let obj = new_of("NSObject");
+    set_state(obj, Provider(if bytes.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(bytes, size) }.to_vec() }));
+    if let Some(done) = done {
+        done(info, bytes, size);
+    }
+    obj
+}
+extern "C" fn provider_with_cf_data(data: Id) -> Id {
+    let obj = new_of("NSObject");
+    set_state(obj, Provider(crate::objc::collections::bytes_of(data).to_vec()));
+    obj
+}
+/// 32-bit pixels in any order, or 8-bit grey. `info` holds CGImageAlphaInfo (its low five bits) and the byte order.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn cg_image(
+    wide: usize, high: usize, _bits: usize, bpp: usize, row: usize, _space: Id, info: u32, provider: Id, _decode: usize, _smooth: bool, _intent: u32,
+) -> Id {
+    let Some(Provider(bytes)) = state::<Provider>(provider) else { return 0 };
+    if wide == 0 || high == 0 || bytes.len() < row * high || row < wide * bpp / 8 || !matches!(bpp, 8 | 32) {
+        return 0;
+    }
+    let spp = bpp / 8;
+    let (alpha, little) = (info & 0x1F, info & 0x7000 == 0x2000);
+    let mut pixels = Vec::with_capacity(wide * high * spp);
+    for px in (0..high).flat_map(|y| bytes[y * row..y * row + wide * spp].chunks_exact(spp)) {
+        if spp == 1 {
+            pixels.push(px[0]);
+            continue;
+        }
+        let mut p = [px[0], px[1], px[2], px[3]];
+        if little {
+            p.reverse();
+        }
+        if matches!(alpha, 2 | 4 | 6) {
+            p.rotate_left(1); // alpha first
+        }
+        if matches!(alpha, 0 | 5 | 6) {
+            p[3] = 255;
+        }
+        pixels.extend_from_slice(&p);
+    }
+    let obj = new_of("NSBitmapImageRep");
+    set_state(obj, Bitmap { pixels, wide, high, row: wide * spp, format: if matches!(alpha, 3 | 4) { 2 } else { 0 } });
+    obj
+}
+extern "C" fn cg_image_part(image: Id, part: super::Rect) -> Id {
+    let Some(b) = bitmap(image) else { return 0 };
+    let clamp = |v: f64, max: usize| (v.max(0.0) as usize).min(max);
+    let (x0, y0) = (clamp(part.origin.x, b.wide), clamp(part.origin.y, b.high));
+    let (x1, y1) = (clamp(part.origin.x + part.size.w, b.wide), clamp(part.origin.y + part.size.h, b.high));
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    let spp = b.row / b.wide;
+    let pixels = (y0..y1).flat_map(|y| b.pixels[y * b.row + x0 * spp..y * b.row + x1 * spp].iter().copied()).collect();
+    let obj = new_of("NSBitmapImageRep");
+    set_state(obj, Bitmap { pixels, wide: x1 - x0, high: y1 - y0, row: (x1 - x0) * spp, format: b.format });
+    obj
+}
+extern "C" fn cg_image_copy(image: Id, _space: Id) -> Id {
+    retain(image)
+}
+extern "C" fn cg_image_wide(image: Id) -> usize {
+    bitmap(image).map_or(0, |b| b.wide)
+}
+extern "C" fn cg_image_high(image: Id) -> usize {
+    bitmap(image).map_or(0, |b| b.high)
+}
+extern "C" fn cg_image_is_mask(_image: Id) -> bool {
+    false
+}
+/// The picture around it has the size that counts.
+extern "C" fn rep_set_size(_this: Id, _: Sel, _size: Size) {}
+extern "C" fn rep_init_cg(this: Id, _: Sel, image: Id) -> Id {
+    release(this);
+    retain(image)
+}
+extern "C" fn image_init_cg(this: Id, _: Sel, picture: Id, size: Size) -> Id {
+    let size = if size.w > 0.0 { size } else { Size { w: cg_image_wide(picture) as f64, h: cg_image_high(picture) as f64 } };
+    set_state(this, Image { size, reps: if picture == 0 { Vec::new() } else { vec![retain(picture)] } });
+    this
+}
+extern "C" fn image_cg(this: Id, _: Sel, _rect: usize, _context: Id, _hints: Id) -> Id {
+    image(this).reps.first().copied().unwrap_or(0)
+}
+
+pub fn symbols() -> Vec<(&'static str, usize)> {
+    macro_rules! table {
+        ($($name:literal => $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] };
+    }
+    table! {
+        "_CGColorSpaceCreateWithName" => colour_space, "_CGColorSpaceRelease" => drop_object, "_CGDataProviderCreateWithData" => provider_with_data,
+        "_CGDataProviderCreateWithCFData" => provider_with_cf_data, "_CGDataProviderRelease" => drop_object, "_CGImageCreate" => cg_image,
+        "_CGImageCreateWithImageInRect" => cg_image_part, "_CGImageCreateCopyWithColorSpace" => cg_image_copy, "_CGImageRelease" => drop_object,
+        "_CGImageGetWidth" => cg_image_wide, "_CGImageGetHeight" => cg_image_high, "_CGImageIsMask" => cg_image_is_mask,
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    /// Qt's own pixels (premultiplied, alpha in the top byte of a little-endian word) arrive as RGBA.
+    #[test]
+    fn qt_pixels() {
+        crate::objc::foundation::init();
+        super::install();
+        let px = 0x80402010u32.to_le_bytes();
+        let provider = provider_with_data(0, px.as_ptr(), 4, None);
+        let image = cg_image(1, 1, 8, 32, 4, 0, 2 | 0x2000, provider, 0, false, 0);
+        assert_eq!(bitmap(image).unwrap().pixels, [0x40, 0x20, 0x10, 0x80]);
+        assert_eq!(cg_image(2, 1, 8, 32, 8, 0, 2, provider, 0, false, 0), 0, "too little data");
+    }
+
     use super::*;
 
     #[test]

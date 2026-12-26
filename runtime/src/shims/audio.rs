@@ -323,18 +323,27 @@ extern "C" fn component_find_next(prev: usize, desc: *const ComponentDescription
     log_once(format!("no component {}/{}", fourcc(d.kind), fourcc(d.subtype)));
     0
 }
+/// The units that exist. As on macOS, a call with a disposed one is an error, not a crash: without a working sound device FMOD
+/// closes the same unit twice.
+static UNITS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+fn exists(u: *mut Unit) -> bool {
+    UNITS.lock().unwrap().contains(&(u as usize))
+}
 extern "C" fn component_instance_new(_c: usize, out: *mut *mut Unit) -> i32 {
     let u = Box::new(Unit { format: Asbd::float(2), render: None, device: OUTPUT, max_frames: 4096, stream: std::ptr::null_mut(),
                             sample_time: 0.0, planes: Vec::new(), mixed: Vec::new(), output_enabled: true, input_enabled: false,
                             input_format: Asbd::float(1), input_callback: None, input_stream: std::ptr::null_mut(), captured: Vec::new(),
                             input_time: 0.0 });
-    unsafe { *out = Box::into_raw(u) };
+    let u = Box::into_raw(u);
+    UNITS.lock().unwrap().push(u as usize);
+    unsafe { *out = u };
     0
 }
 extern "C" fn component_instance_dispose(u: *mut Unit) -> i32 {
-    if u.is_null() {
-        return PARAM_ERR;
-    }
+    let mut units = UNITS.lock().unwrap();
+    let Some(i) = units.iter().position(|x| *x == u as usize) else { return PARAM_ERR };
+    units.swap_remove(i);
+    drop(units);
     let u = unsafe { Box::from_raw(u) };
     for s in [u.stream, u.input_stream] {
         if !s.is_null() {
@@ -372,6 +381,9 @@ fn debug() -> bool {
 }
 
 extern "C" fn unit_get(u: *mut Unit, id: u32, scope: u32, element: u32, data: *mut c_void, size: *mut u32) -> i32 {
+    if !exists(u) {
+        return PARAM_ERR;
+    }
     if debug() {
         eprintln!("starlight-rt: audio: unit {u:p} get {id} scope {scope} element {element}");
     }
@@ -393,6 +405,9 @@ extern "C" fn unit_get(u: *mut Unit, id: u32, scope: u32, element: u32, data: *m
     }
 }
 extern "C" fn unit_set(u: *mut Unit, id: u32, scope: u32, element: u32, data: *const c_void, size: u32) -> i32 {
+    if !exists(u) {
+        return PARAM_ERR;
+    }
     if debug() {
         let bytes = if data.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(data as *const u8, (size as usize).min(40)) } };
         let detail = if id == AU_STREAM_FORMAT && size as usize >= size_of::<Asbd>() { format!("{:?}", unsafe { *(data as *const Asbd) }) } else { format!("{bytes:02x?}") };
@@ -620,6 +635,9 @@ pub fn list_devices() {
 }
 
 extern "C" fn output_start(u: *mut Unit) -> i32 {
+    if !exists(u) {
+        return PARAM_ERR;
+    }
     let unit = unsafe { &mut *u };
     unsafe {
         if unit.input_enabled && unit.input_stream.is_null() && std::env::var_os("STARLIGHT_NO_MIC").is_none() {
@@ -666,6 +684,9 @@ extern "C" fn output_start(u: *mut Unit) -> i32 {
     0
 }
 extern "C" fn output_stop(u: *mut Unit) -> i32 {
+    if !exists(u) {
+        return PARAM_ERR;
+    }
     let unit = unsafe { &mut *u };
     for s in [unit.stream, unit.input_stream] {
         if !s.is_null() {
@@ -732,6 +753,15 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unit_closed_twice() {
+        let mut u = std::ptr::null_mut();
+        assert_eq!(component_instance_new(0, &mut u), 0);
+        assert_eq!(output_stop(u), 0);
+        assert_eq!(component_instance_dispose(u), 0);
+        assert_eq!([output_stop(u), component_instance_dispose(u), component_instance_dispose(std::ptr::null_mut())], [PARAM_ERR; 3]);
+    }
 
     #[test]
     fn hal_and_interleave() {

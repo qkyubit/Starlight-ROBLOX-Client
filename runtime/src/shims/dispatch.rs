@@ -10,7 +10,7 @@ use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-type Work = (usize, extern "C" fn(usize));
+pub type Work = (usize, extern "C" fn(usize));
 
 struct Queue {
     label: std::ffi::CString,
@@ -108,7 +108,7 @@ extern "C" fn drain(q: usize) {
     release(q);
 }
 
-fn submit(q: Id, w: Work) {
+pub fn submit(q: Id, w: Work) {
     let qq = queue(q);
     if qq.main {
         let (ctx, f) = (w.0, w.1);
@@ -320,6 +320,67 @@ extern "C" fn dispatch_semaphore_wait(s: Id, timeout: u64) -> isize {
     }
 }
 
+// ---- sources ------------------------------------------------------------------------------------
+
+/// A source that waits for the end of a process, the one kind the programs ask for (Studio, for its local servers and players).
+struct Source {
+    pid: libc::pid_t,
+    queue: Id,
+    handler: AtomicUsize,
+    started: AtomicBool,
+}
+impl Drop for Source {
+    fn drop(&mut self) {
+        crate::objc::foundation::block_release(*self.handler.get_mut());
+        release(self.queue);
+    }
+}
+static TYPE_PROC: usize = 0; // only its address counts
+extern "C" fn dispatch_source_create(kind: usize, handle: usize, _events: usize, q: Id) -> Id {
+    if kind != &raw const TYPE_PROC as usize {
+        eprintln!("starlight-rt: dispatch: a source of an unknown kind");
+        return 0;
+    }
+    crate::objc::foundation::init();
+    let s = create_instance(class_named("OS_dispatch_source").unwrap());
+    let queue = retain(if q == 0 { global_queue() } else { q });
+    set_state(s, Source { pid: handle as _, queue, handler: AtomicUsize::new(0), started: AtomicBool::new(false) });
+    s
+}
+fn set_handler(s: Id, block: Id) {
+    if let Some(s) = state::<Source>(s) {
+        crate::objc::foundation::block_release(s.handler.swap(block, AcqRel));
+    }
+}
+extern "C" fn dispatch_source_set_event_handler(s: Id, block: Id) {
+    set_handler(s, crate::objc::foundation::block_copy(block));
+}
+extern "C" fn dispatch_source_cancel(s: Id) {
+    set_handler(s, 0);
+}
+/// Sources are made stopped and start with this.
+extern "C" fn dispatch_resume(obj: Id) {
+    if state::<Source>(obj).is_some_and(|s| !s.started.swap(true, AcqRel)) {
+        super::pthread::spawn(watch, retain(obj));
+    }
+}
+// ponytail: a thread per process waited for, which stays until that process ends, cancelled or not.
+extern "C" fn watch(source: usize) -> usize {
+    let s = state::<Source>(source).unwrap();
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, s.pid, 0) } as libc::c_int;
+    if fd >= 0 {
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        while unsafe { libc::poll(&mut p, 1, -1) } < 0 {}
+        unsafe { libc::close(fd) };
+    } // else it is gone already, which is told as well
+    let handler = s.handler.swap(0, AcqRel);
+    if handler != 0 {
+        submit(s.queue, (handler, run_block));
+    }
+    release(source);
+    0
+}
+
 // ---- data -------------------------------------------------------------------------------------
 
 /// dispatch_data_create copies the buffer (the default destructor) and returns an NSData.
@@ -330,7 +391,7 @@ extern "C" fn dispatch_data_create(buffer: *const u8, size: usize, _q: Id, _dest
 
 pub fn install() {
     let object = class_named("NSObject");
-    for name in ["OS_dispatch_queue", "OS_dispatch_group", "OS_dispatch_semaphore"] {
+    for name in ["OS_dispatch_queue", "OS_dispatch_group", "OS_dispatch_semaphore", "OS_dispatch_source"] {
         define_class(name, object, 8, &[], &[]);
     }
 }
@@ -352,8 +413,42 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_dispatch_group_enter" => dispatch_group_enter, "_dispatch_group_leave" => dispatch_group_leave,
         "_dispatch_group_notify" => dispatch_group_notify, "_dispatch_semaphore_create" => dispatch_semaphore_create,
         "_dispatch_semaphore_signal" => dispatch_semaphore_signal, "_dispatch_semaphore_wait" => dispatch_semaphore_wait,
-        "_dispatch_data_create" => dispatch_data_create,
+        "_dispatch_data_create" => dispatch_data_create, "_dispatch_resume" => dispatch_resume,
+        "_dispatch_source_create" => dispatch_source_create, "_dispatch_source_cancel" => dispatch_source_cancel,
+        "_dispatch_source_set_event_handler" => dispatch_source_set_event_handler,
     };
     t.push(("__dispatch_main_q", main_queue()));
+    t.push(("__dispatch_source_type_proc", &raw const TYPE_PROC as usize));
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_tells_of_a_process_end() {
+        crate::shims::pthread::init_main_thread();
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn told(_block: usize) {
+            TOLD.fetch_add(1, AcqRel);
+        }
+        let watched = |pid: u32| {
+            let s = dispatch_source_create(&raw const TYPE_PROC as usize, pid as usize, 1 << 31, 0);
+            dispatch_source_set_event_handler(s, crate::objc::foundation::rust_block(told as *const () as usize, 0));
+            dispatch_resume(s);
+            s
+        };
+        let wait = |n| (0..200).any(|_| TOLD.load(Acquire) == n || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        let mut child = std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        watched(child.id());
+        dispatch_source_cancel(watched(child.id())); // this one stays silent
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(TOLD.load(Acquire), 0, "it still runs");
+        drop(child.stdin.take());
+        assert!(wait(1));
+        child.wait().unwrap();
+        watched(child.id()); // gone before anyone looked
+        assert!(wait(2));
+    }
 }

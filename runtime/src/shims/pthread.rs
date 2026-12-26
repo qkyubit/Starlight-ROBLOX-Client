@@ -28,6 +28,8 @@ pub struct Thread {
     arg: usize,
     result: usize,
     state: AtomicU8,
+    /// Where pthread_exit goes back to (`call_start`); 0 on threads we did not start.
+    exit: usize,
     tlv_dtors: Vec<(usize, usize)>,
 }
 
@@ -58,6 +60,7 @@ fn new_thread(start: usize, arg: usize) -> *mut Thread {
         arg,
         result: 0,
         state: AtomicU8::new(RUNNING),
+        exit: 0,
         tlv_dtors: Vec::new(),
     });
     let t = Box::into_raw(t);
@@ -124,12 +127,46 @@ fn cleanup(t: *mut Thread) {
     }
 }
 
+/// Calls `start(arg)`, keeping the stack pointer in `*exit` so that `leave` can end it from anywhere below.
+#[unsafe(naked)]
+extern "C" fn call_start(start: extern "C" fn(usize) -> usize, arg: usize, exit: *mut usize) -> usize {
+    std::arch::naked_asm!(
+        "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15", "sub rsp, 8",
+        "mov [rdx], rsp", "mov rax, rdi", "mov rdi, rsi", "call rax",
+        "add rsp, 8", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx", "ret",
+    )
+}
+#[unsafe(naked)]
+extern "C" fn leave(value: usize, stack: usize) -> ! {
+    std::arch::naked_asm!("mov rax, rdi", "mov rsp, rsi", "add rsp, 8", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx", "ret")
+}
+/// (Cleanup handlers of pthread_cleanup_push are macros around a list we do not keep; C++ frames in between are left without
+/// running their destructors, as Darwin leaves them.)
+extern "C" fn exit(value: usize) -> ! {
+    let back = unsafe { (*current()).exit };
+    if back != 0 {
+        leave(value, back);
+    }
+    loop {
+        unsafe { libc::pause() }; // the main thread: the others go on
+    }
+}
+extern "C" fn kill(t: *mut Thread, signal: c_int) -> c_int {
+    let signal = if signal == 0 { 0 } else { super::signal::to_linux_signal(signal) };
+    to_mac(unsafe { libc::pthread_kill((*t).host, signal) })
+}
+/// Nothing is ever cancelled (Darwin's ENOTSUP): the callers use it as a last resort on threads that hang.
+extern "C" fn cancel(_t: *mut Thread) -> c_int {
+    45
+}
+extern "C" fn nothing() {}
+
 extern "C" fn trampoline(t: *mut c_void) -> *mut c_void {
     let t = t as *mut Thread;
     enter(t);
     unsafe {
         let start: extern "C" fn(usize) -> usize = std::mem::transmute((*t).start);
-        (*t).result = start((*t).arg);
+        (*t).result = call_start(start, (*t).arg, &raw mut (*t).exit);
         cleanup(t);
         if (*t).state.swap(EXITED, AcqRel) == DETACHED {
             drop(Box::from_raw(t));
@@ -552,6 +589,17 @@ extern "C" fn cond_wait(c: *mut i64, m: *mut i64) -> c_int {
 extern "C" fn cond_timedwait(c: *mut i64, m: *mut i64, abstime: *const libc::timespec) -> c_int {
     cond_wait_until(c, m, abstime)
 }
+/// The time is a length, not a moment.
+extern "C" fn cond_timedwait_relative(c: *mut i64, m: *mut i64, length: *const libc::timespec) -> c_int {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut t);
+        let nanos = t.tv_nsec + (*length).tv_nsec;
+        t.tv_sec = t.tv_sec.saturating_add((*length).tv_sec).saturating_add(nanos / 1_000_000_000);
+        t.tv_nsec = nanos % 1_000_000_000;
+    }
+    cond_wait_until(c, m, &t)
+}
 
 // ---- rwlocks (200 bytes) and once (16 bytes): glibc objects at offset 8 ---------------
 
@@ -573,6 +621,12 @@ extern "C" fn rwlock_rdlock(l: *mut i64) -> c_int {
 }
 extern "C" fn rwlock_wrlock(l: *mut i64) -> c_int {
     to_mac(unsafe { libc::pthread_rwlock_wrlock(glibc_rwlock(l)) })
+}
+extern "C" fn rwlock_tryrdlock(l: *mut i64) -> c_int {
+    to_mac(unsafe { libc::pthread_rwlock_tryrdlock(glibc_rwlock(l)) })
+}
+extern "C" fn rwlock_trywrlock(l: *mut i64) -> c_int {
+    to_mac(unsafe { libc::pthread_rwlock_trywrlock(glibc_rwlock(l)) })
 }
 extern "C" fn rwlock_unlock(l: *mut i64) -> c_int {
     to_mac(unsafe { libc::pthread_rwlock_unlock(glibc_rwlock(l)) })
@@ -657,6 +711,10 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_pthread_rwlock_destroy" => rwlock_destroy,
         "_pthread_rwlock_rdlock" => rwlock_rdlock,
         "_pthread_rwlock_wrlock" => rwlock_wrlock,
+        "_pthread_rwlock_tryrdlock" => rwlock_tryrdlock, "_pthread_rwlock_trywrlock" => rwlock_trywrlock,
+        "_pthread_exit" => exit, "_pthread_kill" => kill, "_pthread_cancel" => cancel, "_pthread_testcancel" => nothing,
+        "_pthread_setcancelstate" => setcanceltype, "_pthread_attr_setinheritsched" => ignore2, "_pthread_attr_setscope" => ignore2,
+        "_pthread_mutexattr_setprotocol" => ignore2, "_pthread_cond_timedwait_relative_np" => cond_timedwait_relative,
         "_pthread_rwlock_unlock" => rwlock_unlock,
         "_pthread_once" => once,
     }
@@ -668,6 +726,18 @@ mod tests {
 
     /// Locks with Darwin static initializers, a condvar handoff between two guest threads,
     /// keys and TLV: run on threads created through our pthread_create.
+    #[test]
+    fn a_thread_ends_in_the_middle() {
+        init_main_thread();
+        extern "C" fn deep(arg: usize) -> usize {
+            exit(arg + 1)
+        }
+        let mut t = null_mut();
+        assert_eq!(create(&mut t, std::ptr::null(), deep as *const () as usize, 41), 0);
+        let mut result = 0;
+        assert_eq!(join(t, &mut result), 0);
+        assert_eq!(result, 42);
+    }
     #[test]
     fn threads_locks_keys_tlv() {
         init_main_thread();

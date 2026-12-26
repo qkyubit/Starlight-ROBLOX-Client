@@ -6,6 +6,7 @@
 
 use super::gpu::{self, Gpu, call, gpu};
 use super::objects::{Texture, bag, make_view, new_of, texture};
+use super::child::{self, Child};
 use super::vk::*;
 use crate::objc::*;
 use super::pacer::{self, Line, Pacer};
@@ -15,6 +16,10 @@ use std::sync::Arc;
 pub struct Layer {
     view: Id,
     sc: Option<Swapchain>,
+    /// Studio: the layer's own surface in a window of widgets. The main thread moves it, whichever thread draws.
+    child: std::sync::Mutex<Option<Child>>,
+    /// It has shown a picture.
+    shown: std::sync::atomic::AtomicBool,
 }
 
 struct Swapchain {
@@ -56,6 +61,8 @@ pub struct Present {
     /// STARLIGHT_DUMP_AT: the frame copied to a host buffer (written as PPM once the GPU is done); with frame
     /// generation also the made-up picture before it and the scene without the interface.
     pub dump: Vec<(super::objects::Buffer, u32, u32)>,
+    /// Studio: the layer, and the size of the picture.
+    child: Option<(Id, u32, u32)>,
 }
 
 /// STARLIGHT_DUMP_AT=S (with STARLIGHT_DUMP_PATH): dump the first frame presented S seconds after the first one. Not
@@ -105,13 +112,83 @@ static LAYER_STATE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashM
     std::sync::LazyLock::new(Default::default);
 fn layer(obj: Id) -> &'static mut Layer {
     let mut m = LAYER_STATE.lock().unwrap();
-    let l = m.entry(obj).or_insert_with(|| Box::leak(Box::new(Layer { view: 0, sc: None })));
-    // ponytail: layers are never freed (Roblox makes one per window); free on dealloc if that changes.
+    let l = m.entry(obj).or_insert_with(|| Box::leak(Box::new(Layer { view: 0, sc: None, child: Default::default(), shown: Default::default() })));
     unsafe { &mut *(*l as *mut Layer) }
 }
 
 pub fn attach(obj: Id, view: Id) {
     layer(obj).view = view;
+}
+pub fn follow(obj: Id, view: Id) -> bool {
+    let l = layer(obj);
+    let mut child = l.child.lock().unwrap();
+    if let Some(c) = child.as_mut() {
+        c.follow(view);
+        NAMED.lock().unwrap().push(obj);
+    }
+    child.is_some() && (!child::wayland() || l.shown.load(std::sync::atomic::Ordering::Acquire))
+}
+/// X11: what lies in front of a 3D view (`Child::uncover`).
+pub fn uncover(obj: Id, covered: Vec<[i32; 4]>) {
+    if let Some(c) = layer(obj).child.lock().unwrap().as_mut() {
+        c.uncover(covered);
+    }
+}
+/// The 3D views named since the last `painted`, back to front.
+static NAMED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Those of each window (by SDL's number) when they were last put in order.
+static ORDER: std::sync::Mutex<Vec<(u32, Vec<usize>)>> = std::sync::Mutex::new(Vec::new());
+/// A window of Studio's has been painted: what `follow` did not name is not on it now, and the rest lies as its views do.
+pub fn painted(window: u32) {
+    for obj in LAYERS.lock().unwrap().iter() {
+        if let Some(c) = layer(*obj).child.lock().unwrap().as_mut().filter(|c| c.parent == window) {
+            c.painted();
+        }
+    }
+    let now = std::mem::take(&mut *NAMED.lock().unwrap());
+    let mut order = ORDER.lock().unwrap();
+    if order.iter().any(|o| o.0 == window && o.1 == now) {
+        return;
+    }
+    for &obj in &now {
+        if let Some(c) = layer(obj).child.lock().unwrap().as_ref().filter(|c| c.parent == window) {
+            c.raise();
+        }
+    }
+    order.retain(|o| o.0 != window);
+    order.push((window, now));
+}
+/// A window of Studio's is about to go: its 3D views need new surfaces, once they are in a window again.
+pub fn window_going(window: u32) {
+    for obj in LAYERS.lock().unwrap().iter() {
+        let l = layer(*obj);
+        if let Some(c) = l.child.lock().unwrap().as_mut().filter(|c| c.parent == window) {
+            c.orphan();
+            l.shown.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+/// Studio: takes the swapchain down with its surface, once the GPU is through with it.
+fn drop_child(g: &Gpu, l: &mut Layer) {
+    let child = l.child.lock().unwrap().take();
+    l.shown.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(sc) = l.sc.take() {
+        retire_swapchain(g, sc, true);
+    }
+    if let Some(c) = child {
+        g.retire(move |_| c.destroy());
+    }
+}
+extern "C" fn layer_dealloc(this: Id, _: Sel) {
+    LAYERS.lock().unwrap().retain(|&l| l != this);
+    if let Some(l) = LAYER_STATE.lock().unwrap().remove(&this) {
+        let l = unsafe { Box::from_raw(l as *mut Layer) }; // leaked in `layer`
+        let mut l = l;
+        if l.sc.is_some() {
+            drop_child(gpu(), &mut l);
+        }
+    }
+    dispose(this);
 }
 
 fn semaphore(g: &Gpu) -> u64 {
@@ -157,6 +234,12 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>)
     let pf = b.u("pixelFormat");
     let surface = match &old {
         Some(o) => o.surface,
+        None if crate::appkit::desktop() => {
+            let (child, s) = Child::new(g, l.view)?;
+            *l.child.lock().unwrap() = Some(child);
+            ORDER.lock().unwrap().clear(); // it lies on top now
+            s
+        }
         None => {
             let mut s = 0;
             if !unsafe { SDL_Vulkan_CreateSurface(window.cast(), g.instance, std::ptr::null(), &mut s) } {
@@ -171,6 +254,9 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>)
             s
         }
     };
+    if let Some(c) = l.child.lock().unwrap().as_ref() {
+        c.fit(size_w, size_h);
+    }
     let mut caps: SurfaceCapabilitiesKHR = unsafe { std::mem::zeroed() };
     call!(g.f, get_physical_device_surface_capabilities_khr(g.phys, surface, &mut caps));
     let extent = if caps.current_extent.width != u32::MAX { caps.current_extent } else { Extent2D { width: size_w, height: size_h } };
@@ -178,7 +264,10 @@ fn create_swapchain(g: &Gpu, obj: Id, l: &mut Layer, mut old: Option<Swapchain>)
     call!(g.f, get_physical_device_surface_present_modes_khr(g.phys, surface, &mut n, std::ptr::null_mut()));
     let mut modes = vec![0u32; n as usize];
     call!(g.f, get_physical_device_surface_present_modes_khr(g.phys, surface, &mut n, modes.as_mut_ptr()));
-    let mode = present_mode(std::env::var("STARLIGHT_VSYNC").ok().as_deref(), b.u("displaySyncEnabled") != 0, &modes);
+    // Studio draws all its views on one thread. A floating panel's screen updates come at other times than the main window's, or not at
+    // all while it is covered, and waiting for them held up everything (20 fps), so views there never wait.
+    let sync = b.u("displaySyncEnabled") != 0 && !crate::appkit::in_panel(l.view);
+    let mode = present_mode(std::env::var("STARLIGHT_VSYNC").ok().as_deref(), sync, &modes);
     let drawables = b.u("maximumDrawableCount").clamp(2, 3) as u32;
     let vkf = surface_format(pf);
     let paced = super::framegen::on() && vkf == 44; // the made-up pictures are written as BGRA8Unorm
@@ -256,11 +345,53 @@ fn retire_swapchain(g: &Gpu, mut sc: Swapchain, surface_too: bool) {
     });
 }
 
+/// STARLIGHT_FPS=1 in Studio, which draws several views: each one's frames, and how long its thread waited for a picture to draw into
+/// (0) and for the driver to take it (1), and how long after that the GPU was done (2).
+fn tally(swapchain: u64, what: usize, size: (u32, u32), since: std::time::Instant) {
+    struct View(u64, (u32, u32), u32, [f64; 3]);
+    static VIEWS: std::sync::Mutex<(Option<std::time::Instant>, Vec<View>)> = std::sync::Mutex::new((None, Vec::new()));
+    let ms = since.elapsed().as_secs_f64() * 1000.0;
+    let mut all = VIEWS.lock().unwrap();
+    let start = *all.0.get_or_insert_with(std::time::Instant::now);
+    let i = all.1.iter().position(|v| v.0 == swapchain).unwrap_or_else(|| {
+        all.1.push(View(swapchain, (0, 0), 0, [0.0; 3]));
+        all.1.len() - 1
+    });
+    let v = &mut all.1[i];
+    v.3[what] += ms;
+    if what == 0 {
+        (v.1, v.2) = (size, v.2 + 1);
+    }
+    let secs = start.elapsed().as_secs_f64();
+    if secs >= 5.0 {
+        for View(_, (w, h), n, [a, b, c]) in all.1.drain(..) {
+            let each = n.max(1) as f64;
+            eprintln!("starlight-rt: view {w}x{h}: {:.1} fps, waits {:.1} ms for a picture, {:.1} ms to hand it over, GPU done {:.1} ms later", n as f64 / secs, a / each, b / each, c / each);
+        }
+        all.0 = None;
+    }
+}
+fn tallied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::appkit::desktop() && std::env::var_os("STARLIGHT_FPS").is_some())
+}
+
 extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
     let _t = super::objects::slow("nextDrawable");
     let g = gpu();
     let l = layer(this);
-    let (_, vw, vh) = crate::appkit::sdl_window_for_view(l.view);
+    let (window, vw, vh) = crate::appkit::sdl_window_for_view(l.view);
+    let mut patience = u64::MAX;
+    if crate::appkit::desktop() {
+        // A view may be in no window for now, or move to another one (a panel that is torn off).
+        if window.is_null() || vw == 0 || vh == 0 {
+            return 0;
+        }
+        if l.child.lock().unwrap().as_ref().is_some_and(|c| c.parent != child::number(window)) {
+            drop_child(g, l);
+        }
+        patience = 1_000_000_000; // as Metal: nobody may ever show the frames of a covered window
+    }
     let b = bag(this);
     let want = if b.vals.contains_key("drawableWidth") { (b.f("drawableWidth") as u32, b.f("drawableHeight") as u32) } else { (vw, vh) };
     let stale = l.sc.as_ref().is_none_or(|s| s.requested != want || s.format != b.u("pixelFormat") || s.pacer.as_ref().map_or(super::framegen::on() && surface_format(s.format) == 44, |p| p.stale() || !super::framegen::on()));
@@ -286,7 +417,14 @@ extern "C" fn next_drawable(this: Id, _: Sel) -> Id {
         }
         let sem = sc.acquire[sc.next_acquire];
         let mut index = 0;
-        let r = call!(g.f, acquire_next_image_khr(g.device, sc.swapchain, u64::MAX, sem, 0, &mut index));
+        let since = std::time::Instant::now();
+        let r = call!(g.f, acquire_next_image_khr(g.device, sc.swapchain, patience, sem, 0, &mut index));
+        if tallied() {
+            tally(sc.swapchain, 0, (sc.width, sc.height), since);
+        }
+        if r == 1 || r == 2 {
+            return 0; // VK_NOT_READY, VK_TIMEOUT
+        }
         if r == 0 || r == 1000001003 {
             // VK_SUCCESS / VK_SUBOPTIMAL_KHR
             sc.next_acquire = (sc.next_acquire + 1) % sc.acquire.len();
@@ -379,13 +517,21 @@ pub fn prepare_present(g: &Gpu, cmd: usize, drawable: Id) -> Option<Present> {
     if let Some(line) = d.line.take() {
         super::encode::global_barrier(g, cmd);
         sc.fresh[d.index as usize] = false;
-        return Some(Present { acquired: None, rendered: None, swapchain: 0, index: d.index, paced: Some((line, made.is_some())), dump });
+        return Some(Present { acquired: None, rendered: None, swapchain: 0, index: d.index, paced: Some((line, made.is_some())), dump, child: None });
     }
     super::encode::image_barrier(g, cmd, image, 1, old, 1000001002);
     sc.fresh[d.index as usize] = false;
-    Some(Present { acquired: sc.waiting[d.index as usize].take(), rendered: Some(sc.rendered[d.index as usize]), swapchain: sc.swapchain, index: d.index, paced: None, dump })
+    Some(Present { acquired: sc.waiting[d.index as usize].take(), rendered: Some(sc.rendered[d.index as usize]), swapchain: sc.swapchain, index: d.index, paced: None, dump, child: crate::appkit::desktop().then_some((d.layer, sc.width, sc.height)) })
 }
 
+/// The first picture is on its way: from now on the window leaves a hole for it.
+fn child_shown(obj: Id) {
+    let l = layer(obj);
+    if !l.shown.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let view = l.view;
+        crate::appkit::runloop::run_on_main(move || crate::appkit::desk::soil_view(view));
+    }
+}
 /// Frames presented so far (jitter sequence, debugging).
 pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn present(g: &Gpu, mut p: Present, value: u64) {
@@ -405,7 +551,24 @@ pub fn present(g: &Gpu, mut p: Present, value: u64) {
         p_image_indices: &p.index,
         ..Default::default()
     };
+    // Held until the driver has handed the picture over: the main thread changes the same surface when the view moves.
+    let mut child = p.child.map(|(l, wide, high)| (layer(l).child.lock().unwrap(), wide, high));
+    if let Some((c, wide, high)) = &mut child
+        && let Some(c) = c.as_mut()
+    {
+        c.dress(*wide, *high);
+    }
+    let since = std::time::Instant::now();
     let r = g.with_queue(|q| call!(g.f, queue_present_khr(q, &pi)));
+    if tallied() {
+        tally(p.swapchain, 1, (0, 0), since);
+        let (swapchain, handed) = (p.swapchain, std::time::Instant::now());
+        g.after(value, Box::new(move || tally(swapchain, 2, (0, 0), handed)));
+    }
+    drop(child);
+    if let Some((l, ..)) = p.child {
+        child_shown(l);
+    }
     if r != 0 && r != 1000001003 && r != (-1000001004i32) as u32 {
         eprintln!("starlight-rt: vkQueuePresentKHR failed ({})", r as i32);
     }
@@ -427,6 +590,9 @@ extern "C" fn drawable_id(this: Id, _: Sel) -> u64 {
 extern "C" fn drawable_presented_time(_: Id, _: Sel) -> f64 {
     0.0
 }
+extern "C" fn nothing(_: Id, _: Sel) -> Id {
+    0
+}
 extern "C" fn ignore1(_: Id, _: Sel, _: Id) {}
 
 #[repr(C)]
@@ -438,6 +604,10 @@ pub struct CgSize {
 extern "C" fn set_drawable_size(this: Id, _: Sel, s: CgSize) {
     if super::objects::debug() {
         eprintln!("starlight-rt: Metal setDrawableSize {}x{}", s.w, s.h);
+    }
+    // Apple's logs "ignoring invalid setDrawableSize" and keeps the old one. (Studio sends 0x0 when a web page covers its Toolbox.)
+    if !(s.w >= 1.0 && s.h >= 1.0) {
+        return;
     }
     super::vres::set_screen(s.w as u32, s.h as u32);
     let b = bag(this);
@@ -473,7 +643,7 @@ pub fn register_classes(object: Option<*mut Class>) {
     macro_rules! m { ($($name:literal => $f:expr),* $(,)?) => { &[$(($name, $f as *const () as usize)),*] }; }
     let ca = class_named("CALayer").or(object);
     let cls = define_class("CAMetalLayer", ca, 8, m! {
-        "init" => layer_init, "nextDrawable" => next_drawable, "setDrawableSize:" => set_drawable_size, "drawableSize" => drawable_size,
+        "init" => layer_init, "dealloc" => layer_dealloc, "contents" => nothing, "setContents:" => ignore1, "nextDrawable" => next_drawable, "setDrawableSize:" => set_drawable_size, "drawableSize" => drawable_size,
     }, m! { "layer" => layer_new, "new" => layer_new });
     // Plain properties live in the layer's bag.
     let props: &[(&str, bool)] = &[("pixelFormat", false), ("framebufferOnly", true), ("maximumDrawableCount", false),

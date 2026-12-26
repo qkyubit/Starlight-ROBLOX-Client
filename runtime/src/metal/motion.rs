@@ -883,7 +883,7 @@ pub fn selftest() -> Result<(), String> {
             }
             send!(cmd, "commit");
             send!(cmd, "waitUntilCompleted");
-            slots.into_iter().flat_map(|s| s.1).for_each(|b| release(b));
+            slots.into_iter().flat_map(|s| s.1).for_each(|o| release(o));
         }
         let old = STATE.lock().unwrap().as_ref().map_or(0, |s| s.draws.len());
         bad += (old > 0) as u32;

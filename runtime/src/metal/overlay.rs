@@ -163,7 +163,7 @@ pub fn forget(slot: usize) {
             s.1 += 1;
             std::mem::take(&mut s.0)
         };
-        spare.into_iter().for_each(|t| release(t));
+        spare.into_iter().for_each(|o| release(o));
     }
 }
 

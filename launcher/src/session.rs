@@ -69,6 +69,24 @@ const GAME: &str = "starlight.game-";
 pub fn game_socket() -> PathBuf {
     crate::runtime_dir().join(format!("{GAME}{}.sock", std::process::id()))
 }
+/// The same beside Studio.
+const STUDIO: &str = "starlight.studio-";
+pub fn studio_socket() -> PathBuf {
+    crate::runtime_dir().join(format!("{STUDIO}{}.sock", std::process::id()))
+}
+/// Tells the Studio that was started last; false when none runs.
+pub fn tell_studio(message: &serde_json::Value) -> bool {
+    let sockets = fs::read_dir(crate::runtime_dir()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(STUDIO));
+    let mut sockets: Vec<_> = sockets.map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path())).collect();
+    sockets.sort();
+    sockets.iter().rev().any(|(_, path)| {
+        let told = tell(path, message);
+        if !told {
+            let _ = fs::remove_file(path); // its launcher was killed
+        }
+        told
+    })
+}
 /// Tells every running game's launcher.
 pub fn tell_games(message: &serde_json::Value) {
     for e in fs::read_dir(crate::runtime_dir()).into_iter().flatten().flatten() {

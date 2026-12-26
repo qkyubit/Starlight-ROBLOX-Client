@@ -16,10 +16,11 @@ APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BIN="$HOME/.local/bin/starlight"
 
 echo "This removes Starlight and everything it stored:"
-for p in "$PREFIX" "$BIN" "$DATA" "$CONFIG" "$CACHE" "$WEB_CACHE" "$WEB_DATA" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop"; do
+for p in "$PREFIX" "$BIN" "$DATA" "$CONFIG" "$CACHE" "$WEB_CACHE" "$WEB_DATA" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop" "$APPS/starlight-studio.desktop"; do
     if [ -e "$p" ] || [ -L "$p" ]; then echo "  $p"; fi
 done
-echo "including all profiles: mods, Starlight settings and the Roblox logins stored by Starlight. Roblox itself is not affected."
+echo "including all profiles: mods, Starlight settings and the Roblox logins stored by Starlight. Roblox itself is not affected, and places
+saved by Studio stay where they are."
 if [ "${1:-}" != "--yes" ] && [ "${1:-}" != "-y" ]; then
     printf 'Remove all of it? [y/N] '
     if [ -r /dev/tty ]; then read -r reply </dev/tty || reply=""; else reply=""; fi
@@ -35,12 +36,13 @@ fi
 # Give Roblox links back to the previous handler and drop the menu entries and the launcher copy.
 for exe in "$BIN" "$PREFIX/bin/starlight"; do
     if [ -x "$exe" ]; then
+        "$exe" studio unregister >/dev/null 2>&1 || true
         "$exe" unregister >/dev/null 2>&1 || true
         break
     fi
 done
 rm -rf "$PREFIX" "$DATA" "$CONFIG" "$CACHE" "$WEB_CACHE" "$WEB_DATA"
-rm -f "$BIN" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop"
+rm -f "$BIN" "$APPS/starlight.desktop" "$APPS/starlight-roblox.desktop" "$APPS/starlight-studio.desktop"
 rm -f "${XDG_RUNTIME_DIR:-/nonexistent}"/starlight[-.]*.sock 2>/dev/null || true
 rm -rf "${XDG_RUNTIME_DIR:-/nonexistent}"/starlight-web-* 2>/dev/null || true
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true

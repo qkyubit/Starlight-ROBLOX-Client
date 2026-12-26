@@ -5,11 +5,12 @@
 use super::fix_errno;
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
+const EVFILT_PROC: i16 = -5;
 const EVFILT_USER: i16 = -10;
 const EV_ADD: u16 = 0x1;
 const EV_DELETE: u16 = 0x2;
@@ -27,6 +28,9 @@ const NOTE_FFOR: u32 = 0x8000_0000;
 const NOTE_FFCOPY: u32 = 0xc000_0000;
 /// The epoll key of a kqueue's eventfd (descriptors use their own number).
 const USER_KEY: u64 = u64::MAX;
+/// Marks the epoll key of a watched process (its number in the low bits).
+const PROC_KEY: u64 = 1 << 40;
+const NOTE_EXIT: u32 = 0x8000_0000;
 
 /// Darwin `struct kevent` (64-bit).
 #[repr(C)]
@@ -51,11 +55,27 @@ struct Reg {
 struct Kq {
     regs: HashMap<(u64, i16), Reg>,
     user: c_int,
+    /// Processes whose end is waited for: a pidfd and the caller's data.
+    procs: HashMap<u64, (c_int, u64)>,
+}
+impl Drop for Kq {
+    fn drop(&mut self) {
+        self.procs.values().for_each(|p| unsafe { libc::close(p.0); });
+        unsafe { libc::close(self.user) };
+    }
 }
 
-// ponytail: one global lock (never held while waiting); a table entry outlives close(kq) until
-// kqueue() reuses the number. Per-kqueue locks if many loops ever contend.
-static KQS: Mutex<Option<HashMap<c_int, Kq>>> = Mutex::new(None);
+// ponytail: a table entry outlives close(kq) until kqueue() reuses the number.
+static KQS: Mutex<Option<HashMap<c_int, Arc<Mutex<Kq>>>>> = Mutex::new(None);
+
+/// A duplicated descriptor is the same kqueue (tokio waits on one and registers through the other).
+pub fn duplicated(old: c_int, new: c_int) {
+    if let Some(kqs) = KQS.lock().unwrap().as_mut()
+        && let Some(kq) = kqs.get(&old).cloned()
+    {
+        kqs.insert(new, kq);
+    }
+}
 
 fn errno() -> c_int {
     unsafe { *libc::__errno_location() }
@@ -74,10 +94,7 @@ pub extern "C" fn kqueue() -> c_int {
     let user = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: USER_KEY };
     unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, user, &mut ev) };
-    let mut kqs = KQS.lock().unwrap();
-    if let Some(old) = kqs.get_or_insert_with(HashMap::new).insert(ep, Kq { regs: HashMap::new(), user }) {
-        unsafe { libc::close(old.user) };
-    }
+    KQS.lock().unwrap().get_or_insert_with(HashMap::new).insert(ep, Arc::new(Mutex::new(Kq { regs: HashMap::new(), user, procs: HashMap::new() })));
     ep
 }
 
@@ -107,8 +124,33 @@ fn sync_fd(ep: c_int, kq: &Kq, fd: u64) -> Result<(), c_int> {
     if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) } == 0 { Ok(()) } else { Err(errno()) }
 }
 
+/// EVFILT_PROC, for the end of a process only (NOTE_EXIT, what libuv waits for).
+fn watch_process(ep: c_int, kq: &mut Kq, c: &KEvent) -> Result<(), c_int> {
+    if c.flags & EV_DELETE != 0 {
+        let (fd, _) = kq.procs.remove(&c.ident).ok_or(libc::ENOENT)?;
+        unsafe { libc::close(fd) }; // (which takes it out of epoll)
+        return Ok(());
+    }
+    if c.fflags & NOTE_EXIT == 0 {
+        return Err(libc::EINVAL);
+    }
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, c.ident as c_int, 0) } as c_int;
+    if fd < 0 {
+        return Err(errno());
+    }
+    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: PROC_KEY | c.ident };
+    unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) };
+    if let Some((old, _)) = kq.procs.insert(c.ident, (fd, c.udata)) {
+        unsafe { libc::close(old) };
+    }
+    Ok(())
+}
+
 fn apply(ep: c_int, kq: &mut Kq, c: &KEvent) -> Result<(), c_int> {
     let key = (c.ident, c.filter);
+    if c.filter == EVFILT_PROC {
+        return watch_process(ep, kq, c);
+    }
     if !matches!(c.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_USER) {
         return Err(libc::EINVAL);
     }
@@ -150,6 +192,15 @@ fn apply(ep: c_int, kq: &mut Kq, c: &KEvent) -> Result<(), c_int> {
 /// Turns one epoll result into kevents (up to two for a descriptor), honouring ONESHOT/DISPATCH/CLEAR.
 fn collect(ep: c_int, kq: &mut Kq, e: &libc::epoll_event, out: &mut Vec<KEvent>, cap: usize) {
     let mut emitted = Vec::new();
+    if e.u64 != USER_KEY && e.u64 & PROC_KEY != 0 {
+        if out.len() < cap
+            && let Some((fd, udata)) = kq.procs.remove(&(e.u64 & !PROC_KEY))
+        {
+            unsafe { libc::close(fd) };
+            out.push(KEvent { ident: e.u64 & !PROC_KEY, filter: EVFILT_PROC, flags: EV_ONESHOT | EV_EOF, fflags: NOTE_EXIT, data: 0, udata });
+        }
+        return;
+    }
     if e.u64 == USER_KEY {
         let mut n = 0u64;
         unsafe { libc::eventfd_read(kq.user, &mut n) };
@@ -217,9 +268,9 @@ fn collect(ep: c_int, kq: &mut Kq, e: &libc::epoll_event, out: &mut Vec<KEvent>,
 pub extern "C" fn kevent(ep: c_int, changes: *const KEvent, nchanges: c_int, events: *mut KEvent, nevents: c_int, timeout: *const libc::timespec) -> c_int {
     let cap = nevents.max(0) as usize;
     let mut out = Vec::with_capacity(cap.min(256));
+    let Some(shared) = KQS.lock().unwrap().as_ref().and_then(|m| m.get(&ep).cloned()) else { return fail(libc::EBADF) };
     {
-        let mut kqs = KQS.lock().unwrap();
-        let Some(kq) = kqs.get_or_insert_with(HashMap::new).get_mut(&ep) else { return fail(libc::EBADF) };
+        let kq = &mut *shared.lock().unwrap();
         let changes = if nchanges > 0 { unsafe { std::slice::from_raw_parts(changes, nchanges as usize) } } else { &[] };
         for c in changes {
             let r = apply(ep, kq, c);
@@ -249,8 +300,7 @@ pub extern "C" fn kevent(ep: c_int, changes: *const KEvent, nchanges: c_int, eve
         if n < 0 {
             return fail(errno());
         }
-        let mut kqs = KQS.lock().unwrap();
-        let Some(kq) = kqs.as_mut().and_then(|m| m.get_mut(&ep)) else { return fail(libc::EBADF) };
+        let kq = &mut *shared.lock().unwrap();
         for e in &buf[..n as usize] {
             collect(ep, kq, e, &mut out, cap);
         }
@@ -278,6 +328,15 @@ mod tests {
         let kq = kqueue();
         let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         let mut out = [KEvent::default(); 4];
+        // The same kqueue through a duplicate of its descriptor.
+        let copy = unsafe { libc::dup(kq) };
+        duplicated(kq, copy);
+        let wake = KEvent { ident: 9, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, fflags: NOTE_TRIGGER, ..Default::default() };
+        assert_eq!(kevent(copy, &wake, 1, std::ptr::null_mut(), 0, std::ptr::null()), 0);
+        let mut got = [KEvent::default(); 2];
+        let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(kevent(kq, std::ptr::null(), 0, got.as_mut_ptr(), 2, &now), 1);
+        assert_eq!(got[0].ident, 9);
         // EVFILT_USER: add with EV_CLEAR, trigger, receive once.
         let add = KEvent { ident: 7, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, udata: 99, ..Default::default() };
         assert_eq!(kevent(kq, &add, 1, out.as_mut_ptr(), 0, &zero), 0);

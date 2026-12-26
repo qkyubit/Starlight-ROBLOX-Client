@@ -189,16 +189,26 @@ pub struct Game {
     pub login: PathBuf,
 }
 pub fn games() -> Vec<Game> {
+    let games = programs().into_iter().filter(|p| p.name == "RobloxPlayer");
+    games.map(|p| Game { login: p.login.unwrap_or_else(|| p.home.clone()), home: p.home }).collect()
+}
+/// One of Roblox's programs in our runtime.
+pub struct Program {
+    pub name: String,
+    pub home: PathBuf,
+    login: Option<PathBuf>,
+}
+pub fn programs() -> Vec<Program> {
     fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
         let command = fs::read(e.path().join("cmdline")).ok()?;
         let mut args = command.split(|&b| b == 0);
-        if !args.next()?.ends_with(b"starlight-rt") || args.next()?.starts_with(b"--") {
+        if !args.next()?.ends_with(b"starlight-rt") {
             return None;
         }
+        let name = Path::new(std::str::from_utf8(args.next()?).ok()?).file_name()?.to_str()?.to_owned();
         let env = fs::read(e.path().join("environ")).ok()?;
         let var = |name: &str| env.split(|&b| b == 0).find_map(|v| Some(PathBuf::from(std::str::from_utf8(v).ok()?.strip_prefix(name)?.strip_prefix('=')?)));
-        let home = var("STARLIGHT_HOME").unwrap_or_else(|| data_dir().join("home"));
-        Some(Game { login: var("STARLIGHT_LOGIN").unwrap_or_else(|| home.clone()), home })
+        Some(Program { name, home: var("STARLIGHT_HOME").unwrap_or_else(|| data_dir().join("home")), login: var("STARLIGHT_LOGIN") })
     })
     .collect()
 }

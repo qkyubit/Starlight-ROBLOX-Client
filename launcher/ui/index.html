@@ -21,6 +21,7 @@
   <div class="body">
     <nav>
       <button data-page="play" class="active"><svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>Play</button>
+      <button data-page="studio"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Studio</button>
       <button data-page="mods"><svg viewBox="0 0 24 24"><path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3z"/></svg>Mods</button>
       <div class="subnav" data-for="mods"></div>
       <button data-page="effects"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 8h7.4M12 12h8.5M12 16h7.4"/></svg>Effects</button>
@@ -46,6 +47,19 @@
           <div class="error" id="error"></div>
         </div>
         <div id="profiles"></div>
+      </section>
+
+      <section id="studio">
+        <h1>Studio</h1>
+        <p class="lead">Roblox Studio, the macOS version, running natively through Starlight. It has a login of its own.</p>
+        <div class="card hero">
+          <button class="btn primary big" data-cmd="studio">Start Studio</button>
+          <div class="row">
+            <input type="text" id="studio-target" placeholder="Place ID, game link or the path of a place file" spellcheck="false">
+            <button class="btn" id="studio-open">Open</button>
+          </div>
+        </div>
+        <div id="studio-groups"></div>
       </section>
 
       <section id="mods">
@@ -309,7 +323,7 @@ window.starlight = {
     if (m.error) { $('#error').textContent = m.error; setTimeout(() => $('#error').textContent = '', 6000); toast(m.error, true); }
     if (m.notice) toast(m.notice);
     if (m.saved) toast('Saved');
-    if (m.busy) { const b = document.querySelector(`[data-id="${m.busy}"] button`); if (b) { b.disabled = true; b.textContent = 'Working…'; } }
+    if (m.busy) $$(`[data-id="${m.busy}"] button`).forEach(b => { b.disabled = true; b.textContent = m.text || 'Working…'; });
   },
 };
 
@@ -369,6 +383,12 @@ function control(it, locked) {
   } else if (it.kind === 'buttons') {
     input = document.createElement('div'); input.className = 'presets';
     for (const [l, f] of it.buttons) { const b = document.createElement('button'); b.className = 'btn small'; b.textContent = l; b.onclick = f; input.append(b); }
+  } else if (it.kind === 'copy') {
+    const code = document.createElement('code'); code.textContent = it.value; label.append(code); row.classList.add('copy');
+    input = document.createElement('button'); input.className = 'btn small'; input.textContent = 'Copy';
+    input.onclick = () => { getSelection().selectAllChildren(code); document.execCommand('copy'); getSelection().removeAllRanges(); toast('Copied'); };
+  } else if (it.kind === 'note') {
+    input = document.createElement('div');
   } else if (it.kind === 'action') {
     input = document.createElement('button'); input.className = 'btn'; input.textContent = it.value; input.onclick = () => send('action', { id: it.id });
   } else if (it.kind === 'number' && it.percent) {
@@ -442,6 +462,7 @@ function search() {
 
 function render() {
   renderEditor();
+  groups('#studio-groups', state.studio || [], false);
   const s = state.settings;
   document.body.classList.toggle('lite', !s['launcher.eye_candy']);
   $$('[data-setting]').forEach(el => {
@@ -941,6 +962,8 @@ $$('nav button[data-page]').forEach(b => b.onclick = () => {
 });
 $$('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
 $('#join').onclick = () => { const t = $('#target').value.trim(); if (t) send('launch', { target: t }); };
+$('#studio-open').onclick = () => { const t = $('#studio-target').value.trim(); if (t) send('studio', { target: t }); };
+$('#studio-target').onkeydown = e => { if (e.key === 'Enter') $('#studio-open').click(); };
 $('#target').onkeydown = e => { if (e.key === 'Enter') $('#join').click(); };
 $$('.switch[data-setting]').forEach(el => el.onclick = () => send('set', { key: el.dataset.setting, value: !el.classList.contains('on') }));
 $$('.segmented[data-setting] button').forEach(b => b.onclick = () => send('set', { key: b.parentElement.dataset.setting, value: b.dataset.value }));

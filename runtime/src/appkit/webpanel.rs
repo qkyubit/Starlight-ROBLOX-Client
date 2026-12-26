@@ -82,7 +82,9 @@ pub(super) fn build(api: &Api, view: G, this: Id) -> (G, Panel) {
         (api.gtk_box_pack_start)(bar, back, 0, 0, 0);
         (api.gtk_box_pack_start)(bar, title, 1, 1, 0);
         (api.gtk_box_pack_start)(bar, close, 0, 0, 0);
-        (api.gtk_box_pack_start)(column, bar, 0, 0, 0);
+        if !desktop() {
+            (api.gtk_box_pack_start)(column, bar, 0, 0, 0); // a desktop program has its own windows around its pages
+        }
         (api.gtk_box_pack_start)(column, view, 1, 1, 0);
         (api.gtk_container_add)(overlay, column);
         (api.gtk_container_add)(window, overlay);
@@ -267,6 +269,12 @@ fn place(this: Id) -> Option<Shown> {
     }
     let density = pw as f64 / ww as f64;
     let point = density * point_scale();
+    if desktop() {
+        let r = desk::place(this);
+        let px = |v: f64| (v * point).round() as i32;
+        let (x, y) = (px(r.origin.x), px(st.frame.size.h - r.origin.y - r.size.h));
+        return (r.size.w >= 1.0 && r.size.h >= 1.0).then(|| Shown { web: this, window, x, y, w: px(r.size.w), h: px(r.size.h), density, scale: point, gtk: 1.0 });
+    }
     let [l, r, t, b] = insets.map(|v| (v * point).round() as i32);
     let (w, h) = (pw - l - r, ph - t - b);
     // Insets that leave no usable page: cover the window.
@@ -319,10 +327,13 @@ pub(super) fn update(api: &Api, this: Option<Id>) {
         }
     }
     match shown {
-        None if before.is_some() => crate::overlay::set_web(None),
+        None if before.is_some() && !desktop() => crate::overlay::set_web(None),
         Some(at) if DIRTY.swap(false, Relaxed) || before != shown => {
             if let Some(w) = webview::web(at.web) {
                 paint(api, w.window, &at);
+                if desktop() {
+                    return;
+                }
                 // An idle Roblox draws one frame per second, plus one for every pointer event: ask for the frame that
                 // shows these pixels.
                 let p = *MOUSE.lock().unwrap();
@@ -356,6 +367,9 @@ fn paint(api: &Api, window: G, at: &Shown) {
         (api.cairo_paint)(cr);
         (api.cairo_destroy)(cr);
         (api.cairo_surface_destroy)(to);
+    }
+    if desktop() {
+        return desk::show_page(at.web, pixels, at.w as usize, at.h as usize, at.scale);
     }
     crate::overlay::set_web(Some((pixels, at.w as u32, at.h as u32, at.x, at.y)));
     crate::overlay::lag::painted(start);
@@ -501,6 +515,13 @@ impl Drop for Gdk<'_> {
 fn time() -> u32 {
     (runloop::now() * 1000.0) as u32
 }
+pub fn shows(view: Id) -> bool {
+    SHOWN.lock().unwrap().is_some_and(|at| at.web == view)
+}
+/// Whether typing goes to the page.
+fn focused(at: &Shown) -> bool {
+    if desktop() { super::w(at.window).first_responder == at.web } else { FOCUSED.load(Relaxed) }
+}
 /// Tells the offscreen window it has the keyboard focus (nobody else would).
 fn focus(api: &Api, window: G) {
     unsafe {
@@ -579,7 +600,7 @@ pub fn handle(e: &sdl::Event, window: Id) -> bool {
         return offer(e, window);
     }
     let Some(at) = *SHOWN.lock().unwrap() else { return false };
-    if HELD.load(Relaxed) == 0 && (!at.inside(e.f32(28), e.f32(32)) || MOUSE_BUTTONS.load(Relaxed) != 0) {
+    if HELD.load(Relaxed) == 0 && (at.window != window || !at.inside(e.f32(28), e.f32(32)) || MOUSE_BUTTONS.load(Relaxed) != 0) {
         *MOTION.lock().unwrap() = None;
         leave();
         return false;
@@ -604,13 +625,13 @@ fn flush_motion(every: f64) {
         *last = now;
     }
     let Some((e, window)) = MOTION.lock().unwrap().take() else { return };
-    if offer(&e, window) && HELD.load(Relaxed) == 0 {
+    if offer(&e, window) && HELD.load(Relaxed) == 0 && !desktop() {
         let p = *MOUSE.lock().unwrap();
         moved_over_page(window, p);
     }
 }
 fn offer(e: &sdl::Event, window: Id) -> bool {
-    let Some(at) = *SHOWN.lock().unwrap() else { return false };
+    let Some(at) = SHOWN.lock().unwrap().filter(|at| at.window == window) else { return false };
     let (Some(api), Some(w)) = (api(), webview::web(at.web)) else { return false };
     let root = unsafe { (api.gtk_widget_get_window)(w.window) };
     if root.is_null() {
@@ -623,7 +644,7 @@ fn offer(e: &sdl::Event, window: Id) -> bool {
             let (x, y) = (e.f32(28), e.f32(32));
             if HELD.load(Relaxed) == 0 {
                 let k = point_scale();
-                *MOUSE.lock().unwrap() = Point { x: x as f64 / k, y: sync_size(window) - y as f64 / k };
+                *MOUSE.lock().unwrap() = Point { x: x as f64 / k, y: if desktop() { super::w(window).frame.size.h } else { sync_size(window) } - y as f64 / k };
             }
             if GAME_CURSOR.lock().unwrap().is_none() {
                 unsafe {
@@ -703,7 +724,7 @@ fn offer(e: &sdl::Event, window: Id) -> bool {
                 let held = keys.iter().position(|&k| k == scancode);
                 if down {
                     // F11 (full screen) stays the game's, as do Starlight's own keys.
-                    if !FOCUSED.load(Relaxed) || scancode == F11 || crate::overlay::is_hotkey(scancode, e.u16(32)) {
+                    if !focused(&at) || scancode == F11 || crate::overlay::is_hotkey(scancode, e.u16(32)) {
                         return false;
                     }
                     if held.is_none() {

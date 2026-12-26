@@ -4,6 +4,9 @@
 //!   starlight-rt --load <mach-o>             map and bind, report, exit
 //!   starlight-rt <mach-o> [--url URL] ...    run
 
+// Passing an `extern "C"` function as a closure needs Rust 1.101; the release container has 1.100 (dist/Containerfile).
+#![allow(clippy::redundant_closure)]
+
 /// Variadic entry with `$fixed` named integer arguments: spills the argument registers into a
 /// SysV register save area, builds a va_list over it and the caller's stack arguments, and
 /// calls `$target(named args.., va_list*)`.
@@ -59,7 +62,7 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 fn imports(path: &str, verbose: bool) -> macho::Result<()> {
-    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let data = loader::read(path)?.0;
     let image = macho::Image::parse(&data)?;
     let segments: Vec<&str> = image.segments.iter().map(|s| s.name.as_str()).collect();
     println!("segments: {}", segments.join(" "));
@@ -89,7 +92,7 @@ fn imports(path: &str, verbose: bool) -> macho::Result<()> {
 
 /// Every bind as "address symbol", for mapping a GOT slot (or a stub's target) to its import.
 fn binds(path: &str) -> macho::Result<()> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let data = loader::read(path)?.0;
     let image = macho::Image::parse(&data)?;
     for b in image.binds()? {
         println!("{:#x} {}", image.segments[b.segment].vmaddr + b.offset, b.symbol);
@@ -97,22 +100,44 @@ fn binds(path: &str) -> macho::Result<()> {
     Ok(())
 }
 
-/// Dylibs the app ships itself (`@rpath/…` or `@executable_path/…`, e.g. libmimalloc in 0.750),
-/// found beside the executable or in ../Frameworks. They load as guest images like the main one.
+/// Dylibs the app ships itself (`@rpath/…` and the like: libmimalloc, Studio's Qt), what they need included, found beside
+/// the executable or in ../Frameworks, and Qt's plugins, which `dlopen` then only has to find. Dependencies come first:
+/// initializers run in this order.
 fn bundled_dylibs(main: &str) -> macho::Result<Vec<String>> {
-    let data = std::fs::read(main).map_err(|e| format!("{main}: {e}"))?;
-    let image = macho::Image::parse(&data)?;
-    let dir = std::path::Path::new(main).parent().unwrap_or(std::path::Path::new("."));
-    let mut out = Vec::new();
-    for d in &image.dylibs {
-        let Some(rest) = d.path.strip_prefix("@rpath/").or_else(|| d.path.strip_prefix("@executable_path/")) else { continue };
-        let name = rest.rsplit('/').next().unwrap_or(rest);
-        let found = [dir.join(rest), dir.join(name), dir.join("../Frameworks").join(rest)].into_iter().find(|p| p.is_file());
-        match found {
-            Some(p) => out.push(p.display().to_string()),
-            None if d.weak => {}
-            None => return Err(format!("{main} needs {} and it is not in the app bundle", d.path)),
+    use std::path::{Path, PathBuf};
+    fn visit(path: &Path, dir: &Path, seen: &mut std::collections::HashSet<PathBuf>, out: &mut Vec<String>) -> macho::Result<()> {
+        let name = path.display().to_string();
+        let data = loader::read(&name)?.0;
+        for d in &macho::Image::parse(&data)?.dylibs {
+            let Some((_, rest)) = d.path.split_once('/').filter(|(at, _)| at.starts_with('@')) else { continue };
+            let file = rest.rsplit('/').next().unwrap_or(rest);
+            let beside = path.parent().unwrap_or(dir);
+            match [dir.join(rest), dir.join(file), dir.join("../Frameworks").join(rest), beside.join(rest)].into_iter().find(|p| p.is_file()) {
+                Some(p) => {
+                    if seen.insert(p.canonicalize().map_err(|e| e.to_string())?) {
+                        visit(&p, dir, seen, out)?;
+                        out.push(p.display().to_string());
+                    }
+                }
+                None if d.weak => {}
+                None => return Err(format!("{name} needs {} and it is not in the app bundle", d.path)),
+            }
         }
+        Ok(())
+    }
+    let main = Path::new(main);
+    let dir = main.parent().unwrap_or(Path::new("."));
+    let (mut seen, mut out) = Default::default();
+    visit(main, dir, &mut seen, &mut out)?;
+    if !out.iter().any(|p| p.ends_with("/QtGui")) {
+        return Ok(out);
+    }
+    let folder = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path());
+    let mut plugins: Vec<PathBuf> = folder(dir.join("../Plugins/Qt5")).flat_map(folder).collect();
+    plugins.sort();
+    for p in plugins.iter().filter(|p| !p.ends_with("libqminimal.dylib") && !p.ends_with("libqoffscreen.dylib")) {
+        visit(p, dir, &mut seen, &mut out)?;
+        out.push(p.display().to_string());
     }
     Ok(out)
 }
@@ -132,6 +157,9 @@ fn load(path: &str) -> macho::Result<loader::Loaded> {
     loader::reserve_low_4g();
     let mut dylibs = dylibs();
     dylibs.extend(bundled_dylibs(path)?);
+    if dylibs.iter().any(|p| p.ends_with("/QtGui")) || std::env::var_os("STARLIGHT_DESKTOP").is_some() {
+        appkit::be_desktop();
+    }
     let refs: Vec<&str> = dylibs.iter().map(String::as_str).collect();
     let loaded = loader::load(path, &refs, &shims::lookup, &shims::fallback)?;
     for m in &loaded.images {
@@ -163,7 +191,7 @@ fn report(path: &str) -> macho::Result<()> {
     }
     // Self-check: the main entry point's bytes in memory must equal the file's.
     let main = &l.images[0];
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let data = loader::read(path)?.0;
     let entry = main.entry.ok_or("no entry point")?;
     let off = entry - main.header;
     let mem = unsafe { std::slice::from_raw_parts(entry as *const u8, 16) };

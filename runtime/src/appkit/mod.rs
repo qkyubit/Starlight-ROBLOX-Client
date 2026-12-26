@@ -2,10 +2,17 @@
 //! window per NSWindow), screens, and events translated from SDL. Coordinates follow AppKit:
 //! points, origin at the bottom left.
 
+pub mod cfsocket;
 pub mod controls;
+pub mod desk;
+pub mod fonts;
 pub mod gamepad;
 pub mod gl;
 pub mod image;
+pub mod menubar;
+pub mod panels;
+pub mod pasteboard;
+pub mod qt;
 pub mod runloop;
 #[allow(dead_code)] // the FFI surface is wider than what is used today
 pub mod sdl;
@@ -41,6 +48,9 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn contains(&self, p: Point) -> bool {
+        p.x >= self.origin.x && p.y >= self.origin.y && p.x < self.origin.x + self.size.w && p.y < self.origin.y + self.size.h
+    }
     pub fn new(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { origin: Point { x, y }, size: Size { w, h } }
     }
@@ -54,6 +64,18 @@ pub fn parse_numbers(s: &str) -> Vec<f64> {
 fn new_of(class: &str) -> Id {
     create_instance(class_named(class).unwrap())
 }
+
+static DESKTOP: AtomicBool = AtomicBool::new(false);
+/// Whether a desktop program runs here (Roblox Studio, see `desk`) and not the player.
+pub fn desktop() -> bool {
+    DESKTOP.load(Relaxed)
+}
+/// Called before the program is loaded: the classes are made for it.
+pub fn be_desktop() {
+    DESKTOP.store(true, Relaxed);
+    // Qt draws text with its own FreeType, so CoreText only has to say which fonts there are.
+    unsafe { std::env::set_var("QT_QPA_PLATFORM", "cocoa:fontengine=freetype") };
+}
 fn s(text: &str) -> Id {
     autorelease(nsstring(text))
 }
@@ -63,7 +85,7 @@ fn s(text: &str) -> Id {
 pub static NSAPP: AtomicUsize = AtomicUsize::new(0);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// A roblox-player: / roblox:// URL to deliver as a kAEGetURL Apple event after launch.
+/// What to open after launch: a roblox-player: / roblox:// URL (a kAEGetURL Apple event) or a file's path.
 pub static PENDING_URL: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Default)]
@@ -96,12 +118,20 @@ fn sdl_init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         // The launcher's starlight-roblox.desktop: desktops without window icons (GNOME) take name and icon from there.
-        sdl::SDL_SetHint(c"SDL_APP_ID".as_ptr(), c"starlight-roblox".as_ptr());
+        sdl::SDL_SetHint(c"SDL_APP_ID".as_ptr(), if desktop() { c"starlight-studio" } else { c"starlight-roblox" }.as_ptr());
         sdl::SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), c"wayland,x11".as_ptr());
         // macOS keeps showing a locked pointer: the shift lock crosshair is one.
         sdl::SDL_SetHint(c"SDL_MOUSE_RELATIVE_CURSOR_VISIBLE".as_ptr(), c"1".as_ptr());
+        if desktop() {
+            sdl::SDL_SetHint(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE".as_ptr(), c"0".as_ptr()); // the program decides
+            sdl::SDL_SetHint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH".as_ptr(), c"1".as_ptr()); // Qt's views take the click that activates their window
+        }
         if !sdl::SDL_Init(sdl::INIT_VIDEO | sdl::INIT_GAMEPAD) {
             eprintln!("starlight-rt: SDL_Init: {}", sdl::error());
+        }
+        if desktop() && !crate::metal::child::wayland() {
+            // X11: with the GPU, SDL would remake each window at its first picture, and a 3D view's window goes with the old one.
+            sdl::SDL_SetHint(c"SDL_FRAMEBUFFER_ACCELERATION".as_ptr(), c"0".as_ptr());
         }
     });
 }
@@ -201,8 +231,14 @@ extern "C" fn app_stop(_this: Id, _: Sel, _sender: Id) {
     RUNNING.store(false, Release);
     runloop::wake_main();
 }
-extern "C" fn app_terminate(_this: Id, _: Sel, _sender: Id) {
+extern "C" fn app_terminate(this: Id, _: Sel, _sender: Id) {
     let delegate = app().delegate;
+    const NOW: usize = 1;
+    if desktop() && delegate != 0 && responds(isa(delegate), sel("applicationShouldTerminate:"))
+        && msg1(delegate, sel("applicationShouldTerminate:"), this) as u32 as usize != NOW
+    {
+        return; // it asks about unsaved work first, or leaves by itself
+    }
     if delegate != 0 && responds(isa(delegate), sel("applicationWillTerminate:")) {
         notify_delegate("NSApplicationWillTerminateNotification", sel("applicationWillTerminate:"));
     }
@@ -216,9 +252,17 @@ extern "C" fn app_send_event(_this: Id, _: Sel, event: Id) {
 }
 
 /// Delivers a URL the way a browser launch reaches a Mac app: the delegate's
-/// application:openURLs: (0.750 and macOS 10.13+), else a kAEGetURL Apple event handler (0.588).
-fn deliver_url(url: &str) {
+/// application:openURLs: (0.750 and macOS 10.13+), else a kAEGetURL Apple event handler (0.588, Qt). A path comes as
+/// from the Finder.
+pub fn deliver_url(url: &str) {
     let delegate = app().delegate;
+    if url.starts_with('/') {
+        if delegate != 0 && responds(isa(delegate), sel("application:openFiles:")) {
+            let files = autorelease(crate::objc::collections::array(vec![s(url)]));
+            msg_n(delegate, sel("application:openFiles:"), &[shared_application(), files]);
+        }
+        return;
+    }
     if delegate != 0 && responds(isa(delegate), sel("application:openURLs:")) {
         let ns_url = msg1(class_named("NSURL").unwrap() as Id, sel("URLWithString:"), s(url));
         let urls = autorelease(crate::objc::collections::array(vec![ns_url]));
@@ -485,8 +529,20 @@ pub struct Window {
     mouse_moved: bool,
     fullscreen: bool,
     mouse_down_view: Id,
+    id: Id,
+    /// Desktop mode: its surface has transparency, for the holes that 3D views are seen through.
+    glass: bool,
+    /// Desktop mode: the parts that take the mouse, and the window's size then (`desk::shape`).
+    cut: Option<(Size, Vec<Rect>)>,
 }
 unsafe impl Send for Window {}
+impl Drop for Window {
+    fn drop(&mut self) {
+        if desktop() {
+            desk::window_gone(self);
+        }
+    }
+}
 
 pub fn window_state(w: Id) -> Option<&'static mut Window> {
     state::<Window>(w)
@@ -497,7 +553,10 @@ fn window_for_sdl(id: u32) -> Id {
 }
 
 /// Height of a title bar above the content (AppKit frames include it; SDL windows do not).
-const TITLE_BAR: f64 = 0.0;
+/// What of a window's frame is above its content: the menu bar of desktop mode (`menubar.rs`). The desktop's title bar does not count.
+fn title_bar(window: Id) -> f64 {
+    if desktop() { menubar::strip(window) } else { 0.0 }
+}
 
 /// What the title bar shows: the user's own title (`STARLIGHT_WINDOW_TITLE`), else the one Roblox sets.
 fn shown_title(roblox: &str) -> CString {
@@ -532,8 +591,7 @@ extern "C" fn win_init(this: Id, _: Sel, content: Rect, style: usize, _backing: 
     }
     let sdl_id = unsafe { sdl::SDL_GetWindowID(win) };
     WINDOWS_BY_SDL.lock().unwrap().push((sdl_id, this));
-    let mut frame = content;
-    frame.size.h += TITLE_BAR;
+    let frame = content;
     set_state(this, Window {
         frame,
         sdl: win,
@@ -548,6 +606,7 @@ extern "C" fn win_init(this: Id, _: Sel, content: Rect, style: usize, _backing: 
         mouse_moved: false,
         fullscreen: false,
         mouse_down_view: 0,
+        id: this, glass: false, cut: None,
     });
     let view = msg0(class_named("NSView").unwrap() as Id, sel("alloc"));
     let f: extern "C" fn(Id, Sel, Rect) -> Id = unsafe { std::mem::transmute(msgsend::objc_msgSend as *const ()) };
@@ -578,16 +637,16 @@ extern "C" fn win_set_content_view(this: Id, _: Sel, view: Id) {
 }
 fn content_size(this: Id) -> Size {
     let f = w(this).frame;
-    Size { w: f.size.w, h: f.size.h - TITLE_BAR }
+    Size { w: f.size.w, h: f.size.h - title_bar(this) }
 }
 extern "C" fn win_frame(this: Id, _: Sel) -> Rect {
     w(this).frame
 }
-extern "C" fn win_content_rect_for_frame(_this: Id, _: Sel, f: Rect) -> Rect {
-    Rect::new(f.origin.x, f.origin.y, f.size.w, f.size.h - TITLE_BAR)
+extern "C" fn win_content_rect_for_frame(this: Id, _: Sel, f: Rect) -> Rect {
+    Rect::new(f.origin.x, f.origin.y, f.size.w, f.size.h - title_bar(this))
 }
-extern "C" fn win_frame_rect_for_content(_this: Id, _: Sel, c: Rect) -> Rect {
-    Rect::new(c.origin.x, c.origin.y, c.size.w, c.size.h + TITLE_BAR)
+extern "C" fn win_frame_rect_for_content(this: Id, _: Sel, c: Rect) -> Rect {
+    Rect::new(c.origin.x, c.origin.y, c.size.w, c.size.h + title_bar(this))
 }
 extern "C" fn win_content_layout_rect(this: Id, _: Sel) -> Rect {
     let s = content_size(this);
@@ -595,7 +654,7 @@ extern "C" fn win_content_layout_rect(this: Id, _: Sel) -> Rect {
 }
 extern "C" fn win_set_frame(this: Id, _: Sel, f: Rect, _display: bool) {
     let st = w(this);
-    unsafe { sdl::SDL_SetWindowSize(st.sdl, (f.size.w * point_scale()) as i32, ((f.size.h - TITLE_BAR) * point_scale()) as i32) };
+    unsafe { sdl::SDL_SetWindowSize(st.sdl, (f.size.w * point_scale()) as i32, (f.size.h * point_scale()) as i32) };
     resized(this, f);
 }
 extern "C" fn win_set_frame_animate(this: Id, s_: Sel, f: Rect, display: bool, _animate: bool) {
@@ -603,7 +662,7 @@ extern "C" fn win_set_frame_animate(this: Id, s_: Sel, f: Rect, display: bool, _
 }
 extern "C" fn win_set_content_size(this: Id, _: Sel, size: Size) {
     let mut f = w(this).frame;
-    f.size = Size { w: size.w, h: size.h + TITLE_BAR };
+    f.size = Size { w: size.w, h: size.h + title_bar(this) };
     unsafe { sdl::SDL_SetWindowSize(w(this).sdl, (size.w * point_scale()) as i32, (size.h * point_scale()) as i32) };
     resized(this, f);
 }
@@ -695,9 +754,17 @@ extern "C" fn win_make_first_responder(this: Id, _: Sel, r: Id) -> bool {
 /// backing scale × k) so Roblox's own high-DPI logic applies. Default 1.
 pub fn point_scale() -> f64 {
     static K: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if desktop() {
+        // X11 counts in pixels and only suggests a scale; on Wayland this is 1. A whole one, since X11 cannot stretch a 3D view.
+        let k = unsafe { sdl::SDL_GetDisplayContentScale(sdl::SDL_GetPrimaryDisplay()) } as f64;
+        return k.round().max(1.0);
+    }
     *K.get_or_init(|| std::env::var("STARLIGHT_POINT_SCALE").ok().and_then(|v| v.parse().ok()).filter(|k: &f64| *k >= 1.0).unwrap_or(1.0))
 }
 pub fn backing_scale(this: Id) -> f64 {
+    if desktop() {
+        return desk::scale(); // one for all: what is shown gets scaled to the window's real pixels
+    }
     let st = w(this);
     let (mut pw, mut lw, mut h) = (0, 0, 0);
     unsafe {
@@ -879,6 +946,9 @@ impl Drop for View {
         for area in std::mem::take(&mut self.tracking) {
             release(area);
         }
+        if desktop() {
+            desk::let_go_of_layer(self.layer);
+        }
     }
 }
 
@@ -893,6 +963,13 @@ fn v(this: Id) -> &'static mut View {
 }
 fn set_view_window(view: Id, window: Id) {
     let changed = v(view).window != window;
+    if changed && desktop() {
+        msg1(view, sel("viewWillMoveToWindow:"), window);
+    }
+    // A view that goes away while the button is down must not get the release.
+    if changed && let Some(old) = window_state(v(view).window).filter(|w| w.mouse_down_view == view) {
+        old.mouse_down_view = 0;
+    }
     v(view).window = window;
     for sub in v(view).subviews.clone() {
         set_view_window(sub, window);
@@ -902,10 +979,16 @@ fn set_view_window(view: Id, window: Id) {
     }
     if changed && window != 0 {
         msg0(view, sel("updateTrackingAreas")); // AppKit asks views to (re)build tracking areas here
+        if desktop() {
+            msg0(view, sel("viewDidChangeBackingProperties"));
+        }
     }
 }
 /// The deepest visible view containing `p` (in `view`'s superview coordinates).
 fn hit_test(view: Id, p: Point) -> Id {
+    if desktop() {
+        return desk::view_at(view, p);
+    }
     if view == 0 || v(view).hidden {
         return 0;
     }
@@ -977,6 +1060,9 @@ extern "C" fn view_subviews(this: Id, _: Sel) -> Id {
     autorelease(array(v(this).subviews.clone()))
 }
 extern "C" fn view_add_subview(this: Id, _: Sel, sub: Id) {
+    if sub == 0 {
+        return; // Qt hands on the content view of a panel, and ours has none
+    }
     let old = v(sub).superview;
     if old != 0 {
         v(old).subviews.retain(|&x| x != sub);
@@ -1026,6 +1112,10 @@ extern "C" fn view_set_best_resolution(this: Id, _: Sel, yes: bool) {
 pub fn sdl_error() -> String {
     sdl::error()
 }
+/// The height of the window that shows `view`, in points.
+pub fn window_height(view: Id) -> f64 {
+    window_state(view_state(view).map_or(0, |v| v.window)).map_or(0.0, |w| w.frame.size.h)
+}
 /// The SDL window showing `view`, and the view's size in pixels.
 pub fn sdl_window_for_view(view: Id) -> (*mut sdl::Window, u32, u32) {
     let window = view_state(view).map_or(0, |v| v.window);
@@ -1033,6 +1123,10 @@ pub fn sdl_window_for_view(view: Id) -> (*mut sdl::Window, u32, u32) {
     let scale = if window != 0 { backing_scale(window) } else { 1.0 };
     let sdl = window_state(window).map_or(std::ptr::null_mut(), |w| w.sdl);
     (sdl, (size.w * scale).round() as u32, (size.h * scale).round() as u32)
+}
+/// Whether a view sits in one of Studio's floating panels.
+pub fn in_panel(view: Id) -> bool {
+    desktop() && view_state(view).is_some_and(|v| v.window != 0 && desk::is_panel(v.window))
 }
 extern "C" fn view_layer(this: Id, _: Sel) -> Id {
     v(this).layer
@@ -1050,7 +1144,7 @@ extern "C" fn view_set_wants_layer(this: Id, _: Sel, yes: bool) {
 }
 fn view_scale(this: Id) -> f64 {
     let window = v(this).window;
-    if window != 0 && v(this).best_resolution { backing_scale(window) } else { 1.0 }
+    if desktop() || window != 0 && v(this).best_resolution { backing_scale(window) } else { 1.0 }
 }
 extern "C" fn view_convert_rect_to_backing(this: Id, _: Sel, r: Rect) -> Rect {
     let k = view_scale(this);
@@ -1338,6 +1432,8 @@ static LOCKED_AT: Mutex<Option<Point>> = Mutex::new(None);
 /// How far the pointer was warped since the last mouse event, while locked (`y` down, as in deltaY). macOS adds that to the
 /// next event's delta, and Roblox subtracts it there (shift lock warps to the middle): without it, the camera jumped.
 static WARPED: Mutex<Point> = Mutex::new(Point { x: 0.0, y: 0.0 });
+/// Desktop mode: how far the program has moved a free pointer since its last event.
+static JUMP: Mutex<Option<Point>> = Mutex::new(None);
 static MOUSE_BUTTONS: AtomicUsize = AtomicUsize::new(0);
 
 /// SDL_Keymod -> NSEventModifierFlags (CapsLock 1<<16, Shift 1<<17, Control 1<<18,
@@ -1347,13 +1443,14 @@ fn modifier_flags(m: u16) -> usize {
     if m & 0x0003 != 0 {
         f |= 1 << 17;
     }
-    if m & 0x00C0 != 0 {
+    let (control, command) = if desktop() { (0x0C00, 0x00C0) } else { (0x00C0, 0x0C00) }; // as in `swapped`
+    if m & control != 0 {
         f |= 1 << 18;
     }
     if m & 0x0300 != 0 {
         f |= 1 << 19;
     }
-    if m & 0x0C00 != 0 {
+    if m & command != 0 {
         f |= 1 << 20;
     }
     if m & 0x2000 != 0 {
@@ -1362,6 +1459,16 @@ fn modifier_flags(m: u16) -> usize {
     f
 }
 
+/// Desktop programs get Ctrl as the Mac's Command key and Super as its Control key: Ctrl+S saves, as everywhere on Linux.
+fn swapped(scancode: u32) -> u32 {
+    match scancode {
+        224 => 227,
+        227 => 224,
+        228 => 231,
+        231 => 228,
+        other => other,
+    }
+}
 /// USB HID usage (SDL scancode) -> macOS virtual key code (kVK_*).
 pub fn mac_keycode(scancode: u32) -> Option<u16> {
     const LETTERS: [u16; 26] = [0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, 0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06];
@@ -1444,8 +1551,8 @@ fn make_event(e: Event) -> Id {
     autorelease(obj)
 }
 
-/// Runs local monitors, then [NSApp sendEvent:].
-fn dispatch(mut event: Id) {
+/// Runs the local monitors; None when one kept the event.
+fn monitored(mut event: Id) -> Option<Id> {
     let kind = ev(event).kind as u64;
     let monitors: Vec<(u64, Id)> = MONITORS.lock().unwrap().iter().map(|m| (m.1, m.2)).collect();
     for (mask, block) in monitors {
@@ -1453,10 +1560,18 @@ fn dispatch(mut event: Id) {
             let invoke: extern "C" fn(Id, Id) -> Id = unsafe { std::mem::transmute(*((block + 16) as *const usize)) };
             event = invoke(block, event);
             if event == 0 {
-                return;
+                return None;
             }
         }
     }
+    Some(event)
+}
+/// Runs local monitors, then [NSApp sendEvent:]. A desktop program fetches its events from the queue instead.
+fn dispatch(event: Id) {
+    if desktop() {
+        return desk::post(event);
+    }
+    let Some(event) = monitored(event) else { return };
     let app_obj = NSAPP.load(Acquire);
     app().current_event = event;
     msg1(app_obj, sel("sendEvent:"), event);
@@ -1471,7 +1586,7 @@ fn sync_size(window: Id) -> f64 {
     let size = content_size(window);
     if ww > 0.0 && hh > 0.0 && (size.w != ww || size.h != hh) {
         let mut f = w(window).frame;
-        f.size = Size { w: ww, h: hh + TITLE_BAR };
+        f.size = Size { w: ww, h: hh };
         resized(window, f);
         gl::window_resized(window);
     }
@@ -1485,7 +1600,10 @@ pub fn handle_sdl_event(e: &sdl::Event) {
     }
     let window = window_for_sdl(e.u32(16));
     let mods = modifier_flags(unsafe { sdl::SDL_GetModState() });
-    let height = if window != 0 { sync_size(window) } else { 0.0 };
+    if desktop() && desk::handle(e, window) {
+        return;
+    }
+    let height = if window != 0 && !desktop() { sync_size(window) } else { 0.0 };
     let base = |kind: usize, location: Point| Event {
         kind, window, location, modifiers: mods, key_code: 0, chars: String::new(), chars_plain: String::new(),
         repeat: false, delta: Point::default(), button: 0, clicks: 0, timestamp: uptime(), precise: false, tracking: 0,
@@ -1496,6 +1614,9 @@ pub fn handle_sdl_event(e: &sdl::Event) {
     match e.kind() {
         sdl::EVENT_SYSTEM_THEME_CHANGED => {
             let windows: Vec<Id> = WINDOWS_BY_SDL.lock().unwrap().iter().map(|w| w.1).collect();
+            if desktop() {
+                menubar::theme_changed(&windows);
+            }
             windows.into_iter().for_each(theme_changed);
         }
         sdl::EVENT_QUIT => {
@@ -1505,7 +1626,7 @@ pub fn handle_sdl_event(e: &sdl::Event) {
             let (mut ww, mut hh) = (0, 0);
             unsafe { sdl::SDL_GetWindowSize(w(window).sdl, &mut ww, &mut hh) };
             let mut f = w(window).frame;
-            f.size = Size { w: ww as f64 / point_scale(), h: hh as f64 / point_scale() + TITLE_BAR };
+            f.size = Size { w: ww as f64 / point_scale(), h: hh as f64 / point_scale() };
             resized(window, f);
             gl::window_resized(window);
         }
@@ -1533,10 +1654,10 @@ pub fn handle_sdl_event(e: &sdl::Event) {
         }
         sdl::EVENT_KEY_DOWN | sdl::EVENT_KEY_UP if window != 0 => {
             let (scancode, key, down, repeat) = (e.u32(24), e.u32(28), e.0[36] != 0, e.0[37] != 0); // after mod u16 @32, raw u16 @34
-            if crate::overlay::key(scancode, e.u16(32), down && !repeat) {
+            if !desktop() && crate::overlay::key(scancode, e.u16(32), down && !repeat) {
                 return; // Starlight's own keys: the game never sees them
             }
-            let Some(code) = mac_keycode(scancode) else { return };
+            let Some(code) = mac_keycode(if desktop() { swapped(scancode) } else { scancode }) else { return };
             let mut event = base(if down { 10 } else { 11 }, *MOUSE.lock().unwrap());
             if (224..=231).contains(&scancode) || scancode == 57 {
                 event.kind = 12; // modifier keys arrive as flagsChanged:
@@ -1613,17 +1734,6 @@ pub fn handle_sdl_event(e: &sdl::Event) {
 
 // ---- menus, cursors, misc -------------------------------------------------------------------
 
-extern "C" fn menu_items(_this: Id, _: Sel) -> Id {
-    autorelease(array(Vec::new()))
-}
-extern "C" fn menu_add_item(_this: Id, _: Sel, _item: Id) {}
-extern "C" fn menu_item_with(_this: Id, _: Sel, _title: Id, _action: Sel, _key: Id) -> Id {
-    autorelease(new_of("NSMenuItem"))
-}
-/// Nib menus are not built, so no item is ever found.
-extern "C" fn menu_item_titled(_this: Id, _: Sel, _title: Id) -> Id {
-    0
-}
 extern "C" fn cursor_shared(_cls: Id, _: Sel) -> Id {
     static CURSOR: AtomicUsize = AtomicUsize::new(0);
     let c = CURSOR.load(Acquire);
@@ -1653,14 +1763,20 @@ extern "C" fn cg_display_screen_size(display: u32) -> Size {
     let b = cg_display_bounds(display);
     Size { w: b.size.w * 25.4 / 96.0, h: b.size.h * 25.4 / 96.0 }
 }
+/// The window that locking and moving the pointer is about.
+fn pointer_window() -> Id {
+    let over = if desktop() { desk::MOUSE_WINDOW.load(Acquire) } else { 0 };
+    if over != 0 { over } else { app().key_window }
+}
 /// CGAssociateMouseAndMouseCursorPosition(false) is how a Mac game locks the pointer:
 /// relative mouse mode, with raw deltas in the mouse events.
 extern "C" fn cg_associate_mouse(connected: bool) -> i32 {
     let was = *LOCKED_AT.lock().unwrap();
     if was.is_some() == connected {
-        *WARPED.lock().unwrap() = Point::default();
+        // Studio puts the pointer in the middle of its view, locks it, and expects that jump in the next movement.
+        *WARPED.lock().unwrap() = JUMP.lock().unwrap().take().unwrap_or_default();
     }
-    let key = app().key_window;
+    let key = pointer_window();
     if key != 0 {
         if let Some(p) = was.filter(|_| connected) {
             // SDL's own idea of the position went along with the movement: the pointer comes back where it was locked.
@@ -1693,7 +1809,8 @@ fn hold_pointer(window: Id, at: Option<Point>) {
 }
 /// A point of the window's content (origin bottom left) as SDL counts it.
 fn window_pixel(window: Id, p: Point) -> (f64, f64) {
-    (p.x * point_scale(), (content_size(window).h - p.y) * point_scale())
+    let high = if desktop() { w(window).frame.size.h } else { content_size(window).h };
+    (p.x * point_scale(), (high - p.y) * point_scale())
 }
 /// Moves the pointer to a point of the window's content (origin bottom left).
 fn warp(window: Id, p: Point) {
@@ -1703,10 +1820,15 @@ fn warp(window: Id, p: Point) {
 /// Global display coordinates (origin top left) -> the key window's content. Windows have no place on the screen here:
 /// `convertRectToScreen:` and `mouseLocation` give window coordinates, so this does too.
 extern "C" fn cg_warp(p: Point) -> i32 {
-    let key = app().key_window;
+    let key = pointer_window();
     if key != 0 {
-        let size = content_size(key);
-        let at = Point { x: p.x.clamp(0.0, size.w - 1.0), y: (display_bounds(false).size.h - p.y).clamp(1.0, size.h) };
+        let up = Point { x: p.x, y: display_bounds(false).size.h - p.y };
+        let at = if desktop() {
+            desk::win_point_from_screen(key, 0, up)
+        } else {
+            let size = content_size(key);
+            Point { x: up.x.clamp(0.0, size.w - 1.0), y: up.y.clamp(1.0, size.h) }
+        };
         let from = std::mem::replace(&mut *MOUSE.lock().unwrap(), at);
         match LOCKED_AT.lock().unwrap().as_mut() {
             Some(l) => {
@@ -1720,7 +1842,10 @@ extern "C" fn cg_warp(p: Point) -> i32 {
                 let mut d = WARPED.lock().unwrap();
                 *d = Point { x: d.x + at.x - from.x, y: d.y + from.y - at.y };
             }
-            None => warp(key, at),
+            None => {
+                warp(key, at);
+                *JUMP.lock().unwrap() = desktop().then_some(Point { x: at.x - from.x, y: from.y - at.y });
+            }
         }
     }
     0
@@ -1880,7 +2005,8 @@ pub fn install() {
         "NSScreen",
         object,
         8,
-        m! { "frame" => screen_frame, "visibleFrame" => screen_visible_frame, "backingScaleFactor" => screen_scale,
+        m! {
+            "depth" => qt::screen_depth, "frame" => screen_frame, "visibleFrame" => screen_visible_frame, "backingScaleFactor" => screen_scale,
              "deviceDescription" => screen_description, "maximumFramesPerSecond" => screen_max_fps,
              "minimumRefreshInterval" => screen_refresh_interval, "maximumRefreshInterval" => screen_refresh_interval,
              "displayUpdateGranularity" => screen_refresh_interval,
@@ -1904,9 +2030,7 @@ pub fn install() {
              "pressedMouseButtons" => ev_class_buttons, "addLocalMonitorForEventsMatchingMask:handler:" => ev_add_local_monitor,
              "removeMonitor:" => ev_remove_monitor },
     );
-    define_class("NSMenu", object, 8, m! { "itemArray" => menu_items, "addItem:" => menu_add_item,
-        "addItemWithTitle:action:keyEquivalent:" => menu_item_with, "itemWithTitle:" => menu_item_titled }, &[]);
-    define_class("NSMenuItem", object, 8, &[], &[]);
+    qt::define();
     define_class("NSAppearance", object, 8, m! { "name" => appearance_name, "bestMatchFromAppearancesWithNames:" => appearance_best_match }, &[]);
     define_class("NSAppleEventDescriptor", object, 8, m! { "paramDescriptorForKeyword:" => desc_param, "stringValue" => desc_string }, &[]);
     define_class("NSTrackingArea", object, 8, m! { "initWithRect:options:owner:userInfo:" => view_init_tracking,
@@ -1925,6 +2049,10 @@ pub fn install() {
     controls::install();
     webview::install();
     runloop::install();
+    if desktop() {
+        desk::define();
+        fonts::define();
+    }
     crate::metal::install();
 
     let mut strings = STRINGS.lock().unwrap();
@@ -1956,6 +2084,9 @@ extern "C" fn layer_contents_scale(_this: Id, _: Sel) -> f64 {
 // ---- Carbon keyboard layout -----------------------------------------------------------------
 
 /// No 'uchr' layout data: callers fall back to the characters in the key events.
+extern "C" fn no_input_method() -> Id {
+    0
+}
 extern "C" fn tis_current_layout() -> Id {
     new_of("NSObject")
 }
@@ -1972,6 +2103,7 @@ extern "C" fn kb_layout_type(_kind: i16) -> u32 {
     0 // kKeyboardANSI
 }
 
+const CURSOR_UPDATE: usize = 0x04; // NSTrackingCursorUpdate
 /// NSTrackingArea: rect in its view's coordinates, options, owner (not retained, as in
 /// AppKit), user info, and whether the pointer is inside now.
 struct Tracking {
@@ -2041,10 +2173,15 @@ fn update_tracking(window: Id, mouse: Option<Point>, mods: usize) -> Vec<Id> {
         }
     }
     let mut areas = Vec::new();
-    walk(w(window).content, Point::default(), &mut areas);
+    let mut crossed = false;
+    if desktop() {
+        desk::tracking_areas(w(window).content, &mut areas);
+    } else {
+        walk(w(window).content, Point::default(), &mut areas);
+    }
     for (area, r) in areas {
         let Some(t) = state::<Tracking>(area) else { continue };
-        let inside = mouse.is_some_and(|p| p.x >= r.origin.x && p.y >= r.origin.y && p.x < r.origin.x + r.size.w && p.y < r.origin.y + r.size.h);
+        let inside = mouse.is_some_and(|p| r.contains(p));
         if inside && t.options & MOUSE_MOVED != 0 && t.owner != 0 && responds(isa(t.owner), sel("mouseMoved:")) && !movers.contains(&t.owner) {
             movers.push(t.owner);
         }
@@ -2053,6 +2190,7 @@ fn update_tracking(window: Id, mouse: Option<Point>, mods: usize) -> Vec<Id> {
         }
         t.inside = inside;
         let (owner, method) = (t.owner, if inside { "mouseEntered:" } else { "mouseExited:" });
+        crossed |= desktop() && t.options & CURSOR_UPDATE != 0;
         if t.options & ENTERED_AND_EXITED == 0 || owner == 0 || !responds(isa(owner), sel(method)) {
             continue;
         }
@@ -2062,6 +2200,13 @@ fn update_tracking(window: Id, mouse: Option<Point>, mods: usize) -> Vec<Id> {
             timestamp: uptime(), precise: false, tracking: area,
         };
         msg1(owner, sel(method), make_event(event));
+    }
+    // The view under the pointer picks the pointer, also when that one was left for the view around it.
+    if let Some((area, owner)) = mouse.filter(|_| crossed).and_then(|p| desk::picks_pointer(w(window).content, p)) {
+        msg1(owner, sel("cursorUpdate:"), make_event(Event {
+            kind: 17, window, location: mouse.unwrap_or_default(), modifiers: mods, key_code: 0, chars: String::new(), chars_plain: String::new(),
+            repeat: false, delta: Point::default(), button: 0, clicks: 0, timestamp: uptime(), precise: false, tracking: area,
+        }));
     }
     movers
 }
@@ -2080,7 +2225,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
         "_CGGetOnlineDisplayList" => cg_online_displays, "_CGDisplayIDToOpenGLDisplayMask" => cg_display_gl_mask,
         "_CGDisplayIOServicePort" => cg_display_service, "_CGEventSourceKeyState" => cg_key_state,
         "_CGRectGetHeight" => cg_rect_height, "_CGRectGetWidth" => cg_rect_width, "_CGRectOffset" => cg_rect_offset,
-        "_TISCopyCurrentKeyboardLayoutInputSource" => tis_current_layout, "_TISGetInputSourceProperty" => tis_property,
+        "_TISCopyInputMethodKeyboardLayoutOverride" => no_input_method, "_TISCopyCurrentKeyboardLayoutInputSource" => tis_current_layout, "_TISCopyCurrentKeyboardInputSource" => tis_current_layout, "_TISGetInputSourceProperty" => tis_property,
         "_LMGetKbdType" => lm_kbd_type, "_LMGetKbdLast" => lm_kbd_last, "_KBGetLayoutType" => kb_layout_type,
     };
     t.extend([
@@ -2090,6 +2235,12 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
     ]);
     t.extend(STRINGS.lock().unwrap().iter().copied());
     t.extend(gl::symbols());
+    t.extend(qt::symbols());
+    t.extend(pasteboard::symbols());
+    t.extend(image::symbols());
+    t.extend(desk::symbols());
+    t.extend(cfsocket::symbols());
+    t.extend(fonts::symbols());
     t.extend(runloop::symbols());
     t
 }

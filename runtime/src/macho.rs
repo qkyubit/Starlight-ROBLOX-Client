@@ -147,10 +147,27 @@ fn sleb(d: &[u8], i: &mut usize) -> Result<i64> {
     }
 }
 
+/// Where the x86_64 part of a universal ("fat") file is; a thin file is all of it.
+pub fn slice(d: &[u8]) -> Result<std::ops::Range<usize>> {
+    let be = |off: usize| u32_at(d, off).map(u32::swap_bytes);
+    if be(0)? != 0xCAFE_BABE {
+        return Ok(0..d.len());
+    }
+    for i in 0..be(4)? as usize {
+        let arch = 8 + i * 20;
+        if be(arch)? == CPU_TYPE_X86_64 {
+            let start = be(arch + 8)? as usize;
+            let range = start..start + be(arch + 12)? as usize;
+            return if range.end <= d.len() { Ok(range) } else { Err("universal file cut short".into()) };
+        }
+    }
+    Err("universal file without x86_64 code".into())
+}
+
 impl<'a> Image<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         if u32_at(data, 0)? != MH_MAGIC_64 {
-            return Err("not a thin 64-bit Mach-O (fat binaries: extract the x86_64 slice)".into());
+            return Err("not a 64-bit Mach-O".into());
         }
         if u32_at(data, 4)? != CPU_TYPE_X86_64 {
             return Err("not an x86_64 Mach-O".into());
@@ -420,6 +437,16 @@ fn parse_binds(d: &[u8], kind: BindKind, nsegs: usize, out: &mut Vec<Bind>) -> R
 mod tests {
     use super::*;
 
+    #[test]
+    fn slice_of_a_universal_file() {
+        let be = |v: &[u32]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        // Two parts: arm64 at 64, x86_64 at 96, each 32 bytes.
+        let mut fat = be(&[0xCAFE_BABE, 2, 0x0100_000C, 0, 64, 32, 0, CPU_TYPE_X86_64, 3, 96, 32, 0]);
+        fat.resize(128, 0);
+        assert_eq!(slice(&fat).unwrap(), 96..128);
+        assert!(slice(&fat[..120]).is_err(), "cut short");
+        assert_eq!(slice(&[0u8; 40]).unwrap(), 0..40, "a thin file is all of it");
+    }
     #[test]
     fn bind_and_rebase_streams() {
         // ordinal 2, symbol "_foo" weak-import, segment 1 offset 0x10, bind x3 skipping 8, done.

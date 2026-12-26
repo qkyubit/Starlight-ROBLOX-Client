@@ -193,6 +193,7 @@ select option { background: var(--bg-1); }
 
 .list { margin: 10px 0 0; padding: 0; list-style: none; font-family: ui-monospace, monospace; font-size: 12.5px; color: var(--text-dim); max-height: 220px; overflow: auto; user-select: text; }
 .list li { padding: 3px 0; }
+.setting.copy code { display: block; margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: rgba(0,0,0,.25); font-size: 12px; white-space: pre-wrap; word-break: break-all; user-select: text; }
 .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 14px; font-size: 13px; }
 .kv span:nth-child(odd) { color: var(--text-dim); }
 .kv span:nth-child(even) { user-select: text; word-break: break-all; }

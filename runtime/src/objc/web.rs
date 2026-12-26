@@ -29,9 +29,16 @@ fn prop(cookie: Id, key: &str) -> Id {
     state::<Cookie>(cookie).and_then(|c| dict(c.0)).and_then(|d| d.get(super::foundation::nsstring(key))).unwrap_or(0)
 }
 extern "C" fn cookie_with_properties(_cls: Id, _: Sel, props: Id) -> Id {
-    if dict(props).is_none() {
-        return 0;
-    }
+    let Some(d) = dict(props) else { return 0 };
+    // An address may stand in for the domain (Studio's login keys come that way).
+    let key = super::foundation::nsstring;
+    let origin = d.get(key("OriginURL")).filter(|_| d.get(key("Domain")).is_none());
+    let props = origin.map_or(props, |url| {
+        let url = if responds(isa(url), sel!("host")) { url } else { msg1(class_named("NSURL").unwrap() as Id, sel!("URLWithString:"), url) };
+        let all = msg1(class_named("NSMutableDictionary").unwrap() as Id, sel!("dictionaryWithDictionary:"), props);
+        crate::appkit::msg_n(all, sel!("setObject:forKey:"), &[msg0(url, sel!("host")), key("Domain")]);
+        all
+    });
     let c = new_of("NSHTTPCookie");
     set_state(c, Cookie(retain(props)));
     autorelease(c)
@@ -249,9 +256,27 @@ fn write_login(path: &std::path::Path, what: &str, data: &[u8]) {
 fn jar_path() -> std::path::PathBuf {
     login_file("Library/Cookies/starlight-cookies.tsv")
 }
-fn load_jar() {
-    let Some(text) = read_login(&jar_path(), "cookies").and_then(|d| String::from_utf8(d).ok()) else { return };
+/// The cookie file as this game last read or wrote it.
+static SEEN: Mutex<Option<(u64, std::time::SystemTime)>> = Mutex::new(None);
+fn jar_stamp() -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(jar_path()).ok()?;
+    Some((m.ino(), m.modified().ok()?))
+}
+/// The jar, with what is in the file by now. Another game or Studio may share the login and renew it at any time, which
+/// makes our copy of its keys worthless. Cookies without an expiry date are never in the file and stay.
+fn jar() -> std::sync::MutexGuard<'static, Vec<Id>> {
     let mut jar = JAR.lock().unwrap();
+    let mut seen = SEEN.lock().unwrap();
+    let stamp = jar_stamp();
+    if stamp.is_none() || *seen == stamp {
+        return jar;
+    }
+    *seen = stamp;
+    let Some(text) = read_login(&jar_path(), "cookies").and_then(|d| String::from_utf8(d).ok()) else { return jar };
+    let (old, own) = jar.drain(..).partition::<Vec<Id>, _>(|&c| expires(c).is_some());
+    *jar = own;
+    old.into_iter().for_each(|o| release(o));
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         if let [name, value, domain, path, expires, secure] = f[..] {
@@ -261,19 +286,11 @@ fn load_jar() {
             }
         }
     }
+    jar
 }
-/// Cookies this game stored or deleted ("name\tdomain\tpath"). Another game may share the login: when saving, every other
-/// cookie stays as the file has it, so that a login renewed over there is not replaced by the old one.
-static TOUCHED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
-/// The lines of a cookie file whose cookies are (`ours`) or are not among `touched`.
-fn cookie_lines(text: &str, touched: &std::collections::BTreeSet<String>, ours: bool) -> String {
-    let kept = |line: &&str| matches!(line.split('\t').collect::<Vec<_>>()[..], [name, _, domain, path, ..] if touched.contains(&[name, domain, path].join("\t")) == ours);
-    text.lines().filter(kept).flat_map(|l| [l, "\n"]).collect()
-}
-/// Rewrites the file (mode 0600: it holds login tokens) after `changed` was stored or deleted: every unexpired persistent cookie.
-fn save_jar(jar: &[Id], changed: Id) {
-    let mut touched = TOUCHED.lock().unwrap();
-    touched.insert(["Name", "Domain", "Path"].map(|k| string(prop(changed, k))).join("\t"));
+/// Rewrites the file (mode 0600: it holds login tokens): every unexpired persistent cookie.
+// ponytail: no lock between reading and writing; two games saving within the same few microseconds lose one change.
+fn save_jar(jar: &[Id]) {
     let mut text = String::new();
     for &c in jar {
         let Some(t) = expires(c).filter(|&t| t > now()) else { continue };
@@ -283,29 +300,27 @@ fn save_jar(jar: &[Id], changed: Id) {
         }
         text += &format!("{}\t{}\t{}\t{}\t{t}\t{}\n", fields[0], fields[1], fields[2], fields[3], cookie_secure(c, sel("isSecure")) as u8);
     }
-    let theirs = read_login(&jar_path(), "cookies").and_then(|d| String::from_utf8(d).ok()).unwrap_or_default();
-    let text = cookie_lines(&theirs, &touched, false) + &cookie_lines(&text, &touched, true);
     write_login(&jar_path(), "cookies", text.as_bytes());
+    *SEEN.lock().unwrap() = jar_stamp();
 }
 
 extern "C" fn storage_shared(_cls: Id, _: Sel) -> Id {
     static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SHARED.get_or_init(|| {
-        load_jar();
         let s = new_of("NSHTTPCookieStorage");
         unsafe { (*header(s)).refs.store(isize::MAX / 2, Relaxed) };
         s
     })
 }
 extern "C" fn storage_cookies(_this: Id, _: Sel) -> Id {
-    autorelease(array(JAR.lock().unwrap().clone()))
+    autorelease(array(jar().clone()))
 }
 extern "C" fn storage_cookies_for_url(_this: Id, _: Sel, url: Id) -> Id {
     let host = string(msg0(url, sel!("host")));
     let path = string(msg0(url, sel!("path")));
     let https = string(msg0(url, sel!("scheme"))).eq_ignore_ascii_case("https");
     let t = now();
-    let jar = JAR.lock().unwrap();
+    let jar = jar();
     let hits = jar.iter().copied().filter(|&c| {
         domain_matches(&host, &string(prop(c, "Domain")))
             && path_matches(&path, &string(prop(c, "Path")))
@@ -320,20 +335,23 @@ extern "C" fn storage_set_cookie(_this: Id, _: Sel, cookie: Id) {
     if cookie == 0 {
         return;
     }
-    let mut jar = JAR.lock().unwrap();
+    retain(cookie); // the jar may hold the only reference, and may be read anew
+    let mut jar = jar();
     if let Some(i) = jar.iter().position(|&c| same_cookie(c, cookie)) {
         release(jar.remove(i));
     }
     if expires(cookie).is_none_or(|e| e > now()) {
         jar.push(retain(cookie));
     }
-    save_jar(&jar, cookie);
+    save_jar(&jar);
+    release(cookie);
 }
 extern "C" fn storage_delete_cookie(_this: Id, _: Sel, cookie: Id) {
-    let mut jar = JAR.lock().unwrap();
+    retain(cookie);
+    let mut jar = jar();
     let gone = jar.iter().position(|&c| c == cookie || same_cookie(c, cookie)).map(|i| jar.remove(i));
-    save_jar(&jar, cookie); // before the release: `cookie` may be the very object
-    gone.into_iter().for_each(|c| release(c));
+    save_jar(&jar);
+    gone.into_iter().chain([cookie]).for_each(|o| release(o));
 }
 extern "C" fn storage_set_cookies(this: Id, sel: Sel, cookies: Id, _url: Id, _main: Id) {
     for &c in items(cookies).clone().iter() {
@@ -347,7 +365,7 @@ extern "C" fn cookies_from_headers(_cls: Id, _: Sel, headers: Id, url: Id) -> Id
     let header = ["Set-Cookie", "set-cookie", "SET-COOKIE"].iter().find_map(|k| d.get(ns(k))).map(string).unwrap_or_default();
     let cookies: Vec<Id> = parse_set_cookie(&header, &host, now()).iter().map(make_cookie).collect();
     let out = array(cookies.clone());
-    cookies.into_iter().for_each(|c| release(c));
+    cookies.into_iter().for_each(|o| release(o));
     autorelease(out)
 }
 extern "C" fn header_fields_with_cookies(_cls: Id, _: Sel, cookies: Id) -> Id {
@@ -510,7 +528,7 @@ pub fn from_json(v: &serde_json::Value, mutable: bool) -> Id {
         V::Array(a) => {
             let list: Vec<Id> = a.iter().map(|x| from_json(x, mutable)).collect();
             let out = super::collections::array_from(list.clone(), if mutable { "NSMutableArray" } else { "NSArray" });
-            list.into_iter().for_each(|x| release(x));
+            list.into_iter().for_each(|o| release(o));
             out
         }
         V::Object(m) => {
@@ -616,6 +634,10 @@ extern "C" fn cs_whitespace(_cls: Id, _: Sel) -> Id {
 extern "C" fn cs_whitespace_newline(_cls: Id, _: Sel) -> Id {
     charset(" \t\n\r", false)
 }
+extern "C" fn str_trim(this: Id, _: Sel, set: Id) -> Id {
+    let Some(c) = state::<CharSet>(set) else { return this };
+    autorelease(super::foundation::nsstring(string(this).trim_matches(|ch: char| (ch as usize) < 128 && c.0[ch as usize])))
+}
 extern "C" fn cs_member(this: Id, _: Sel, ch: u16) -> bool {
     state::<CharSet>(this).is_some_and(|c| (ch as usize) < 128 && c.0[ch as usize])
 }
@@ -677,15 +699,75 @@ extern "C" fn workspace_shared(_cls: Id, _: Sel) -> Id {
         w
     })
 }
+/// NSHTTPCookieAcceptPolicyAlways.
+extern "C" fn cookies_all(_this: Id, _: Sel) -> usize {
+    0
+}
 /// Web links open in the user's browser (xdg-open); other schemes are refused.
 extern "C" fn workspace_open_url(_this: Id, _: Sel, url: Id) -> bool {
     let text = string(msg0(url, sel!("absoluteString")));
     let lower = text.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    // (Studio opens folders and logs too.)
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || crate::appkit::desktop() && lower.starts_with("file:///")) {
         eprintln!("starlight-rt: not opening {text}");
         return false;
     }
     std::process::Command::new("xdg-open").arg(&text).spawn().is_ok()
+}
+
+extern "C" fn workspace_open_file(_this: Id, _: Sel, path: Id) -> bool {
+    std::process::Command::new("xdg-open").arg(string(path)).spawn().is_ok()
+}
+/// The desktop knows which program opens something: any answer but nil will do.
+extern "C" fn workspace_opener(_this: Id, _: Sel, _url: Id) -> Id {
+    autorelease(super::system::file_url("/usr/bin/xdg-open"))
+}
+extern "C" fn workspace_open_with(this: Id, cmd: Sel, urls: Id, _program: Id, _how: Id, done: Id) {
+    items(urls).clone().iter().for_each(|&u| { workspace_open_url(this, cmd, u); });
+    if done != 0 {
+        let f: extern "C" fn(Id, Id, Id) = unsafe { std::mem::transmute(*((done + 16) as *const usize)) };
+        f(done, 0, 0);
+    }
+}
+extern "C" fn workspace_running(_this: Id, _: Sel) -> Id {
+    autorelease(array(Vec::new()))
+}
+
+/// Every running copy of this program with the same guest home, this one included. Studio finds its other windows' processes
+/// this way, and the one that a browser's answer to a sign-in belongs to.
+fn copies() -> Vec<i32> {
+    let part = |pid: i32, file: &str| std::fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let program = |pid: i32| {
+        let command = part(pid, "cmdline");
+        let mut args = command.split(|&b| b == 0);
+        let runtime = args.next().is_some_and(|a| a.ends_with(b"starlight-rt"));
+        args.find(|a| !a.starts_with(b"--")).filter(|_| runtime).map(|a| a.rsplit(|&b| b == b'/').next().unwrap_or(a).to_vec())
+    };
+    let home = |pid: i32| part(pid, "environ").split(|&b| b == 0).find(|v| v.starts_with(b"STARLIGHT_HOME=")).map(<[u8]>::to_vec);
+    let me = std::process::id() as i32;
+    // Studio starts differently beside another copy: it loads no web page ahead. For tests while the user's own is open.
+    if cfg!(feature = "dev") && std::env::var_os("STARLIGHT_DEBUG_ALONE").is_some() {
+        return vec![me];
+    }
+    let (name, place) = (program(me), home(me));
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+    let mut pids: Vec<i32> = all.filter(|&pid| pid == me || name.is_some() && program(pid) == name && home(pid) == place).collect();
+    pids.sort();
+    pids
+}
+struct Running(i32);
+extern "C" fn running_with_identifier(_cls: Id, _: Sel, id: Id) -> Id {
+    let own = msg0(msg0(class_named("NSBundle").unwrap() as Id, sel!("mainBundle")), sel!("bundleIdentifier"));
+    let pids = if own != 0 && string(id) == string(own) { copies() } else { Vec::new() };
+    let list = pids.into_iter().map(|pid| {
+        let app = new_of("NSRunningApplication");
+        set_state(app, Running(pid));
+        autorelease(app)
+    });
+    autorelease(array(list.collect()))
+}
+extern "C" fn running_pid(this: Id, _: Sel) -> i32 {
+    state::<Running>(this).map_or(-1, |r| r.0)
 }
 
 // ---- NSOperationQueue ------------------------------------------------------------------------
@@ -783,14 +865,15 @@ pub fn install() {
         8,
         m! { "cookies" => storage_cookies, "cookiesForURL:" => storage_cookies_for_url, "setCookie:" => storage_set_cookie,
              "deleteCookie:" => storage_delete_cookie, "setCookies:forURL:mainDocumentURL:" => storage_set_cookies,
-             "setCookieAcceptPolicy:" => ignore1 },
+             "setCookieAcceptPolicy:" => ignore1, "cookieAcceptPolicy" => cookies_all },
         m! { "sharedHTTPCookieStorage" => storage_shared },
     );
     define_class("NSKeyedArchiver", object, 8, &[], m! { "archivedDataWithRootObject:requiringSecureCoding:error:" => archive_nil });
     define_class("NSKeyedUnarchiver", object, 8, &[], m! { "unarchivedObjectOfClass:fromData:error:" => unarchive_nil });
     define_class("NSPredicate", object, 8, m! { "evaluateWithObject:" => predicate_evaluate }, m! { "predicateWithFormat:" => predicate_with_format, "predicateWithBlock:" => predicate_with_block });
     add_methods(class_named("NSArray").unwrap(), [(sel("filteredArrayUsingPredicate:"), array_filtered as *const () as usize)]);
-    define_class("NSRunningApplication", object, 8, &[], m! { "runningApplicationsWithBundleIdentifier:" => empty_array1 });
+    define_class("NSRunningApplication", object, 8, m! { "processIdentifier" => running_pid },
+        m! { "runningApplicationsWithBundleIdentifier:" => running_with_identifier });
     define_class(
         "AVCaptureDevice",
         object,
@@ -846,9 +929,13 @@ pub fn install() {
     );
     add_methods(class_named("NSString").unwrap(), [
         (sel("stringByAddingPercentEncodingWithAllowedCharacters:"), str_percent_encode as *const () as usize),
+        (sel("stringByTrimmingCharactersInSet:"), str_trim as *const () as usize),
         (sel("stringByRemovingPercentEncoding"), str_percent_decode as *const () as usize),
     ]);
-    define_class("NSWorkspace", object, 8, m! { "openURL:" => workspace_open_url }, m! { "sharedWorkspace" => workspace_shared });
+    define_class("NSWorkspace", object, 8, m! {
+        "openURL:" => workspace_open_url, "openFile:" => workspace_open_file, "URLForApplicationToOpenURL:" => workspace_opener,
+        "openURLs:withApplicationAtURL:configuration:completionHandler:" => workspace_open_with, "runningApplications" => workspace_running,
+    }, m! { "sharedWorkspace" => workspace_shared });
 }
 
 // ---- NSKeyedArchiver / NSKeyedUnarchiver -------------------------------------------------------
@@ -1037,7 +1124,7 @@ pub fn symbols() -> Vec<(&'static str, usize)> {
 }
 
 fn cookie_keys() -> Vec<(&'static str, usize)> {
-    ["Name", "Value", "Domain", "Path", "Expires", "Secure", "Version"]
+    ["Name", "Value", "Domain", "OriginURL", "Path", "Expires", "Secure", "Version"]
         .iter()
         .map(|&k| (&*Box::leak(format!("_NSHTTPCookie{k}").into_boxed_str()), string_constant(k)))
         .collect()
@@ -1047,6 +1134,42 @@ fn cookie_keys() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
 
+    /// Studio keeps its login in cookies made from an address, not a domain. It must find them again after a restart.
+    #[test]
+    fn a_cookie_from_an_address() {
+        // (never the real login: no other test reads or writes the cookie file)
+        let home = std::env::temp_dir().join(format!("starlight-cookie-test-{}", std::process::id()));
+        unsafe { std::env::set_var("STARLIGHT_LOGIN", &home) };
+        crate::objc::foundation::init();
+        let pool = pool_push();
+        let k = crate::objc::foundation::nsstring;
+        let url = msg1(class_named("NSURL").unwrap() as Id, sel!("URLWithString:"), k("https://www.roblox.com/Keys/userid"));
+        let props = msg0(class_named("NSMutableDictionary").unwrap() as Id, sel!("new"));
+        let later = msg0(class_named("NSDate").unwrap() as Id, sel!("distantFuture"));
+        let constants: std::collections::HashMap<_, _> = symbols().into_iter().collect();
+        for (key, value) in [("OriginURL", url), ("Name", k("userid")), ("Value", k("42")), ("Path", k("/Keys/userid")), ("Expires", later)] {
+            let constant = unsafe { *(constants[&*format!("_NSHTTPCookie{key}")] as *const Id) };
+            crate::appkit::msg_n(props, sel!("setObject:forKey:"), &[value, constant]);
+        }
+        let cookie = cookie_with_properties(0, sel!("x"), props);
+        assert_eq!(["Name", "Value", "Domain", "Path"].map(|p| string(prop(cookie, p))), ["userid", "42", "www.roblox.com", "/Keys/userid"]);
+        storage_set_cookie(0, sel!("x"), cookie);
+        let found = || items(storage_cookies_for_url(0, sel!("x"), url)).iter().map(|&c| string(prop(c, "Value"))).collect::<Vec<_>>();
+        JAR.lock().unwrap().clear();
+        *SEEN.lock().unwrap() = None; // a restart
+        assert_eq!(found(), ["42"]);
+        // Another game renews the key: we use the new one, and saving something else does not bring the old one back.
+        let theirs = std::fs::read_to_string(jar_path()).unwrap().replace("\t42\t", "\t43\t");
+        crate::vault::write_private(&jar_path(), theirs.as_bytes()).unwrap();
+        assert_eq!(found(), ["43"]);
+        let other = make_cookie(&Parsed { name: "other".into(), value: "1".into(), domain: "x.com".into(), path: "/".into(), expires: Some(now() + 60.0), secure: false });
+        storage_set_cookie(0, sel!("x"), other);
+        let text = std::fs::read_to_string(jar_path()).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(text.contains("\t43\t") && !text.contains("\t42\t") && text.contains("other\t1"), "{text}");
+        pool_pop(pool);
+    }
+
     #[test]
     fn cookie_domains() {
         assert!(domain_matches("www.roblox.com", ".roblox.com"));
@@ -1054,14 +1177,6 @@ mod tests {
         assert!(!domain_matches("evilroblox.com", ".roblox.com"));
         assert!(!domain_matches("roblox.com", ""));
         assert!(path_matches("/v1/x", "/v1") && path_matches("/", "/") && !path_matches("/v10", "/v1"));
-    }
-
-    #[test]
-    fn shared_cookie_file() {
-        let touched = ["a\t.x\t/", "gone\t.x\t/"].map(str::to_owned).into();
-        let theirs = "a\told\t.x\t/\t9\t1\nlogin\trenewed\t.x\t/\t9\t1\ngone\t1\t.x\t/\t9\t1\n";
-        let ours = "a\tnew\t.x\t/\t9\t1\nlogin\tstale\t.x\t/\t9\t1\n";
-        assert_eq!(cookie_lines(theirs, &touched, false) + &cookie_lines(ours, &touched, true), "login\trenewed\t.x\t/\t9\t1\na\tnew\t.x\t/\t9\t1\n");
     }
 
     #[test]

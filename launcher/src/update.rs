@@ -1,17 +1,12 @@
 //! Update checks and updates: the Roblox client (Roblox's CDN, installed by `install`) and Starlight itself (the
 //! latest GitHub release, installed by the release's own install.sh).
-use crate::{Result, data_dir, run, runtime_binary};
+use crate::{Result, run, runtime_binary};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const REPO: &str = "qkyubit/Starlight-ROBLOX-Client";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// The installed Roblox version (`version-…`, the target of `roblox/current`).
-pub fn roblox_installed() -> Option<String> {
-    std::fs::read_link(data_dir().join("roblox/current")).ok().map(|p| p.display().to_string())
-}
 
 /// The newest Starlight release ("0.1.1"), read from where /releases/latest redirects (no GitHub API limits).
 pub fn starlight_latest() -> Result<String> {

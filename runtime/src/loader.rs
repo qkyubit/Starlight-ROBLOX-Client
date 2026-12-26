@@ -80,9 +80,18 @@ pub fn reserve_low_4g() {
     }
 }
 
+/// A Mach-O file's x86_64 code, and where in the file it starts.
+pub fn read(path: &str) -> Result<(Vec<u8>, u64)> {
+    let mut data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let slice = crate::macho::slice(&data).map_err(|e| format!("{path}: {e}"))?;
+    data.truncate(slice.end);
+    data.drain(..slice.start);
+    Ok((data, slice.start as u64))
+}
+
 /// Maps one image and slides it; binds come later, once every image's exports are known.
 fn map(path: &str) -> Result<Mapped> {
-    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let (data, start) = read(path)?;
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let image = Image::parse(&data)?;
 
@@ -119,14 +128,14 @@ fn map(path: &str) -> Result<Mapped> {
     for &i in &segments {
         let s = &image.segments[i];
         let addr = s.vmaddr.wrapping_add(slide);
-        if s.fileoff % PAGE != 0 || s.vmaddr % PAGE != 0 {
+        if (start + s.fileoff) % PAGE != 0 || s.vmaddr % PAGE != 0 {
             return Err(format!("segment {} is not page aligned", s.name));
         }
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         let file_pages = s.filesize.next_multiple_of(PAGE).min(s.vmsize);
         if s.filesize > 0 {
             let p = unsafe {
-                libc::mmap(addr as *mut _, file_pages as usize, rw, libc::MAP_PRIVATE | libc::MAP_FIXED, file.as_raw_fd(), s.fileoff as libc::off_t)
+                libc::mmap(addr as *mut _, file_pages as usize, rw, libc::MAP_PRIVATE | libc::MAP_FIXED, file.as_raw_fd(), (start + s.fileoff) as libc::off_t)
             };
             if p == libc::MAP_FAILED {
                 return Err(os_error(&format!("mapping {}", s.name)));
@@ -271,11 +280,10 @@ pub fn load(main: &str, dylibs: &[&str], lookup: Lookup, fallback: Lookup) -> Re
         for b in &all {
             let p = slot(&image, m.slide, b.segment, b.offset)?;
             if b.kind == BindKind::Weak {
-                // The main executable comes first in load order: its definitions win, and its
-                // own weak binds have nothing to rewrite. A dylib's weak symbol coalesces to the
-                // main executable's definition when there is one.
+                // One definition for all images: the first in load order, so the main executable's wins and its own
+                // weak binds have nothing to rewrite.
                 if me != 0
-                    && let Some(&(addr, _)) = images[0].exports.get(&b.symbol)
+                    && let Some(&(addr, _)) = images.iter().find_map(|m| m.exports.get(&b.symbol))
                 {
                     unsafe { p.write_unaligned((addr as u64).wrapping_add(b.addend as u64)) };
                     binds += 1;
@@ -331,6 +339,7 @@ pub fn load(main: &str, dylibs: &[&str], lookup: Lookup, fallback: Lookup) -> Re
         }
     }
 
+    images.iter_mut().for_each(|m| m.data = Vec::new()); // the files' copies: hundreds of MB, not needed again
     fault::set_guest(images[0].slide, images[0].lo, images[0].hi);
     Ok(Loaded { images, binds, nulled, unresolved })
 }
@@ -367,6 +376,7 @@ pub fn run(loaded: &Loaded, args: &[String]) -> ! {
     let envp_p: &'static *const *const c_char = Box::leak(Box::new(envp.as_ptr()));
     let progname: &'static *const c_char = Box::leak(Box::new(progname_s.into_raw() as *const c_char));
     std::mem::forget((argv_s, env_s, apple_s));
+    crate::shims::posix::set_args(argc, argv_p);
 
     type Init = extern "C" fn(i32, *const *const c_char, *const *const c_char, *const *const c_char, *const ProgramVars);
     type Main = extern "C" fn(i32, *const *const c_char, *const *const c_char, *const *const c_char) -> i32;

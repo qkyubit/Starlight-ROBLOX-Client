@@ -3,7 +3,7 @@
 //! of one timeline semaphore; a completion thread waits for values and runs what was waiting on them (Metal
 //! completed handlers, deferred frees of objects Roblox released while the GPU may still use them).
 
-use super::vk::{self, *};
+use super::vk::*;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -159,6 +159,11 @@ pub fn list() -> Result<(), String> {
     Ok(())
 }
 
+/// A function of the instance by its name (0: the driver has none).
+pub fn instance_function(instance: usize, name: &CStr) -> usize {
+    vulkan().map_or(0, |get| unsafe { get(instance, name.as_ptr()) })
+}
+
 impl Gpu {
     unsafe fn new() -> Result<Gpu, String> {
         let gipa = vulkan()?;
@@ -176,6 +181,9 @@ impl Gpu {
         // NGX (DLSS) and XeSS may need more; only when they are on.
         let (mut more_inst, mut more_dev) = super::dlss::extensions();
         more_inst.extend(super::xess::instance_extensions());
+        if crate::appkit::desktop() && !super::child::wayland() {
+            more_inst.push(c"VK_KHR_xlib_surface".as_ptr()); // SDL may ask for the XCB one only
+        }
         let mut inst_ext: Vec<*const c_char> = unsafe { std::slice::from_raw_parts(exts, n as usize) }.to_vec();
         for e in more_inst {
             if !inst_ext.iter().any(|&x| unsafe { CStr::from_ptr(x) == CStr::from_ptr(e) }) {
@@ -566,7 +574,6 @@ pub fn null<T>() -> *const T {
 pub fn void<T>(p: &T) -> *const c_void {
     (p as *const T).cast()
 }
-pub use vk::Fns as _Fns;
 
 #[cfg(test)]
 mod tests {

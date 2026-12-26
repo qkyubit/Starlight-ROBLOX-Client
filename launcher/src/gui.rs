@@ -4,6 +4,7 @@
 //! starlight.postMessage(json)`; native → page: `starlight.receive(json)`. Windows are frameless: the page draws
 //! the title bar, and native code starts moves and resizes from real button presses (needed on Wayland).
 
+use crate::studio::STUDIO;
 use crate::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -244,7 +245,7 @@ fn page(title: &str, size: (i32, i32), popup: bool, verbose: bool, lite: bool, h
         connect(window, c"realize", on_realize as *const c_void, page, false);
         connect(window, c"window-state-event", on_state as *const c_void, page, true);
         connect(window, c"delete-event", on_delete as *const c_void, page, false);
-        let html = CString::new(ui_html(popup, verbose, lite)).unwrap_or_default();
+        let html = CString::new(ui_html(&title.to_string_lossy(), popup, verbose, lite)).unwrap_or_default();
         (a.webkit_web_view_load_html)(view, html.as_ptr(), c"starlight://ui/".as_ptr());
         page
     }
@@ -430,7 +431,7 @@ fn custom_css() -> String {
     fs::read_to_string(custom_css_path()).unwrap_or_default()
 }
 
-fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
+fn ui_html(title: &str, popup: bool, verbose: bool, lite: bool) -> String {
     let mut class = Vec::new();
     if popup {
         class.push("popup");
@@ -441,7 +442,8 @@ fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
     if lite {
         class.push("lite");
     }
-    INDEX.replace("/*STYLE*/", STYLE)
+    INDEX.replace(">Starting Roblox<", &format!(">{title}<"))
+        .replace("/*STYLE*/", STYLE)
         .replace("/*CUSTOM*/", &custom_css().replace("</style", ""))
         .replace("data:image/svg+xml;base64,/*ICON*/", &crate::icons::launcher_url(&load_config().unwrap_or_default()))
         .replace("/*BODYCLASS*/", &class.join(" "))
@@ -451,7 +453,7 @@ fn ui_html(popup: bool, verbose: bool, lite: bool) -> String {
 
 /// The launcher window's process has `main` and counts the games it started; a game's process has `popup` (while loading).
 #[derive(Default)]
-struct App {
+struct Windows {
     main: Option<&'static Page>,
     popup: Option<&'static Page>,
     games: usize,
@@ -459,15 +461,16 @@ struct App {
     starting: bool,
 }
 thread_local! {
-    static APP: RefCell<App> = RefCell::new(App::default());
+    static APP: RefCell<Windows> = RefCell::new(Windows::default());
 }
 
 fn state(config: &Config) -> Value {
     let mods: Vec<String> = walk(&mods_dir()).into_iter().filter_map(|p| Some(p.strip_prefix(mods_dir()).ok()?.display().to_string())).collect();
-    let roblox = fs::read_link(data_dir().join("roblox/current")).map(|p| p.display().to_string()).unwrap_or_else(|_| "not installed".into());
+    let roblox = PLAYER.installed().unwrap_or_else(|| "not installed".into());
     let about = [
         ("Starlight", env!("CARGO_PKG_VERSION").to_owned()),
         ("Roblox", roblox),
+        ("Roblox Studio", STUDIO.installed().unwrap_or_else(|| "not installed".into())),
         ("Renderer", if config.env.get("STARLIGHT_METAL").is_some_and(|v| v == "0") { "OpenGL".into() } else { "Metal on Vulkan".into() }),
         ("Profile", crate::profiles::load().unwrap_or_default().name(&crate::profiles::active())),
         ("Config", config_path().display().to_string()),
@@ -478,6 +481,7 @@ fn state(config: &Config) -> Value {
         "settings": settings_json(config),
         "profiles": crate::profiles::gui_state(),
         "editor": editor(config),
+        "studio": studio_groups(),
         "version": format!("v{}", env!("CARGO_PKG_VERSION")),
         "icons": { "launcher": crate::icons::launcher_url(config), "window": crate::icons::game_url(config) },
         "customCss": custom_css_path().display().to_string(),
@@ -501,47 +505,81 @@ fn group(name: &str, items: Vec<Value>) -> Value {
     json!({ "name": name, "items": items })
 }
 
-/// The last update check (at start, or Check in Settings → Updates): the newest Roblox and Starlight versions.
+/// The last update check (at start, or Check in Settings → Updates): the newest versions.
 type Check = Option<Result<String>>; // None: not checked yet
-static UPDATES: std::sync::Mutex<(Check, Check)> = std::sync::Mutex::new((None, None));
+struct Newest {
+    roblox: Check,
+    starlight: Check,
+    studio: Check,
+}
+static UPDATES: std::sync::Mutex<Newest> = std::sync::Mutex::new(Newest { roblox: None, starlight: None, studio: None });
 static CHECKED: AtomicBool = AtomicBool::new(false);
 
-/// Checks Roblox and Starlight for updates; a notice when either has one.
+/// Checks Roblox, Starlight and (if installed) Studio for updates; a notice when one has any.
 fn check_updates() -> Option<String> {
-    let (roblox, starlight) = (latest_version(), update::starlight_latest());
+    let (roblox, starlight) = (PLAYER.latest(), update::starlight_latest());
+    let studio = STUDIO.installed().map(|_| STUDIO.latest());
     let mut new = Vec::new();
-    if let (Ok(v), Some(have)) = (&roblox, update::roblox_installed()) && *v != have {
+    if let (Ok(v), Some(have)) = (&roblox, PLAYER.installed()) && *v != have {
         new.push("Roblox".to_owned());
+    }
+    if let (Some(Ok(v)), Some(have)) = (&studio, STUDIO.installed()) && *v != have {
+        new.push("Roblox Studio".to_owned());
     }
     if let Ok(v) = &starlight && update::newer(v, update::VERSION) {
         new.push(format!("Starlight {v}"));
     }
-    *UPDATES.lock().unwrap() = (Some(roblox), Some(starlight));
+    *UPDATES.lock().unwrap() = Newest { roblox: Some(roblox), starlight: Some(starlight), studio };
     (!new.is_empty()).then(|| format!("Update available: {}. Install it in Settings → Updates.", new.join(" and ")))
 }
-/// A Roblox update to install: none installed yet, or the last check found a newer one.
-fn roblox_pending() -> bool {
-    let have = update::roblox_installed();
-    have.is_none() || matches!(&UPDATES.lock().unwrap().0, Some(Ok(v)) if have.as_ref() != Some(v))
+/// An update of Roblox or Studio to install: none installed yet, or the last check found a newer one.
+fn pending(app: &App, newest: impl Fn(&Newest) -> &Check) -> bool {
+    let have = app.installed();
+    have.is_none() || matches!(newest(&UPDATES.lock().unwrap()), Some(Ok(v)) if have.as_ref() != Some(v))
 }
 /// A newer Starlight release the last check found.
 fn starlight_pending() -> Option<String> {
-    match &UPDATES.lock().unwrap().1 {
+    match &UPDATES.lock().unwrap().starlight {
         Some(Ok(v)) if update::newer(v, update::VERSION) => Some(v.clone()),
         _ => None,
     }
 }
-fn update_rows() -> Vec<Value> {
-    let (roblox_new, starlight_new) = UPDATES.lock().unwrap().clone();
-    let have = update::roblox_installed();
-    let (desc, button) = match (&have, &roblox_new) {
-        (None, _) => ("Not installed yet: it downloads the first time you play.".to_owned(), "Install"),
-        (Some(h), Some(Ok(v))) if h == v => (format!("{h}: up to date."), "Check again"),
-        (Some(h), Some(Ok(v))) => (format!("Installed: {h}. New: {v}. Close Roblox before you update."), "Update"),
+fn app_row(id: &str, app: &App, newest: &Check, none: &str) -> Value {
+    let (desc, button) = match (app.installed(), newest) {
+        (None, _) => (none.to_owned(), "Install"),
+        (Some(h), Some(Ok(v))) if h == *v => (format!("{h}: up to date."), "Check again"),
+        (Some(h), Some(Ok(v))) => (format!("Installed: {h}. New: {v}. Close {} before you update.", app.name), "Update"),
         (Some(h), Some(Err(e))) => (format!("Installed: {h}. The check failed: {e}"), "Check again"),
         (Some(h), None) => (format!("Installed: {h}. Checking…"), "Check"),
     };
-    let roblox = item("action:roblox".into(), "Roblox", &desc, "action", json!(button));
+    item(id.into(), app.name, &desc, "action", json!(button))
+}
+fn studio_row() -> Value {
+    app_row("action:studio", &STUDIO, &UPDATES.lock().unwrap().studio, "Not installed yet: it downloads the first time you start it (about 600 MB).")
+}
+/// The Studio page.
+fn studio_groups() -> Vec<Value> {
+    let copy = |label: &str, desc: &str, text: String| item(String::new(), label, desc, "copy", json!(text));
+    let me = crate::studio::command_path();
+    let entry = json!({ "mcpServers": { "roblox-studio": { "command": me, "args": ["studio-mcp"] } } });
+    vec![
+        group("Version", vec![studio_row()]),
+        group("Files and links", vec![item("studio:links".into(), "Open in Studio",
+            "Place files (.rbxl, .rbxlx) and the website's Edit in Studio open here, and Studio gets an entry in the app menu. Signing in through the browser needs this; the code under \"Use another device\" works without it. Turning it off gives them back to the program that had them.",
+            "bool", json!(crate::studio::registered()))]),
+        group("AI assistants (MCP)", vec![
+            copy("Claude Code", "Run this command once in a terminal.", format!("claude mcp add roblox-studio -- {} studio-mcp", crate::quoted(&me))),
+            copy("Other assistants", "Add this to the assistant's list of MCP servers.", entry.to_string()),
+            item(String::new(), "In Studio", "Open a place, then the Assistant's settings → MCP Servers, and turn on \"Enable Studio as MCP server\". Studio has to be running while the assistant works.", "note", Value::Null),
+        ]),
+    ]
+}
+fn update_rows() -> Vec<Value> {
+    let starlight_new = UPDATES.lock().unwrap().starlight.clone();
+    let mut rows = vec![app_row("action:roblox", &PLAYER, &UPDATES.lock().unwrap().roblox, "Not installed yet: it downloads the first time you play.")];
+    if STUDIO.installed().is_some() {
+        rows.push(studio_row());
+    }
     let releases = "github.com/qkyubit/Starlight-ROBLOX-Client/releases";
     let (desc, button) = match &starlight_new {
         _ if update::release_dir().is_none() => (format!("Development build {}: update it with git.", update::VERSION), "Check again"),
@@ -550,7 +588,8 @@ fn update_rows() -> Vec<Value> {
         Some(Err(e)) => (format!("Installed: {}. The check failed: {e}", update::VERSION), "Check again"),
         None => (format!("Installed: {}. Checking…", update::VERSION), "Check"),
     };
-    vec![roblox, item("action:starlight".into(), "Starlight", &desc, "action", json!(button))]
+    rows.push(item("action:starlight".into(), "Starlight", &desc, "action", json!(button)));
+    rows
 }
 
 /// The Settings page: Starlight's own settings, Roblox's client settings and the allowlisted FastFlags.
@@ -924,6 +963,11 @@ fn main_window(config: &Config) -> &'static Page {
                 }
                 Err(e) => page.send(&json!({ "error": e })),
             },
+            Some("edit") if v["id"] == "studio:links" => drop(std::thread::spawn(move || {
+                let on = v["value"] == "true"; // the page sends text for all but "set:"
+                let done = if on { crate::studio::register() } else { crate::studio::unregister() };
+                reply(done.map(|()| if on { "Place files and Studio's links open in Studio now." } else { "The earlier programs have them back." }.into()));
+            })),
             Some("edit") => match apply_edit(&config, v["id"].as_str().unwrap_or_default(), &v["value"]) {
                 Ok(c) => page.send(&json!({ "state": state(&c), "saved": v["id"] })),
                 Err(e) => page.send(&json!({ "state": state(&config), "error": e })),
@@ -952,20 +996,43 @@ fn main_window(config: &Config) -> &'static Page {
                 });
             }
             Some("action") if v["id"] == "action:roblox" => {
-                let pending = roblox_pending();
+                let pending = pending(&PLAYER, |n| &n.roblox);
                 if pending && !crate::profiles::games().is_empty() {
                     return page.send(&json!({ "error": "Close Roblox first: the update replaces the files it is using." }));
                 }
                 page.send(&json!({ "busy": "action:roblox" }));
                 std::thread::spawn(move || {
                     if pending {
-                        let done = install(&config).map(|()| format!("Roblox updated: {}.", update::roblox_installed().unwrap_or_default()));
+                        let done = install(&config).map(|()| format!("Roblox updated: {}.", PLAYER.installed().unwrap_or_default()));
                         check_updates();
                         reply(done);
                     } else {
                         reply(Ok(check_updates().unwrap_or_else(|| "Everything is up to date.".into())));
                     }
                 });
+            }
+            Some("action") if v["id"] == "action:studio" => {
+                let pending = pending(&STUDIO, |n| &n.studio);
+                page.send(&json!({ "busy": "action:studio" }));
+                std::thread::spawn(move || {
+                    if pending {
+                        let progress = |text: &str| {
+                            let m = json!({ "busy": "action:studio", "text": text });
+                            on_main(move || APP.with(|a| if let Some(p) = a.borrow().main { p.send(&m) }));
+                        };
+                        let done = crate::studio::install(Some(&progress)).map(|()| format!("{} is ready: {}.", STUDIO.name, STUDIO.installed().unwrap_or_default()));
+                        check_updates();
+                        reply(done);
+                    } else {
+                        reply(Ok(check_updates().unwrap_or_else(|| "Everything is up to date.".into())));
+                    }
+                });
+            }
+            Some("studio") => {
+                let target = v["target"].as_str().map(str::to_owned);
+                if let Err(e) = play(["studio".to_owned()].into_iter().chain(target)) {
+                    page.send(&json!({ "error": e }));
+                }
             }
             Some("action") if v["id"] == "action:starlight" => {
                 let pending = starlight_pending();
@@ -1005,7 +1072,7 @@ fn main_window(config: &Config) -> &'static Page {
                 if let Err(e) = client_url(target.as_deref()) {
                     return page.send(&json!({ "error": e }));
                 }
-                if let Err(e) = play(target) {
+                if let Err(e) = play(["launch".to_owned()].into_iter().chain(target)) {
                     page.send(&json!({ "error": e }));
                 }
             }
@@ -1054,15 +1121,15 @@ fn main_window(config: &Config) -> &'static Page {
     main
 }
 
-/// The window's Play: the game gets a process of its own, so that several can run, each with its own profile. The window
+/// The window's Play (`launch`) and Start Studio (`studio`): the game gets a process of its own, so that several can run, each with its own profile. The window
 /// hides when the loading popup is up, and comes back when the last of its games has closed.
-fn play(target: Option<String>) -> Result<()> {
+fn play(command: impl Iterator<Item = String>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     if APP.with(|a| std::mem::replace(&mut a.borrow_mut().starting, true)) {
         return Ok(()); // a second click
     }
     // This very program, even when an update has replaced its file.
-    let child = Command::new("/proc/self/exe").arg0("starlight").args(["--from-window", "--profile", &crate::profiles::active(), "launch"]).args(target).spawn();
+    let child = Command::new("/proc/self/exe").arg0("starlight").args(["--from-window", "--profile", &crate::profiles::active()]).args(command).spawn();
     let mut child = child.map_err(|e| {
         APP.with(|a| a.borrow_mut().starting = false);
         format!("start starlight: {e}")
@@ -1113,14 +1180,12 @@ pub fn launch(target: Option<&str>, opts: &RunOptions) -> Result<()> {
     })
 }
 
-/// Shows the loading popup, settles what there is to ask in it, and starts the game on a worker thread.
-fn start_game(target: Option<String>, opts: RunOptions) {
+/// Shows the loading popup, which passes on what it hears.
+fn loading(title: &str, from_window: bool, say: std::sync::mpsc::Sender<Value>) {
     let config = load_config().unwrap_or_default();
     let verbose = config.launcher.loading_detail == "verbose";
-    // What the popup says back: "ready" once it has loaded, "answer" to a question; null when it is closed.
-    let (say, said) = std::sync::mpsc::channel::<Value>();
     let closed = say.clone();
-    let popup = page("Starting Roblox", (460, if verbose { 300 } else { 150 }), true, verbose, !config.launcher.eye_candy, Box::new(move |page, v| {
+    let popup = page(title, (460, if verbose { 300 } else { 150 }), true, verbose, !config.launcher.eye_candy, Box::new(move |page, v| {
         if v["cmd"] == "fit" {
             return unsafe { (api().gtk_window_resize)(page.window, 460, v["height"].as_i64().unwrap_or(150).clamp(150, 600) as c_int) };
         }
@@ -1137,11 +1202,42 @@ fn start_game(target: Option<String>, opts: RunOptions) {
     });
     APP.with(|a| a.borrow_mut().popup = Some(popup));
     popup.show();
-    if opts.from_window {
+    if from_window {
         session::tell(&window_socket(), &json!({ "hide": true }));
     }
+}
+fn to_popup(m: Value) {
+    on_main(move || APP.with(|a| if let Some(p) = a.borrow().popup { p.send(&m) }));
+}
+/// Roblox shows its first picture: the popup goes.
+fn first_picture(m: &Value) {
+    if m["first_frame"].as_bool() == Some(true) {
+        on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));
+    }
+}
+
+/// Studio with the loading popup. Returns when Studio is closed.
+pub fn studio(config: Config, target: Option<&str>, opts: &RunOptions) -> Result<()> {
+    let (say, said) = std::sync::mpsc::channel();
+    loading("Starting Roblox Studio", opts.from_window, say);
+    let target = target.map(str::to_owned);
     std::thread::spawn(move || {
-        let to_popup = |m: Value| on_main(move || APP.with(|a| if let Some(p) = a.borrow().popup { p.send(&m) }));
+        while said.recv().is_ok_and(|v| v["cmd"] != "ready") {} // messages before this are lost
+        to_popup(json!({ "progress": { "heading": "Starting Roblox Studio" } }));
+        let progress = |line: &str| to_popup(json!({ "progress": { "line": line } }));
+        let result = crate::studio::wait(&config, target.as_deref(), Some(&progress), std::sync::Arc::new(|m| first_picture(&m)));
+        on_main(move || game_exited("Roblox Studio", result));
+    });
+    unsafe { (api().gtk_main)() };
+    Ok(())
+}
+
+/// Shows the loading popup, settles what there is to ask in it, and starts the game on a worker thread.
+fn start_game(target: Option<String>, opts: RunOptions) {
+    // What the popup says back: "ready" once it has loaded, "answer" to a question; null when it is closed.
+    let (say, said) = std::sync::mpsc::channel::<Value>();
+    loading("Starting Roblox", opts.from_window, say);
+    std::thread::spawn(move || {
         let ready = std::cell::Cell::new(false);
         let ask = |question: Value| {
             loop {
@@ -1185,9 +1281,7 @@ fn start_game(target: Option<String>, opts: RunOptions) {
                     if m["effects_key"].as_bool() == Some(true) {
                         session::tell(&window_socket(), &json!({ "refresh": true })); // the Effects page shows the profile now in use
                     }
-                    if m["first_frame"].as_bool() == Some(true) {
-                        on_main(|| APP.with(|a| if let Some(p) = a.borrow_mut().popup.take() { p.destroy() }));
-                    }
+                    first_picture(&m);
                 }))?;
                 match next {
                     Some(link) => target = Some(link), // the player took a rejoin offer: launch again
@@ -1195,7 +1289,7 @@ fn start_game(target: Option<String>, opts: RunOptions) {
                 }
             }
         });
-        on_main(move || game_exited(result));
+        on_main(move || game_exited("Roblox", result));
     });
 }
 
@@ -1215,7 +1309,7 @@ fn notice(heading: &'static str, line: String) {
 }
 
 /// The game is over, or never started: a failure is shown first.
-fn game_exited(result: Result<()>) {
+fn game_exited(name: &str, result: Result<()>) {
     tray(false);
     let quit = || unsafe { (api().gtk_main_quit)() };
     let popup = APP.with(|a| a.borrow().popup);
@@ -1223,13 +1317,17 @@ fn game_exited(result: Result<()>) {
         (Err(e), Some(p)) if p.visible() => {
             // The popup stays until closed.
             *p.on_close.borrow_mut() = Box::new(move |_| quit());
-            let heading = if e.starts_with(OVER_CAP) { "Memory cap reached" } else { "Couldn't start Roblox" };
+            let heading = if e.starts_with(OVER_CAP) { "Memory cap reached".into() } else { format!("Couldn't start {name}") };
             p.send(&json!({ "progress": { "heading": heading, "line": e, "failed": true } }));
             return;
         }
         (Err(e), _) if e.starts_with(OVER_CAP) => {
             eprintln!("starlight: {e}");
             return notice("Memory cap reached", e);
+        }
+        (Err(e), _) if e.starts_with(crate::studio::STOPPED) => {
+            eprintln!("starlight: {e}");
+            return notice("Roblox Studio stopped", e);
         }
         (Err(e), _) => eprintln!("starlight: {e}"),
         (Ok(()), Some(p)) => p.destroy(),

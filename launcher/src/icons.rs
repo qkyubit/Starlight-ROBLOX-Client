@@ -66,6 +66,14 @@ pub fn game_file(config: &Config) -> Option<PathBuf> {
     fs::write(&path, bytes).ok().map(|()| path)
 }
 
+/// Studio's icon, for its windows and the menu.
+pub fn studio_file() -> Option<PathBuf> {
+    let icns = fs::read(crate::studio::STUDIO.current().join("Contents/Resources/AppIcon.icns")).ok()?;
+    let path = data_dir().join("studio-icon.png");
+    let png = largest_png(&icns)?;
+    (fs::read(&path).ok().as_ref() == Some(&png) || fs::write(&path, png).is_ok()).then_some(path)
+}
+
 /// The launcher's and the game's icon as files for the menu, the taskbar and the tray. Each picture has a name of its own,
 /// because desktops keep an icon they have loaded under a name.
 pub fn install(config: &Config) -> [PathBuf; 2] {
